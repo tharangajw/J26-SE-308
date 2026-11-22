@@ -70,6 +70,22 @@ interface ChaosMeshTarget {
   status: string;
 }
 
+type BaselineMetricStatus = 'SUCCESS' | 'MODERATE' | 'FAIL' | 'INSUFFICIENT DATA';
+interface SelfHealingBaselineMetric {
+  name: string;
+  value: number | null;
+  unit: string;
+  success: string;
+  moderate: string;
+  status: BaselineMetricStatus;
+  detail: string;
+}
+
+const classifyHigherIsBetter = (value: number | null, success: number, moderate: number): BaselineMetricStatus =>
+  value == null ? 'INSUFFICIENT DATA' : value >= success ? 'SUCCESS' : value >= moderate ? 'MODERATE' : 'FAIL';
+const classifyLowerIsBetter = (value: number | null, success: number, moderate: number): BaselineMetricStatus =>
+  value == null ? 'INSUFFICIENT DATA' : value <= success ? 'SUCCESS' : value <= moderate ? 'MODERATE' : 'FAIL';
+
 const faultLabels: Record<string, string> = {
   HIGH_CPU: 'CPU Stress', HIGH_MEMORY: 'Memory Pressure', CASCADING_FAILURE: 'Cascading Outage',
   API_ERROR: 'API Error Spike', LATENCY: 'Network Latency', SERVICE_DOWN: 'Service Outage', RATE_LIMIT: 'Rate Limit',
@@ -124,6 +140,48 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
   const [historyLoading, setHistoryLoading] = useState(true);
   const [chaosMeshTargets, setChaosMeshTargets] = useState<ChaosMeshTarget[]>([]);
   const [chaosMeshError, setChaosMeshError] = useState('');
+
+  const baselineMetrics: SelfHealingBaselineMetric[] = (() => {
+    const completedExperiments = experimentHistory.filter(experiment => experiment.status === 'RECOVERED');
+    const recoveryTimes = completedExperiments.map(experiment => experiment.recoveryTimeSec).filter((value): value is number => typeof value === 'number');
+    const avgRecoveryTime = recoveryTimes.length ? recoveryTimes.reduce((sum, value) => sum + value, 0) / recoveryTimes.length : null;
+    const recoverySuccessRate = experimentHistory.length
+      ? (completedExperiments.length / experimentHistory.length) * 100
+      : null;
+    const avgAvailabilityAfter = completedExperiments.length
+      ? completedExperiments.reduce((sum, experiment) => sum + (experiment.availabilityAfter ?? 0), 0) / completedExperiments.length
+      : null;
+    const avgAvailabilityRecovery = completedExperiments.length
+      ? completedExperiments.reduce((sum, experiment) => sum + Math.max(0, (experiment.availabilityAfter ?? 0) - (experiment.availabilityDuring ?? 0)), 0) / completedExperiments.length
+      : null;
+    const restartMetric = isMeshActive
+      ? kubernetesValidation ? kubernetesValidation.podRestartCount : null
+      : hasProcessRestartMetrics ? observedProcessRestarts : null;
+    const readyReplicasPct = isMeshActive
+      ? kubernetesValidation && kubernetesValidation.desiredReplicas > 0
+        ? (kubernetesValidation.readyReplicas / kubernetesValidation.desiredReplicas) * 100 : null
+      : coreProductConnected && coreServices.length
+        ? (coreHealthyCount / coreServices.length) * 100 : null;
+    const serviceRecoveryEvents = coreProductConnected
+      ? observedRecoveries
+      : isMeshActive && kubernetesConnected ? kubernetesValidation?.readyReplicas ?? null : null;
+    return [
+      { name: 'Recovery success rate', value: recoverySuccessRate, unit: '%', success: '≥ 90%', moderate: '≥ 70%', status: classifyHigherIsBetter(recoverySuccessRate, 90, 70), detail: `${completedExperiments.length} recovered of ${experimentHistory.length} recorded experiments` },
+      { name: 'Mean time to recovery (MTTR)', value: avgRecoveryTime, unit: 's', success: '≤ 30 s', moderate: '≤ 60 s', status: classifyLowerIsBetter(avgRecoveryTime, 30, 60), detail: `${recoveryTimes.length} completed recovery time sample(s)` },
+      { name: 'Post-recovery availability', value: avgAvailabilityAfter, unit: '%', success: '≥ 99%', moderate: '≥ 95%', status: classifyHigherIsBetter(avgAvailabilityAfter, 99, 95), detail: `${completedExperiments.length} recovered experiment(s)` },
+      { name: 'Availability restoration', value: avgAvailabilityRecovery, unit: 'pp', success: '≥ 20 pp', moderate: '≥ 10 pp', status: classifyHigherIsBetter(avgAvailabilityRecovery, 20, 10), detail: 'Mean availability gain from during-fault to after-recovery' },
+      { name: 'Ready service / replica ratio', value: readyReplicasPct, unit: '%', success: '≥ 99%', moderate: '≥ 90%', status: classifyHigherIsBetter(readyReplicasPct, 99, 90), detail: isMeshActive ? 'Kubernetes ready replicas / desired replicas' : 'Healthy core services / discovered core services' },
+      { name: 'Restart / recovery activity', value: restartMetric, unit: 'events', success: isMeshActive ? '≥ 1 observed' : '≥ 1 observed', moderate: '0 with recovery evidence', status: restartMetric == null ? 'INSUFFICIENT DATA' : restartMetric > 0 ? 'SUCCESS' : serviceRecoveryEvents != null && serviceRecoveryEvents > 0 ? 'MODERATE' : 'FAIL', detail: restartMetric == null ? 'Restart telemetry unavailable' : `${restartMetric} restart(s); ${serviceRecoveryEvents ?? 'N/A'} recovery/readiness events observed` },
+    ];
+  })();
+  const scoredBaselineMetrics = baselineMetrics.filter(metric => metric.status !== 'INSUFFICIENT DATA');
+  const baselineScore = scoredBaselineMetrics.length
+    ? Math.round(scoredBaselineMetrics.reduce((sum, metric) => sum + (metric.status === 'SUCCESS' ? 100 : metric.status === 'MODERATE' ? 60 : 0), 0) / scoredBaselineMetrics.length)
+    : null;
+  const overallBaseline = baselineScore == null || scoredBaselineMetrics.length < 4
+    ? 'INSUFFICIENT DATA'
+    : baselineScore >= 80 && scoredBaselineMetrics.filter(metric => metric.status === 'FAIL').length === 0
+      ? 'SUCCESS' : baselineScore >= 50 ? 'MODERATE' : 'FAIL';
 
   useEffect(() => {
     if (selectedEngine !== 'Chaos Mesh') return;
@@ -766,9 +824,44 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
                 <HeartPulse size={18} style={{ color: '#6ee7b7' }} /> Test Self-Healing
               </h3>
               <p style={{ margin: '6px 0 0', color: '#94a3b8', fontSize: '12px', lineHeight: 1.5 }}>
-                Select an unhealthy service and trigger its existing recovery action. Service status refreshes with live telemetry.
+                Quantitative baseline from recorded chaos recovery outcomes and current service telemetry.
               </p>
             </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
+              <div>
+                <div style={{ color: '#94a3b8', fontSize: '10px', fontWeight: 700, letterSpacing: '0.08em' }}>SELF-HEALING BASELINE</div>
+                <div style={{ color: overallBaseline === 'SUCCESS' ? '#6ee7b7' : overallBaseline === 'MODERATE' ? '#fcd34d' : overallBaseline === 'FAIL' ? '#fda4af' : '#cbd5e1', fontSize: '20px', fontWeight: 800, marginTop: '4px' }}>{overallBaseline}{baselineScore != null ? ` · ${baselineScore}/100` : ''}</div>
+                <div style={{ color: '#94a3b8', fontSize: '11px', marginTop: '4px' }}>{scoredBaselineMetrics.length}/6 metrics measured · at least 4 required for a decision</div>
+              </div>
+              <div style={{ color: '#94a3b8', fontSize: '11px', lineHeight: 1.7 }}>
+                <div><strong style={{ color: '#6ee7b7' }}>Success</strong> = 100 points</div>
+                <div><strong style={{ color: '#fcd34d' }}>Moderate</strong> = 60 points</div>
+                <div><strong style={{ color: '#fda4af' }}>Fail</strong> = 0 points</div>
+              </div>
+            </div>
+            <div style={{ overflowX: 'auto', marginBottom: '18px' }}>
+              <table style={{ width: '100%', minWidth: '760px', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
+                <thead style={{ color: '#94a3b8' }}>
+                  <tr>{['Quantitative metric', 'Measured value', 'Success band', 'Moderate band', 'Result', 'Evidence'].map(label => <th key={label} style={{ padding: '9px 10px', borderBottom: '1px solid rgba(255,255,255,0.1)' }}>{label}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {baselineMetrics.map(metric => {
+                    const color = metric.status === 'SUCCESS' ? '#6ee7b7' : metric.status === 'MODERATE' ? '#fcd34d' : metric.status === 'FAIL' ? '#fda4af' : '#94a3b8';
+                    return <tr key={metric.name} style={{ borderBottom: '1px solid rgba(255,255,255,0.06)', color: '#cbd5e1' }}>
+                      <td style={{ padding: '10px' }}>{metric.name}</td>
+                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>{metric.value == null ? '—' : `${metric.value.toFixed(metric.unit === 's' ? 1 : 2)} ${metric.unit}`}</td>
+                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>{metric.success}</td>
+                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>{metric.moderate}</td>
+                      <td style={{ padding: '10px', color, fontWeight: 700, whiteSpace: 'nowrap' }}>{metric.status}</td>
+                      <td style={{ padding: '10px', color: '#94a3b8' }}>{metric.detail}</td>
+                    </tr>;
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <p style={{ margin: '0 0 16px', color: '#64748b', fontSize: '11px', lineHeight: 1.5 }}>
+              Decision rule: average the measured metric points (success 100, moderate 60, fail 0). Overall success requires score ≥80 with no failed metrics; moderate requires ≥50; otherwise fail. Fewer than four measured metrics yields insufficient data. These thresholds are an initial project baseline and can be tuned to the service SLO.
+            </p>
             {displayedServices.length === 0 ? (
               <p style={{ margin: 0, color: '#fcd34d', fontSize: '13px' }}>
                 {selectedEngine === 'Chaos Mesh' ? 'No Kubernetes pod targets are available. Connect Kubernetes and deploy the core services to run this test.' : 'No live service targets are available. Start the core product and Prometheus to run this test.'}
