@@ -179,10 +179,11 @@
 
 /* Responsive navigation and content for the consolidated self-healing view. */
 .ft-dashboard-scope .chaos-suite-tabs {
+  justify-content: flex-start !important;
   align-items: stretch;
 }
 .ft-dashboard-scope .chaos-suite-tab {
-  flex: 1 1 190px;
+  flex: 0 1 auto;
   min-width: 0;
   justify-content: center;
   text-align: center;
@@ -194,6 +195,10 @@
   box-sizing: border-box;
   min-width: 0;
   overflow: hidden;
+  margin-top: 20px !important;
+}
+.ft-dashboard-scope .self-healing-signals-panel {
+  margin-bottom: 20px !important;
 }
 .ft-dashboard-scope .self-healing-baseline > * {
   min-width: 0;

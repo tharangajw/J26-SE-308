@@ -312,7 +312,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
         </div>
 
         {/* Navigation Tabs for Chaos Suite Views */}
-        <div className="chaos-suite-tabs" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '10px' }}>
+        <div className="chaos-suite-tabs" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-start', gap: '8px', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '10px' }}>
           <button
             onClick={() => setActiveTab('EXPERIMENTS')}
             className="chaos-suite-tab"
@@ -652,7 +652,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
 
         {/* TAB 3: SELF-HEALING ASSESSMENT ENGINE (KUBERNETES VALIDATION) */}
         {activeTab === 'SELF_HEALING_AUDIT' && (
-          <div style={{ background: 'rgba(15, 23, 42, 0.8)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '20px' }}>
+          <div className="self-healing-signals-panel" style={{ background: 'rgba(15, 23, 42, 0.8)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '20px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
               <div>
                 <h3 style={{ margin: 0, fontSize: '16px', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '8px' }}>
