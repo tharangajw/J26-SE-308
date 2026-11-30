@@ -56,6 +56,7 @@ services:
       CORE_PROMETHEUS_URL: http://host.docker.internal:9090
       CORE_PRODUCT_HOST: host.docker.internal
       CORE_CHAOS_TOKEN: ${CHAOS_CONTROL_TOKEN:-}
+      EXTERNAL_HEALTH_TARGETS: ${EXTERNAL_HEALTH_TARGETS:-} #this is add by me(venuri) to add external health targets for the resilience engine
       FRONTEND_HEALTH_URL: http://frontend:3000
       # Compose reads these variables from the project-root .env file.
       GEMINI_API_KEY: ${GEMINI_API_KEY:-${VITE_GEMINI_API_KEY:-}}

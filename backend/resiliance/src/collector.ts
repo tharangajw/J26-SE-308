@@ -123,6 +123,63 @@ export class ResilienceCollector {
     }
   }
 
+  // Monitors externally configured HTTP health endpoints, such as an API from another repository.
+  private async discoverExternalServices(): Promise<Service[]> {
+    const rawTargets = process.env.EXTERNAL_HEALTH_TARGETS;
+    if (!rawTargets?.trim()) return [];
+
+    let targets: Array<{ id?: string; name?: string; healthUrl?: string }>;
+    try {
+      const parsed: unknown = JSON.parse(rawTargets);
+      if (!Array.isArray(parsed)) return [];
+      targets = parsed;
+    } catch {
+      console.warn('[Resilience] EXTERNAL_HEALTH_TARGETS must be a JSON array.');
+      return [];
+    }
+
+    return Promise.all(targets.map(async (target, index): Promise<Service | null> => {
+      if (!target || typeof target.healthUrl !== 'string') return null;
+      let url: URL;
+      try {
+        url = new URL(target.healthUrl);
+        if (!['http:', 'https:'].includes(url.protocol)) return null;
+      } catch {
+        return null;
+      }
+
+      const id = target.id?.trim() || `external-api-${index + 1}`;
+      const name = target.name?.trim() || id;
+      const startedAt = Date.now();
+      let status: Service['status'] = 'OFFLINE';
+      let errorRate = 100;
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(2500) });
+        status = response.ok ? 'HEALTHY' : 'DEGRADED';
+        errorRate = response.ok ? 0 : 100;
+      } catch {
+        // Keep OFFLINE when the configured external endpoint cannot be reached.
+      }
+
+      const recoveriesObserved = this.trackCoreServiceHealth(id, status);
+      return {
+        id,
+        name,
+        type: 'External API',
+        status,
+        cpu: 0,
+        memory: 0,
+        latency: Date.now() - startedAt,
+        errorRate,
+        restarts: null,
+        processUptimeSeconds: null,
+        recoveriesObserved,
+        port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80),
+        chaosSupported: false
+      };
+    })).then(services => services.filter((service): service is Service => service !== null));
+  }
+
   // Counts observed transitions from offline to healthy for a core service.
   private trackCoreServiceHealth(id: string, status: Service['status']): number {
     const previous = this.coreServiceHealth.get(id);
@@ -665,8 +722,10 @@ export class ResilienceCollector {
       this.queryPrometheus('avg(up) * 100'),
     ]);
     const isPrometheusUp = promCpu !== null || promAvail !== null;
-    this.services = await this.discoverCoreServices();
-    const isCoreProductPrometheusUp = this.services.length > 0;
+    const coreServices = await this.discoverCoreServices();
+    const isCoreProductPrometheusUp = coreServices.length > 0;
+    const externalServices = await this.discoverExternalServices();
+    this.services = [...coreServices, ...externalServices];
 
     let isK8sUp = false;
     let kubernetesValidation: KubernetesValidationSnapshot | null = null;
@@ -704,6 +763,7 @@ export class ResilienceCollector {
 
     // 4. Update individual microservices with current real hardware metrics
     this.services = this.services.map((s) => {
+      if (s.type === 'External API') return s;
       if (s.status === 'HEALTHY') {
         return {
           ...s,
