@@ -43,6 +43,8 @@ interface ChaosExperimentRecord {
   injectedLatencyMs?: number;
   injectedErrorRatePercent?: number;
   status: 'RUNNING' | 'RECOVERED' | 'INTERRUPTED';
+  recoveryVerified?: boolean;
+  recoveryDetails?: string;
   completedAt?: string;
   recoveryTimeSec?: number;
   scoreBefore: number;
@@ -101,11 +103,15 @@ function updateChaosHistory(data: Awaited<ReturnType<ResilienceCollector['collec
   const before = JSON.stringify(record);
   const isRecovered = /healed|recovered|completed/i.test(event.status);
   if (isRecovered) {
-    record.status = 'RECOVERED';
     record.completedAt ??= new Date().toISOString();
     record.recoveryTimeSec = event.metricsSnapshot?.mttrObservedSec;
     record.scoreAfter = data.metrics.score;
     record.availabilityAfter = data.metrics.availability;
+    record.recoveryVerified = event.selfHealingValidation?.validationStatus === 'RECOVERED';
+    record.recoveryDetails = record.recoveryVerified
+      ? 'Recovery was verified by the configured health/control check.'
+      : 'Recovery was not verified.';
+    record.status = record.recoveryVerified ? 'RECOVERED' : 'INTERRUPTED';
   } else {
     record.scoreDuring = data.metrics.score;
     record.availabilityDuring = data.metrics.availability;
@@ -475,7 +481,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         durationSec: activeEvent.durationSec,
         injectedLatencyMs: body.latencyMs,
         injectedErrorRatePercent: body.errorRate,
-        status: 'RUNNING',
+          status: 'RUNNING',
         scoreBefore: baseline.metrics.score,
         availabilityBefore: baseline.metrics.availability
       };
@@ -496,13 +502,41 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       if (requestOrigin && !['http://localhost:5173', 'http://127.0.0.1:5173'].includes(requestOrigin)) {
         return sendJson(res, 403, { error: 'Chaos controls are only allowed from the local dashboard.' });
       }
-      await collector.clearChaos();
-      await fetch(`${resilienceEngineBaseUrl}/api/chaos/experiments`, { method: 'DELETE', headers: { 'x-chaos-token': process.env.CORE_CHAOS_TOKEN ?? '' }, signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+      const meshEvent = await collector.collectTelemetry();
+      const hasMeshExperiment = meshEvent.activeChaos?.engine === 'Chaos Mesh';
+      let meshCleanupSucceeded = !hasMeshExperiment;
+      if (hasMeshExperiment) {
+        try {
+          const response = await fetch(`${resilienceEngineBaseUrl}/api/chaos/experiments`, {
+            method: 'DELETE',
+            headers: { 'x-chaos-token': process.env.CORE_CHAOS_TOKEN ?? '' },
+            signal: AbortSignal.timeout(5000)
+          });
+          const result = await response.json().catch(() => ({})) as { cleared?: number };
+          meshCleanupSucceeded = response.ok && typeof result.cleared === 'number';
+        } catch {
+          meshCleanupSucceeded = false;
+        }
+      }
+      collector.setChaosMeshCleanupResult(meshCleanupSucceeded);
+      const recovery = await collector.clearChaos();
+      if (!recovery.recovered) {
+        const activeExperiment = chaosHistory.find(item => item.status === 'RUNNING');
+        if (activeExperiment) {
+          activeExperiment.status = 'INTERRUPTED';
+          activeExperiment.completedAt = new Date().toISOString();
+          activeExperiment.recoveryVerified = false;
+          activeExperiment.recoveryDetails = recovery.details;
+          persistChaosHistory();
+        }
+      }
       updateChaosHistory(await collector.collectTelemetry());
-      console.log('[Chaos] Cleared all active faults and restored baseline telemetry');
-      return sendJson(res, 200, {
-        success: true,
-        message: 'All chaos faults cleared. Services recovering to baseline state.'
+      console.log(`[Chaos] Fault cleanup finished; recovery verified: ${recovery.recovered}`);
+      return sendJson(res, recovery.recovered ? 200 : 502, {
+        success: recovery.recovered,
+        recovered: recovery.recovered,
+        recoveryTimeSec: recovery.recoveryTimeSec,
+        message: recovery.details
       });
     }
 
@@ -519,7 +553,10 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       if (experimentsToClose.length) {
         const after = await collector.collectTelemetry();
         for (const experiment of experimentsToClose) {
-          experiment.status = 'RECOVERED';
+          const verified = !experiment.engine.includes('Chaos Mesh') && after.activeChaos?.selfHealingValidation?.validationStatus === 'RECOVERED';
+          experiment.status = verified ? 'RECOVERED' : 'INTERRUPTED';
+          experiment.recoveryVerified = verified;
+          experiment.recoveryDetails = verified ? 'Recovery was verified by target health checks.' : 'Manual heal did not complete a verified recovery check.';
           experiment.completedAt = new Date().toISOString();
           experiment.scoreAfter = after.metrics.score;
           experiment.availabilityAfter = after.metrics.availability;
@@ -597,6 +634,9 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
     return sendJson(res, error?.statusCode ?? 500, { error: error?.message ?? 'Internal Server Error' });
   }
 });
+
+process.once('SIGINT', () => { collector.stop(); server.close(() => process.exit(0)); });
+process.once('SIGTERM', () => { collector.stop(); server.close(() => process.exit(0)); });
 
 // Starts the HTTP server and prints its available resilience endpoints.
 server.listen(PORT, () => {
