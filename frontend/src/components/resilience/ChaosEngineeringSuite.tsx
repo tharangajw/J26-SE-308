@@ -134,7 +134,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
   const isMeshActive = activeChaosEvent?.engine === 'Chaos Mesh';
   const showKubernetesStatus = isMeshActive || kubernetesConnected;
   const composeFaultTypes = new Set(['SERVICE_DOWN', 'API_ERROR', 'LATENCY', 'RATE_LIMIT', 'HIGH_CPU', 'HIGH_MEMORY', 'CASCADING_FAILURE']);
-  const [activeTab, setActiveTab] = useState<'EXPERIMENTS' | 'K8S_LOGS' | 'SELF_HEALING_AUDIT' | 'HISTORY' | 'TEST_SELF_HEALING'>('EXPERIMENTS');
+  const [activeTab, setActiveTab] = useState<'EXPERIMENTS' | 'K8S_LOGS' | 'SELF_HEALING_AUDIT' | 'HISTORY'>('EXPERIMENTS');
   const [experimentHistory, setExperimentHistory] = useState<ChaosExperimentRecord[]>([]);
   const [historyError, setHistoryError] = useState('');
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -312,9 +312,10 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
         </div>
 
         {/* Navigation Tabs for Chaos Suite Views */}
-        <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '10px' }}>
+        <div className="chaos-suite-tabs" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '10px' }}>
           <button
             onClick={() => setActiveTab('EXPERIMENTS')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'EXPERIMENTS' ? 'rgba(244, 63, 94, 0.15)' : 'transparent',
               border: activeTab === 'EXPERIMENTS' ? '1px solid rgba(244, 63, 94, 0.4)' : '1px solid transparent',
@@ -333,6 +334,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('K8S_LOGS')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'K8S_LOGS' ? 'rgba(14, 165, 233, 0.15)' : 'transparent',
               border: activeTab === 'K8S_LOGS' ? '1px solid rgba(14, 165, 233, 0.4)' : '1px solid transparent',
@@ -356,6 +358,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('SELF_HEALING_AUDIT')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'SELF_HEALING_AUDIT' ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
               border: activeTab === 'SELF_HEALING_AUDIT' ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid transparent',
@@ -370,10 +373,11 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
               gap: '6px'
             }}
           >
-            <ShieldCheck size={14} /> Self-Healing Assessment Engine (Validation)
+            <ShieldCheck size={14} /> Self-Healing Assessment &amp; Test
           </button>
           <button
             onClick={() => setActiveTab('HISTORY')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'HISTORY' ? 'rgba(168, 85, 247, 0.15)' : 'transparent',
               border: activeTab === 'HISTORY' ? '1px solid rgba(168, 85, 247, 0.4)' : '1px solid transparent',
@@ -389,19 +393,6 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
             }}
           >
             <History size={14} /> Experiment History <span>({experimentHistory.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('TEST_SELF_HEALING')}
-            style={{
-              background: activeTab === 'TEST_SELF_HEALING' ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
-              border: activeTab === 'TEST_SELF_HEALING' ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid transparent',
-              color: activeTab === 'TEST_SELF_HEALING' ? '#6ee7b7' : '#94a3b8',
-              padding: '6px 14px', borderRadius: '8px', fontSize: '12px', fontWeight: 600,
-              cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px'
-            }}
-          >
-            <HeartPulse size={14} /> Test Self-Healing
           </button>
         </div>
 
@@ -817,8 +808,8 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
           </div>
         )}
 
-        {activeTab === 'TEST_SELF_HEALING' && (
-          <div style={{ background: 'rgba(15, 23, 42, 0.75)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '18px', marginBottom: '20px' }}>
+        {activeTab === 'SELF_HEALING_AUDIT' && (
+          <div className="self-healing-assessment-panel" style={{ background: 'rgba(15, 23, 42, 0.75)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '18px', marginBottom: '20px' }}>
             <div style={{ marginBottom: '16px' }}>
               <h3 style={{ margin: 0, fontSize: '16px', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <HeartPulse size={18} style={{ color: '#6ee7b7' }} /> Test Self-Healing
@@ -827,7 +818,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
                 Quantitative baseline from recorded chaos recovery outcomes and current service telemetry.
               </p>
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
+            <div className="self-healing-baseline" style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
               <div>
                 <div style={{ color: '#94a3b8', fontSize: '10px', fontWeight: 700, letterSpacing: '0.08em' }}>SELF-HEALING BASELINE</div>
                 <div style={{ color: overallBaseline === 'SUCCESS' ? '#6ee7b7' : overallBaseline === 'MODERATE' ? '#fcd34d' : overallBaseline === 'FAIL' ? '#fda4af' : '#cbd5e1', fontSize: '20px', fontWeight: 800, marginTop: '4px' }}>{overallBaseline}{baselineScore != null ? ` · ${baselineScore}/100` : ''}</div>
@@ -867,7 +858,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
                 {selectedEngine === 'Chaos Mesh' ? 'No Kubernetes pod targets are available. Connect Kubernetes and deploy the core services to run this test.' : 'No live service targets are available. Start the core product and Prometheus to run this test.'}
               </p>
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '12px' }}>
+              <div className="self-healing-service-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 230px), 1fr))', gap: '12px' }}>
                 {displayedServices.map(service => {
                   const canHeal = service.chaosSupported !== false && (service.status === 'OFFLINE' || service.status === 'DEGRADED');
                   return (
@@ -898,7 +889,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
           </div>
         )}
 
-        {activeTab !== 'HISTORY' && activeTab !== 'TEST_SELF_HEALING' && <>
+        {activeTab !== 'HISTORY' && <>
         {/* Microservice Health Grid */}
         <h3 className="section-subheading" style={{ marginTop: '24px' }}>Services Cluster Health</h3>
         {selectedEngine === 'Chaos Mesh' && displayedServices.length === 0 && <p className="empty-services-message">No Kubernetes core-product Pods found. Deploy the services to Kubernetes and make sure the Kubernetes API is connected.</p>}

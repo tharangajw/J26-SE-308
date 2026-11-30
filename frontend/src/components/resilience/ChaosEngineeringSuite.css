@@ -176,6 +176,60 @@
 .ft-dashboard-scope .btn-preset-cascading:hover { background: rgba(168, 85, 247, 0.2); border-color: rgba(168, 85, 247, 0.4); color: #e9d5ff; }
 .ft-dashboard-scope .btn-preset-clear { background: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.25); color: #6ee7b7; }
 .ft-dashboard-scope .btn-preset-clear:hover { background: rgba(16, 185, 129, 0.25); border-color: rgba(16, 185, 129, 0.5); }
+
+/* Responsive navigation and content for the consolidated self-healing view. */
+.ft-dashboard-scope .chaos-suite-tabs {
+  align-items: stretch;
+}
+.ft-dashboard-scope .chaos-suite-tab {
+  flex: 1 1 190px;
+  min-width: 0;
+  justify-content: center;
+  text-align: center;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ft-dashboard-scope .self-healing-assessment-panel {
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: hidden;
+}
+.ft-dashboard-scope .self-healing-baseline > * {
+  min-width: 0;
+}
+.ft-dashboard-scope .self-healing-service-grid {
+  min-width: 0;
+}
+.ft-dashboard-scope .self-healing-service-grid > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .ft-dashboard-scope .chaos-suite-tabs {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ft-dashboard-scope .chaos-suite-tab {
+    width: 100%;
+    padding: 8px 9px !important;
+    font-size: 11px !important;
+  }
+  .ft-dashboard-scope .self-healing-assessment-panel {
+    padding: 14px !important;
+  }
+}
+
+@media (max-width: 380px) {
+  .ft-dashboard-scope .chaos-suite-tabs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ft-dashboard-scope .self-healing-assessment-panel {
+    padding: 11px !important;
+  }
+}
+
 .ft-dashboard-scope .card-header-flex {
   display: flex;
   justify-content: space-between;
