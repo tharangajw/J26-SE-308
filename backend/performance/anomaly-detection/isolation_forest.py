@@ -1,10 +1,14 @@
 import json
+import logging
 import os
+import time
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 from typing import Dict, Any, List, Optional
 from prefilter import PodStartupFilter
+
+logger = logging.getLogger(__name__)
 
 
 # Unsupervised anomaly detection service combining scikit-learn Isolation Forest
@@ -42,6 +46,10 @@ class AnomalyDetectionService:
         self.real_training_samples: List[List[float]] = []
         self.max_training_samples = 1000
         self._samples_since_last_fit = 0
+        self._samples_since_last_persist = 0
+        self._last_fit_at = 0.0
+        self._last_fit_sample_count = 0
+        self.retrain_interval_seconds = 7 * 24 * 60 * 60
 
         # Live runtime tracking for Cao & Long 90s false-positive reduction calculation
         self.raw_outlier_count = 0
@@ -63,11 +71,17 @@ class AnomalyDetectionService:
                         for row in loaded
                         if isinstance(row, list) and len(row) == 4
                     ]
-        except Exception:
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            logger.exception("Unable to load persisted Isolation Forest training samples")
             self.real_training_samples = []
 
         if len(self.real_training_samples) >= 2:
             self._fit_on_samples(np.array(self.real_training_samples, dtype=float))
+            self._last_fit_sample_count = len(self.real_training_samples)
+            try:
+                self._last_fit_at = os.path.getmtime(self.storage_path)
+            except OSError:
+                self._last_fit_at = time.time()
         else:
             # Deterministic reference lattice across normal operational bounds [0.02..0.40]
             # used only until live container snapshots are ingested
@@ -96,8 +110,8 @@ class AnomalyDetectionService:
             os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
             with open(self.storage_path, "w", encoding="utf-8") as f:
                 json.dump(self.real_training_samples, f)
-        except Exception:
-            pass
+        except OSError:
+            logger.exception("Unable to persist Isolation Forest training samples")
 
     # Ingests live telemetry vectors outside the 90s startup window into an online buffer
     # and periodically refits the Isolation Forest to adapt to genuine cluster patterns.
@@ -123,11 +137,26 @@ class AnomalyDetectionService:
             ]
 
         self._samples_since_last_fit += 1
-        # Refit immediately during early collection or every 5 new snapshots
-        if len(self.real_training_samples) <= 20 or self._samples_since_last_fit >= 5:
+        self._samples_since_last_persist += 1
+        now = time.time()
+        has_bootstrap_data = (
+            self._last_fit_sample_count == 0 and len(self.real_training_samples) >= 20
+        )
+        weekly_retrain_due = (
+            self._last_fit_at > 0
+            and now - self._last_fit_at >= self.retrain_interval_seconds
+            and self._samples_since_last_fit > 0
+        )
+        if has_bootstrap_data or weekly_retrain_due:
             self._fit_on_samples(np.array(self.real_training_samples, dtype=float))
             self._persist_training_samples()
             self._samples_since_last_fit = 0
+            self._last_fit_at = now
+            self._last_fit_sample_count = len(self.real_training_samples)
+            self._samples_since_last_persist = 0
+        elif self._samples_since_last_persist >= 5:
+            self._persist_training_samples()
+            self._samples_since_last_persist = 0
 
     # Implements Explainable AI (XAI) via single-feature ablation to determine percentage
     # contributions of CPU, RAM, latency, and error rate, identifying the root-cause driver.

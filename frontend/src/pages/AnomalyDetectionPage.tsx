@@ -199,7 +199,7 @@ export const AnomalyDetectionPage: React.FC = () => {
     if (!selectedServiceId || !health) return;
     const intervalId = setInterval(() => {
       evaluateSelectedService(selectedServiceId);
-    }, 2000);
+    }, 5 * 60_000);
     return () => clearInterval(intervalId);
   }, [selectedServiceId, health, evaluateSelectedService]);
 

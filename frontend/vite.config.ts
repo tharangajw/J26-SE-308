@@ -34,7 +34,7 @@ export default defineConfig({
         rewrite: (path) => path.replace(/^\/proxy\/jaeger/, '')
       },
       '/api/telemetry': {
-        target: 'http://localhost:8787',
+        target: process.env.TELEMETRY_PROXY_TARGET || 'http://localhost:8787',
         changeOrigin: true
       },
       '/api/anomaly': {

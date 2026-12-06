@@ -281,7 +281,7 @@ export const DriftAnalysisPage: React.FC = () => {
 
   useEffect(() => {
     fetchTelemetry();
-    const interval = setInterval(() => fetchTelemetry(), 10000);
+    const interval = setInterval(() => fetchTelemetry(), 24 * 60 * 60_000);
     return () => clearInterval(interval);
   }, [fetchTelemetry]);
 

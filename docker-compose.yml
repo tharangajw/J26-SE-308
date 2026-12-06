@@ -12,6 +12,7 @@ services:
       LOKI_PROXY_TARGET: http://loki:3100
       JAEGER_PROXY_TARGET: http://jaeger:16686
       OBSERVABILITY_PROXY_TARGET: http://observability-engine:8010
+      TELEMETRY_PROXY_TARGET: http://telemetry-collector:8787
       ANOMALY_PROXY_TARGET: http://anomaly-detection:8000
     depends_on:
       - resilience-api
@@ -108,15 +109,26 @@ services:
 
   performance-engine:
     build:
-      context: ./backend
-      dockerfile: Dockerfile.performance
+      context: ./backend/performance/anomaly-detection
+      dockerfile: Dockerfile
     image: pscore-performance-engine:latest
     container_name: pscore-performance-engine
     ports:
       - "8000:8000"
       - "18002:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      COLLECTOR_URL: http://telemetry-collector:8787
+    depends_on:
+      - telemetry-collector
     networks:
-      - pscore-net
+      pscore-net:
+        aliases:
+          - performance-engine
+          - anomaly-detection
 
   telemetry-collector:
     build:
@@ -131,7 +143,6 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       PORT: 8787
-      COLLECTOR_URL: http://127.0.0.1:8787
       PROMETHEUS_URL: http://prometheus:9090
       JAEGER_URL: http://jaeger:16686
       LOKI_URL: http://loki:3100
@@ -143,7 +154,6 @@ services:
       pscore-net:
         aliases:
           - telemetry-collector
-          - anomaly-detection
     deploy:
       resources:
         limits:

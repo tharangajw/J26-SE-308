@@ -1,302 +1,5 @@
 [
   {
-    "timestampMs": 1792944257157,
-    "timeSlot": "16:04:17",
-    "overallPScore": 80.6,
-    "driftHealthScore": 85.7,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944257856,
-    "timeSlot": "16:04:17",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944272144,
-    "timeSlot": "16:04:32",
-    "overallPScore": 46.3,
-    "driftHealthScore": 0.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944276507,
-    "timeSlot": "16:04:36",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944282150,
-    "timeSlot": "16:04:42",
-    "overallPScore": 85.8,
-    "driftHealthScore": 98.8,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944285731,
-    "timeSlot": "16:04:45",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944302214,
-    "timeSlot": "16:05:02",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944312152,
-    "timeSlot": "16:05:12",
-    "overallPScore": 54.4,
-    "driftHealthScore": 20.2,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944313565,
-    "timeSlot": "16:05:13",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944322155,
-    "timeSlot": "16:05:22",
-    "overallPScore": 71.2,
-    "driftHealthScore": 62.2,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944322802,
-    "timeSlot": "16:05:22",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944341403,
-    "timeSlot": "16:05:41",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944347279,
-    "timeSlot": "16:05:47",
-    "overallPScore": 84.9,
-    "driftHealthScore": 96.5,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944350734,
-    "timeSlot": "16:05:50",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944354310,
-    "timeSlot": "16:05:54",
-    "overallPScore": 73.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 33.2,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944357146,
-    "timeSlot": "16:05:57",
-    "overallPScore": 85.3,
-    "driftHealthScore": 97.4,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944360457,
-    "timeSlot": "16:06:00",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944363531,
-    "timeSlot": "16:06:03",
-    "overallPScore": 33.3,
-    "driftHealthScore": 0.0,
-    "fanOutHealthScore": 33.2,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944370259,
-    "timeSlot": "16:06:10",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792944391275,
-    "timeSlot": "16:06:31",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945215024,
-    "timeSlot": "16:20:15",
-    "overallPScore": 81.8,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 77.5,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945224594,
-    "timeSlot": "16:20:24",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945243532,
-    "timeSlot": "16:20:43",
-    "overallPScore": 86.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945249220,
-    "timeSlot": "16:20:49",
-    "overallPScore": 85.1,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 93.8,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945264888,
-    "timeSlot": "16:21:04",
-    "overallPScore": 85.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 94.7,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945268220,
-    "timeSlot": "16:21:08",
-    "overallPScore": 73.3,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 33.2,
-    "anomalyHealthScore": 100.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945277318,
-    "timeSlot": "16:21:17",
-    "overallPScore": 70.1,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 33.2,
-    "anomalyHealthScore": 84.1,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945293054,
-    "timeSlot": "16:21:33",
-    "overallPScore": 83.1,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 83.9,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792945294985,
-    "timeSlot": "16:21:34",
-    "overallPScore": 75.8,
-    "driftHealthScore": 82.7,
-    "fanOutHealthScore": 65.8,
-    "anomalyHealthScore": 82.1,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792947362489,
-    "timeSlot": "16:56:02",
-    "overallPScore": 60.1,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 24.8,
-    "anomalyHealthScore": 51.0,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792947363502,
-    "timeSlot": "16:56:03",
-    "overallPScore": 82.8,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 63.1,
-    "anomalyHealthScore": 87.8,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792947373351,
-    "timeSlot": "16:56:13",
-    "overallPScore": 53.3,
-    "driftHealthScore": 26.2,
-    "fanOutHealthScore": 63.1,
-    "anomalyHealthScore": 87.8,
-    "apdexScore": 0.0
-  },
-  {
-    "timestampMs": 1792947378414,
-    "timeSlot": "16:56:18",
-    "overallPScore": 82.8,
-    "driftHealthScore": 100.0,
-    "fanOutHealthScore": 63.1,
-    "anomalyHealthScore": 87.8,
-    "apdexScore": 0.0
-  },
-  {
     "timestampMs": 1792947393532,
     "timeSlot": "16:56:33",
     "overallPScore": 63.3,
@@ -357,6 +60,303 @@
     "driftHealthScore": 47.7,
     "fanOutHealthScore": 33.2,
     "anomalyHealthScore": 51.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792984852807,
+    "timeSlot": "03:20:52",
+    "overallPScore": 76.5,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 50.8,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986594593,
+    "timeSlot": "03:49:54",
+    "overallPScore": 73.3,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 33.2,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986594867,
+    "timeSlot": "03:49:54",
+    "overallPScore": 83.9,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 87.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986604760,
+    "timeSlot": "03:50:04",
+    "overallPScore": 73.3,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 33.2,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986605053,
+    "timeSlot": "03:50:05",
+    "overallPScore": 86.3,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986614882,
+    "timeSlot": "03:50:14",
+    "overallPScore": 67.0,
+    "driftHealthScore": 57.6,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 88.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986620546,
+    "timeSlot": "03:50:20",
+    "overallPScore": 83.8,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 87.1,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986637334,
+    "timeSlot": "03:50:37",
+    "overallPScore": 73.3,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 33.2,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986637742,
+    "timeSlot": "03:50:37",
+    "overallPScore": 69.5,
+    "driftHealthScore": 63.9,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 88.2,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986646422,
+    "timeSlot": "03:50:46",
+    "overallPScore": 73.3,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 33.2,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986656644,
+    "timeSlot": "03:50:56",
+    "overallPScore": 77.8,
+    "driftHealthScore": 84.6,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 88.1,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986664513,
+    "timeSlot": "03:51:04",
+    "overallPScore": 83.9,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 65.8,
+    "anomalyHealthScore": 88.1,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986779444,
+    "timeSlot": "03:52:59",
+    "overallPScore": 90.0,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 75.0,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986779571,
+    "timeSlot": "03:52:59",
+    "overallPScore": 81.7,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 100.0,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986788771,
+    "timeSlot": "03:53:08",
+    "overallPScore": 79.9,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 75.0,
+    "anomalyHealthScore": 49.5,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986788905,
+    "timeSlot": "03:53:08",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986806292,
+    "timeSlot": "03:53:26",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986814530,
+    "timeSlot": "03:53:34",
+    "overallPScore": 70.7,
+    "driftHealthScore": 85.1,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986824562,
+    "timeSlot": "03:53:44",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986849513,
+    "timeSlot": "03:54:09",
+    "overallPScore": 74.4,
+    "driftHealthScore": 94.5,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986852940,
+    "timeSlot": "03:54:12",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986862103,
+    "timeSlot": "03:54:22",
+    "overallPScore": 69.0,
+    "driftHealthScore": 81.1,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986871250,
+    "timeSlot": "03:54:31",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986895316,
+    "timeSlot": "03:54:55",
+    "overallPScore": 69.5,
+    "driftHealthScore": 82.3,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986898809,
+    "timeSlot": "03:54:58",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986915394,
+    "timeSlot": "03:55:15",
+    "overallPScore": 71.8,
+    "driftHealthScore": 88.1,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792986926237,
+    "timeSlot": "03:55:26",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792987399800,
+    "timeSlot": "04:03:19",
+    "overallPScore": 56.6,
+    "driftHealthScore": 50.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792987418029,
+    "timeSlot": "04:03:38",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792987552091,
+    "timeSlot": "04:05:52",
+    "overallPScore": 79.9,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 75.0,
+    "anomalyHealthScore": 49.5,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792987570529,
+    "timeSlot": "04:06:10",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792987587005,
+    "timeSlot": "04:06:27",
+    "overallPScore": 72.2,
+    "driftHealthScore": 88.9,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
+    "apdexScore": 0.0
+  },
+  {
+    "timestampMs": 1792987596985,
+    "timeSlot": "04:06:36",
+    "overallPScore": 76.6,
+    "driftHealthScore": 100.0,
+    "fanOutHealthScore": 54.1,
+    "anomalyHealthScore": 74.7,
     "apdexScore": 0.0
   }
 ]

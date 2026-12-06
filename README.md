@@ -129,6 +129,21 @@ docker compose up --build
 
 Open the frontend at `http://localhost:5173`. Stop the services with `Ctrl+C`, or run `docker compose down` in another terminal. The resilience API is available at `http://localhost:3010` and the telemetry collector at `http://localhost:8787`. Docker Compose reads optional `GEMINI_API_KEY` and `GEMINI_MODEL` values from the root `.env` file for resilience insights.
 
+### Operational refresh cadence
+
+| Component | Cadence |
+|---|---|
+| Raw Prometheus telemetry | Scrape every 30 seconds |
+| Anomaly detection | Score a rolling five-minute feature window; refresh the anomaly view every five minutes |
+| Live P-Score | Re-evaluate and refresh the dashboard every minute |
+| Fan-out topology | Refresh every 15 minutes or when a container deployment changes |
+| Historical drift | Add a record on deployment changes and once per day |
+| Maturity tier | Use the trailing 60-minute average of minute-level P-Score history |
+| Elasticity signals | Update when a replica-count change is observed during telemetry collection |
+| Isolation Forest retraining | Bootstrap after 20 real samples, then retrain weekly when new samples are available |
+
+Elasticity changes are detected from collected replica state; the collector does not currently maintain a Kubernetes watch stream.
+
 ### Prerequisites
 - Docker + Kubernetes (minikube / kind / cloud sandbox)
 - Prometheus · Jaeger · Grafana Loki · Grafana

@@ -37,7 +37,7 @@ export const AnomalyPanel: React.FC = () => {
 
   useEffect(() => {
     fetchLiveAnomalies();
-    const interval = setInterval(fetchLiveAnomalies, 10000);
+    const interval = setInterval(fetchLiveAnomalies, 5 * 60_000);
     return () => clearInterval(interval);
   }, []);
 

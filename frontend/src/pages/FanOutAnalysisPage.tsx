@@ -354,7 +354,7 @@ export const FanOutAnalysisPage: React.FC = () => {
     fetchLiveTopology();
     const id = setInterval(() => {
       fetchLiveTopology();
-    }, 5000);
+    }, 15 * 60_000);
     return () => clearInterval(id);
   }, [fetchLiveTopology]);
 

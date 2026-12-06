@@ -91,7 +91,7 @@ export const PipelineNormalization: React.FC<PipelineNormalizationProps> = ({ se
 
   useEffect(() => {
     loadLiveTelemetry();
-    const timer = setInterval(loadLiveTelemetry, 5000);
+    const timer = setInterval(loadLiveTelemetry, 30_000);
     return () => clearInterval(timer);
   }, [loadLiveTelemetry]);
 

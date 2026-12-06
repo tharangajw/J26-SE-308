@@ -55,7 +55,7 @@ export const RecommendationPanel: React.FC = () => {
       }
     };
     fetchLiveRecs();
-    const timer = setInterval(fetchLiveRecs, 8000);
+    const timer = setInterval(fetchLiveRecs, 60_000);
     return () => {
       mounted = false;
       clearInterval(timer);
