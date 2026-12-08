@@ -7,12 +7,13 @@ import { useTelemetry } from '../../context/TelemetryContext';
 export const MaturityScore: React.FC = () => {
   const { oScore, telemetry } = useTelemetry();
   const [livePerfScore, setLivePerfScore] = useState<number | null>(null);
+  const [smoothedPerfScore, setSmoothedPerfScore] = useState<number | null>(null);
   const [score, setScore] = useState(0);
 
   useEffect(() => {
     let mounted = true;
     const fetchLivePerf = async () => {
-      const urls = ['/api/anomaly/pscore/evaluate', 'http://localhost:18002/pscore/evaluate'];
+      const urls = ['/api/anomaly/pscore/evaluate', 'http://localhost:8000/pscore/evaluate', 'http://localhost:18002/pscore/evaluate'];
       for (const url of urls) {
         try {
           const res = await fetch(url);
@@ -20,6 +21,10 @@ export const MaturityScore: React.FC = () => {
             const data = await res.json();
             if (mounted && typeof data.overallPScore === 'number') {
               setLivePerfScore(Number(data.overallPScore.toFixed(1)));
+              const maturityScore = typeof data.maturityScore === 'number'
+                ? data.maturityScore
+                : data.overallPScore;
+              setSmoothedPerfScore(Number(maturityScore.toFixed(1)));
             }
             break;
           }
@@ -29,7 +34,7 @@ export const MaturityScore: React.FC = () => {
       }
     };
     fetchLivePerf();
-    const timer = setInterval(fetchLivePerf, 8000);
+    const timer = setInterval(fetchLivePerf, 60_000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -38,11 +43,11 @@ export const MaturityScore: React.FC = () => {
 
   // Recompute overall score incorporating live Performance P-Score when available
   const targetScore =
-    livePerfScore !== null
+    smoothedPerfScore !== null
       ? Number(
           (
             (mockAssessmentData.dimensions.cicd.score +
-              livePerfScore +
+              smoothedPerfScore +
               mockAssessmentData.dimensions.observability.score +
               mockAssessmentData.dimensions.faultTolerance.score) /
             4

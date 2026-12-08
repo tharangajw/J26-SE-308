@@ -21,7 +21,7 @@ export const RecommendationPanel: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     const fetchLiveRecs = async () => {
-      const urls = ['/api/anomaly/pscore/evaluate', 'http://localhost:18002/pscore/evaluate'];
+      const urls = ['/api/anomaly/pscore/evaluate', 'http://localhost:8000/pscore/evaluate', 'http://localhost:18002/pscore/evaluate'];
       for (const url of urls) {
         try {
           const res = await fetch(url);
@@ -55,7 +55,7 @@ export const RecommendationPanel: React.FC = () => {
       }
     };
     fetchLiveRecs();
-    const timer = setInterval(fetchLiveRecs, 8000);
+    const timer = setInterval(fetchLiveRecs, 60_000);
     return () => {
       mounted = false;
       clearInterval(timer);
