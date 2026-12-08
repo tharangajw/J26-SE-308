@@ -58,7 +58,10 @@ const readJsonBody = async (req: import('node:http').IncomingMessage): Promise<a
 createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
   if (request.method === 'OPTIONS') return sendJson(response, 204, {});
-  if (request.method !== 'GET' && !(request.method === 'POST' && url.pathname === '/api/telemetry/report/save')) {
+  const isAllowedPost =
+    request.method === 'POST' &&
+    (url.pathname === '/api/telemetry/report/save' || url.pathname === '/api/telemetry/pscore-history');
+  if (request.method !== 'GET' && !isAllowedPost) {
     return sendJson(response, 405, { error: 'Method not allowed' });
   }
 
@@ -238,6 +241,22 @@ createServer(async (request, response) => {
     const limit = Number(url.searchParams.get('limit') || 20);
     const history = await telemetryMongo.getPScoreReportHistory(service, limit);
     return sendJson(response, 200, { service: service || 'all', count: history.length, history });
+  }
+
+  if (url.pathname === '/api/telemetry/pscore-history' && request.method === 'POST') {
+    try {
+      const payload = await readJsonBody(request);
+      const res = await telemetryMongo.savePScoreHistoryPoint(payload);
+      return sendJson(response, 200, res);
+    } catch (err: any) {
+      return sendJson(response, 400, { success: false, error: err?.message || 'Invalid JSON body' });
+    }
+  }
+
+  if (url.pathname === '/api/telemetry/pscore-history' && request.method === 'GET') {
+    const limit = Number(url.searchParams.get('limit') || 60);
+    const history = await telemetryMongo.getPScoreHistory(limit);
+    return sendJson(response, 200, { count: history.length, history });
   }
 
   return sendJson(response, 404, { error: 'Route not found' });

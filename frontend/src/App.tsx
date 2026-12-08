@@ -10,8 +10,6 @@ import { Reports } from './pages/Reports';
 import { Observability } from './pages/Observability';
 import { ObservabilityDashboard } from './pages/ObservabilityDashboard';
 import { ObservabilityHistory } from './pages/ObservabilityHistory';
-import { PerformanceDataCollection } from './pages/PerformanceDataCollection';
-// Data pipeline outputs merged directly into drift/collection flow
 import { DriftAnalysisPage } from './pages/DriftAnalysisPage';
 import { AnomalyDetectionPage } from './pages/AnomalyDetectionPage';
 import { FanOutAnalysisPage } from './pages/FanOutAnalysisPage';
@@ -49,7 +47,7 @@ function App() {
             <Route path="dimensions/observability/calculation" element={<Observability />} />
             <Route path="dimensions/observability/history" element={<ObservabilityHistory />} />
             <Route path="dimensions/performance" element={<PerformanceDimensionPage />} />
-            <Route path="dimensions/performance/collection" element={<PerformanceDataCollection />} />
+            <Route path="dimensions/performance/collection" element={<Navigate to="/dimensions/performance/drift" replace />} />
             <Route path="dimensions/performance/pipeline" element={<Navigate to="/dimensions/performance/drift" replace />} />
             <Route path="dimensions/performance/drift" element={<DriftAnalysisPage />} />
             <Route path="dimensions/performance/fanout" element={<FanOutAnalysisPage />} />

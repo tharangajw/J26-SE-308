@@ -1,0 +1,115 @@
+{
+  "dataset": "DeathStarBench SocialNetwork Empirical Interference Dataset (5s Grid)",
+  "generatedAt": "2026-12-07T05:13:03Z",
+  "splitStrategy": "GroupShuffleSplit 70% Train / 30% Test by experiment_id (Zero Data Leakage)",
+  "totalRows": 17194,
+  "totalExperiments": 174,
+  "trainExperiments": 121,
+  "testExperiments": 53,
+  "deployedModelEvaluation": {
+    "featureColumns": [
+      "cpu_norm",
+      "memory_norm",
+      "latency_norm",
+      "error_rate"
+    ],
+    "contamination": 0.05,
+    "trainNormalRows": 5492,
+    "unseenTestRows": 5460,
+    "precision": 0.851,
+    "recall": 0.3022,
+    "f1Score": 0.446,
+    "rocAuc": 0.7873,
+    "prAuc": 0.7722,
+    "confusionMatrix": {
+      "tp": 845,
+      "fp": 148,
+      "fn": 1951,
+      "tn": 2516
+    },
+    "falsePositiveReductionPercent": 40.32,
+    "coldStartFilterAccuracyPercent": 100.0,
+    "faultTypeBreakdown": {
+      "cpu": {
+        "precision": 0.8529,
+        "recall": 0.3802,
+        "f1Score": 0.5259,
+        "rocAuc": 0.7726,
+        "tp": 771,
+        "fp": 133,
+        "fn": 1257
+      },
+      "mem": {
+        "precision": 0.9167,
+        "recall": 0.1347,
+        "f1Score": 0.2349,
+        "rocAuc": 0.7009,
+        "tp": 66,
+        "fp": 6,
+        "fn": 424
+      },
+      "net": {
+        "precision": 0.4706,
+        "recall": 0.0288,
+        "f1Score": 0.0543,
+        "rocAuc": 0.4789,
+        "tp": 8,
+        "fp": 9,
+        "fn": 270
+      }
+    }
+  },
+  "causalRollingEvaluation": {
+    "featureColumns": [
+      "cpu_rel_norm_roll",
+      "mem_rel_norm_roll",
+      "lat_rel_norm_roll",
+      "tail_amp_norm_roll"
+    ],
+    "contamination": 0.3,
+    "trainNormalRows": 5492,
+    "unseenTestRows": 5460,
+    "precision": 0.7173,
+    "recall": 0.6824,
+    "f1Score": 0.6994,
+    "rocAuc": 0.767,
+    "prAuc": 0.726,
+    "confusionMatrix": {
+      "tp": 1908,
+      "fp": 752,
+      "fn": 888,
+      "tn": 1912
+    },
+    "falsePositiveReductionPercent": 11.74,
+    "coldStartFilterAccuracyPercent": 100.0,
+    "faultTypeBreakdown": {
+      "cpu": {
+        "precision": 0.671,
+        "recall": 0.5631,
+        "f1Score": 0.6123,
+        "rocAuc": 0.756,
+        "tp": 1142,
+        "fp": 560,
+        "fn": 886
+      },
+      "mem": {
+        "precision": 0.8109,
+        "recall": 0.998,
+        "f1Score": 0.8948,
+        "rocAuc": 0.4595,
+        "tp": 489,
+        "fp": 114,
+        "fn": 1
+      },
+      "net": {
+        "precision": 0.7803,
+        "recall": 0.9964,
+        "f1Score": 0.8752,
+        "rocAuc": 0.4144,
+        "tp": 277,
+        "fp": 78,
+        "fn": 1
+      }
+    }
+  }
+}

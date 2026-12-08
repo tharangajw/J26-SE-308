@@ -56,6 +56,7 @@ class PScoreAndRecommendationEngine:
         detector: AnomalyDetectionService,
         collector_url: str = "http://telemetry-collector:8787",
         history_path: Optional[str] = None,
+        sync_to_collector: Optional[bool] = None,
     ):
         self.detector = detector
         self.collector_url = collector_url
@@ -64,6 +65,12 @@ class PScoreAndRecommendationEngine:
             "fanout": 0.40,
             "anomaly": 0.20,
         }
+        self.sync_to_collector = (
+            bool(sync_to_collector)
+            if sync_to_collector is not None
+            else (history_path is None)
+        )
+        self._mongo_history_synced = False
         self.history_path = history_path or os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "data",
@@ -75,7 +82,7 @@ class PScoreAndRecommendationEngine:
         self.anomaly_sample_windows: Dict[str, List[Dict[str, Any]]] = {}
         self._load_pscore_history()
 
-    # Loads the recent sliding history of cluster P-Score snapshots from persistent JSON storage.
+    # Loads the recent sliding history of cluster P-Score snapshots from MongoDB (with JSON fallback).
     def _load_pscore_history(self) -> None:
         try:
             if os.path.exists(self.history_path):
@@ -91,6 +98,27 @@ class PScoreAndRecommendationEngine:
             logger.exception("Unable to load P-Score history")
             self.pscore_history = []
 
+        if self.sync_to_collector:
+            self._sync_history_from_mongo()
+
+    def _sync_history_from_mongo(self) -> bool:
+        resp = self._fetch_json(
+            f"/api/telemetry/pscore-history?limit={self.max_history_points}",
+            timeout=1.5,
+        )
+        if not isinstance(resp, dict) or not isinstance(resp.get("history"), list):
+            return False
+
+        self._mongo_history_synced = True
+        mongo_points = resp["history"][-self.max_history_points :]
+        if mongo_points:
+            self.pscore_history = mongo_points
+            self._last_recorded_ts = (
+                float(self.pscore_history[-1].get("timestampMs", 0)) / 1000.0
+            )
+            self._persist_pscore_history()
+        return True
+
     # Writes the in-memory P-Score trend history to disk for persistent dashboard charting.
     def _persist_pscore_history(self) -> None:
         try:
@@ -101,7 +129,7 @@ class PScoreAndRecommendationEngine:
             logger.exception("Unable to persist P-Score history")
 
     # Records one time-stamped cluster score snapshot per minute
-    # to maintain an informative historical trajectory without flooding disk I/O.
+    # and persists it to both MongoDB (via telemetry-collector) and local JSON cache.
     def _record_pscore_snapshot(
         self,
         overall_pscore: float,
@@ -134,6 +162,8 @@ class PScoreAndRecommendationEngine:
                 ]
             self._last_recorded_ts = now
             self._persist_pscore_history()
+            if self.sync_to_collector:
+                self._post_json("/api/telemetry/pscore-history", entry, timeout=1.0)
 
         return self.pscore_history
 
@@ -147,6 +177,31 @@ class PScoreAndRecommendationEngine:
             url = f"{base}{path}"
             try:
                 req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        return json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                continue
+        return None
+
+    def _post_json(
+        self, path: str, payload: Dict[str, Any], timeout: float = 1.0
+    ) -> Optional[Dict[str, Any]]:
+        base_urls = list(dict.fromkeys([
+            self.collector_url.rstrip("/"),
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+        ]))
+        body = json.dumps(payload).encode("utf-8")
+        for base in base_urls:
+            url = f"{base}{path}"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     if resp.status == 200:
                         return json.loads(resp.read().decode("utf-8"))
@@ -543,6 +598,9 @@ class PScoreAndRecommendationEngine:
         pairwise_judgments: Optional[Dict[str, Optional[float]]] = None,
     ) -> Dict[str, Any]:
         start_t = time.perf_counter()
+
+        if self.sync_to_collector and not self._mongo_history_synced:
+            self._sync_history_from_mongo()
 
         w_drift = float((custom_weights or {}).get("drift", self.default_weights["drift"]))
         w_fanout = float((custom_weights or {}).get("fanout", self.default_weights["fanout"]))

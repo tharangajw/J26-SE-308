@@ -309,15 +309,22 @@ export const AnomalyDetectionPage: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-amber-400">
-              Step 3C of 4 — Sub-Engine 3: Unsupervised ML Runtime Anomaly (20% P-Score Weight)
+              Step 1C — Sub-Engine 3: Unsupervised ML Runtime Anomaly (20% P-Score Weight)
             </p>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
               FastAPI :8000 Online
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-400">
-              Isolation Forest Trained
+              {health?.model_source === 'deathstarbench_trained'
+                ? `DeathStarBench Trained (${(health.trained_samples_count ?? 0).toLocaleString()} baseline samples)`
+                : 'Isolation Forest Trained'}
             </span>
+            {health?.benchmark_summary?.precision !== undefined && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-0.5 font-mono text-[11px] text-violet-300">
+                P: {(health.benchmark_summary.precision * 100).toFixed(1)}% · AUC: {(health.benchmark_summary.rocAuc ?? 0).toFixed(2)} · 90s Filter: {health.benchmark_summary.coldStartFilterAccuracyPercent ?? 100}%
+              </span>
+            )}
           </div>
           <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-text-primary">
             Performance Anomaly Detection &amp; 90s Startup Filter

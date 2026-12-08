@@ -13,6 +13,9 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 3000,
+    watch: {
+      usePolling: process.env.CHOKIDAR_USEPOLLING === 'true',
+    },
     proxy: {
       '/api/observability': {
         target: process.env.OBSERVABILITY_PROXY_TARGET || 'http://localhost:18011',

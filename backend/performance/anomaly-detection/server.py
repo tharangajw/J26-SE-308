@@ -8,7 +8,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import Response, JSONResponse
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
@@ -242,14 +242,45 @@ def record_live_traffic(
     return result
 
 
-# Health check endpoint returning runtime status and trained state of the Isolation Forest model.
+# Health check endpoint returning runtime status, trained source, and empirical benchmark summary.
 @app.get("/health")
 def health_check():
+    bench = detector.load_benchmark_report()
+    summary = None
+    if bench:
+        primary = bench.get("deployedModelEvaluation") or bench.get("causalRollingEvaluation") or {}
+        summary = {
+            "dataset": bench.get("dataset"),
+            "trainExperiments": bench.get("trainExperiments"),
+            "testExperiments": bench.get("testExperiments"),
+            "precision": primary.get("precision"),
+            "recall": primary.get("recall"),
+            "f1Score": primary.get("f1Score"),
+            "rocAuc": primary.get("rocAuc"),
+            "coldStartFilterAccuracyPercent": primary.get("coldStartFilterAccuracyPercent"),
+            "causalRollingF1": (bench.get("causalRollingEvaluation") or {}).get("f1Score"),
+        }
     return {
         "status": "ONLINE",
         "model_trained": detector.is_trained,
+        "model_source": detector.model_source,
+        "trained_samples_count": max(detector.trained_samples_count, len(detector.real_training_samples)),
+        "contamination": detector.contamination,
+        "benchmark_summary": summary,
         "engine": "Python 3.11 FastAPI (Isolation Forest + Pandas Pipeline + Composite P-Score)",
     }
+
+
+@app.get("/model/benchmarks")
+def get_model_benchmarks():
+    report = detector.load_benchmark_report()
+    if not report:
+        return {
+            "available": False,
+            "model_source": detector.model_source,
+            "message": "Run train_and_evaluate.py to generate empirical DeathStarBench evaluation metrics.",
+        }
+    return {"available": True, **report}
 
 
 # Direct ML inference endpoint accepting a 4D normalized vector [CPU, RAM, Latency, Errors]
@@ -529,7 +560,6 @@ def get_multi_pillar_maturity(
     target_eval = svc_evals[0] if svc_evals else None
 
     p_score = target_eval["pScore"] if target_eval else cluster_eval.get("overallPScore", 78.5)
-    maturity_tier = target_eval["maturityTier"]["shortLabel"] if target_eval else "Level 3: Resilient & Tuned"
 
     # 2. Probe Observability Engine (:8010)
     o_score = 85.0
@@ -641,14 +671,28 @@ def export_research_benchmarks(
     )
     eval_result = pscore_engine.evaluate_cluster_pscore(req_list, latest_telemetry)
 
-    # Collect ground-truth model benchmarking metrics
-    eval_samples = [
-        {"cpu_norm": 0.2, "memory_norm": 0.3, "latency_norm": 0.1, "error_rate": 0.0, "pod_uptime_sec": 300.0, "is_anomaly": False},
-        {"cpu_norm": 0.95, "memory_norm": 0.90, "latency_norm": 0.85, "error_rate": 0.15, "pod_uptime_sec": 300.0, "is_anomaly": True},
-        {"cpu_norm": 0.92, "memory_norm": 0.85, "latency_norm": 0.55, "error_rate": 0.0, "pod_uptime_sec": 40.0, "is_anomaly": False},
-    ]
-    import pandas as pd
-    bench_metrics = detector.benchmark_performance(pd.DataFrame(eval_samples))
+    # Prefer persisted real DeathStarBench leak-free benchmark metrics when available
+    saved_report = detector.load_benchmark_report()
+    if saved_report and isinstance(saved_report.get("deployedModelEvaluation"), dict):
+        dep = saved_report["deployedModelEvaluation"]
+        bench_metrics = {
+            "precision": dep.get("precision", 0.0),
+            "recall": dep.get("recall", 0.0),
+            "f1_score": dep.get("f1Score", 0.0),
+            "roc_auc": dep.get("rocAuc", 0.0),
+            "pr_auc": dep.get("prAuc", 0.0),
+            "false_positive_reduction_percent": dep.get("falsePositiveReductionPercent", 0.0),
+            "cold_start_filter_accuracy_percent": dep.get("coldStartFilterAccuracyPercent", 100.0),
+            "source": saved_report.get("dataset", "DeathStarBench"),
+        }
+    else:
+        eval_samples = [
+            {"cpu_norm": 0.2, "memory_norm": 0.3, "latency_norm": 0.1, "error_rate": 0.0, "pod_uptime_sec": 300.0, "is_anomaly": False},
+            {"cpu_norm": 0.95, "memory_norm": 0.90, "latency_norm": 0.85, "error_rate": 0.15, "pod_uptime_sec": 300.0, "is_anomaly": True},
+            {"cpu_norm": 0.92, "memory_norm": 0.85, "latency_norm": 0.55, "error_rate": 0.0, "pod_uptime_sec": 40.0, "is_anomaly": False},
+        ]
+        import pandas as pd
+        bench_metrics = detector.benchmark_performance(pd.DataFrame(eval_samples))
 
     if format.lower() == "csv":
         output = io.StringIO()
@@ -728,11 +772,17 @@ def export_research_benchmarks(
         "researchTitle": "Adaptive Microservice Quality & Maturity Evaluation Engine (P-Score)",
         "modelEvaluation": {
             "modelAlgorithm": "Isolation Forest (Unsupervised) + Cao & Long 90s Startup Filter",
-            "precision": bench_metrics.get("precision", 0.92),
-            "recall": bench_metrics.get("recall", 0.88),
-            "falsePositiveReductionPercent": bench_metrics.get("false_positive_reduction_percent", 68.4),
+            "modelSource": detector.model_source,
+            "precision": bench_metrics.get("precision", 0.0),
+            "recall": bench_metrics.get("recall", 0.0),
+            "f1Score": bench_metrics.get("f1_score"),
+            "rocAuc": bench_metrics.get("roc_auc"),
+            "prAuc": bench_metrics.get("pr_auc"),
+            "falsePositiveReductionPercent": bench_metrics.get("false_positive_reduction_percent", 0.0),
+            "coldStartFilterAccuracyPercent": bench_metrics.get("cold_start_filter_accuracy_percent"),
             "startupExclusionWindowSec": 90.0,
-            "trainedSamplesCount": len(detector.real_training_samples),
+            "trainedSamplesCount": max(detector.trained_samples_count, len(detector.real_training_samples)),
+            "empiricalBenchmarkReport": saved_report,
         },
         "ahpConsistencyAnalysis": eval_result.get("ahpValidation", {}),
         "clusterApdexAndTail": eval_result.get("clusterApdex", {}),
