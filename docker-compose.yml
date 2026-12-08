@@ -21,6 +21,8 @@ services:
     depends_on:
       - resilience-api
       - performance-engine
+      - telemetry-collector
+      - observability-engine
     networks:
       - pscore-net
 
@@ -147,10 +149,20 @@ services:
     container_name: pscore-performance-engine
     ports:
       - "8000:8000"
-=========
       - "18002:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      COLLECTOR_URL: http://telemetry-collector:8787
+    depends_on:
+      - telemetry-collector
     networks:
-      - pscore-net
+      pscore-net:
+        aliases:
+          - performance-engine
+          - anomaly-detection
 
   telemetry-collector:
     build:
@@ -158,7 +170,6 @@ services:
       dockerfile: Dockerfile
     container_name: pscore-telemetry-collector
     ports:
->>>>>>>>> Temporary merge branch 2
       - "8787:8787"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
