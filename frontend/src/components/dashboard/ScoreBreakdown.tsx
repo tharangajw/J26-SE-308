@@ -30,7 +30,7 @@ export const ScoreBreakdown: React.FC = () => {
       }
     };
     fetchLivePerf();
-    const timer = setInterval(fetchLivePerf, 8000);
+    const timer = setInterval(fetchLivePerf, 60_000);
     return () => {
       mounted = false;
       clearInterval(timer);

@@ -25,6 +25,20 @@ export interface AnomalyInferenceResponse {
 export interface AnomalyServiceHealth {
   status: string;
   model_trained: boolean;
+  model_source?: string;
+  trained_samples_count?: number;
+  contamination?: number;
+  benchmark_summary?: {
+    dataset?: string;
+    trainExperiments?: number;
+    testExperiments?: number;
+    precision?: number;
+    recall?: number;
+    f1Score?: number;
+    rocAuc?: number;
+    coldStartFilterAccuracyPercent?: number;
+    causalRollingF1?: number;
+  } | null;
 }
 
 export interface ServiceAnomalyEvaluation {

@@ -399,7 +399,7 @@ export const PerformanceDimensionPage: React.FC = () => {
 
   useEffect(() => {
     fetchCompositePScore();
-    const interval = setInterval(fetchCompositePScore, 5000);
+    const interval = setInterval(fetchCompositePScore, 60_000);
     return () => clearInterval(interval);
   }, [fetchCompositePScore]);
 

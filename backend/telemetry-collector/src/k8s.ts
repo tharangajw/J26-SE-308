@@ -4,6 +4,13 @@ import { DockerCollector } from './docker.js';
 export class K8sCollector {
   private endpoint: string;
   private dockerCollector: DockerCollector;
+  private observedScalingState = new Map<string, {
+    desiredReplicas: number;
+    readyReplicas: number;
+    hpaTriggerEvents: number;
+    pendingSince: number | null;
+    lastSpinUpLagSec: number;
+  }>();
 
   constructor(endpoint: string = 'http://localhost:8001') {
     this.endpoint = endpoint;
@@ -26,6 +33,27 @@ export class K8sCollector {
         const data = await response.json();
         const replicas = Number(data.status?.replicas ?? 1);
         const readyReplicas = Number(data.status?.readyReplicas ?? 0);
+        const previous = this.observedScalingState.get(serviceId);
+        let hpaTriggerEvents = previous?.hpaTriggerEvents ?? 0;
+        let pendingSince = previous?.pendingSince ?? null;
+        let podSpinUpLagSec = previous?.lastSpinUpLagSec ?? 0;
+
+        if (previous && replicas !== previous.desiredReplicas) {
+          hpaTriggerEvents += 1;
+          pendingSince = Date.now();
+        }
+        if (pendingSince !== null && readyReplicas >= replicas) {
+          podSpinUpLagSec = parseFloat(((Date.now() - pendingSince) / 1000).toFixed(2));
+          pendingSince = null;
+        }
+
+        this.observedScalingState.set(serviceId, {
+          desiredReplicas: replicas,
+          readyReplicas,
+          hpaTriggerEvents,
+          pendingSince,
+          lastSpinUpLagSec: podSpinUpLagSec,
+        });
 
         const creationTs = data.metadata?.creationTimestamp ? Date.parse(data.metadata.creationTimestamp) : NaN;
         const conditions: any[] = Array.isArray(data.status?.conditions) ? data.status.conditions : [];
@@ -39,14 +67,18 @@ export class K8sCollector {
           uptimeSeconds = Math.max(0, Math.round((Date.now() - creationTs) / 1000));
         }
 
-        let podSpinUpLagSec = 0.0;
-        if (Number.isFinite(creationTs) && Number.isFinite(transitionTs) && transitionTs >= creationTs) {
+        if (
+          podSpinUpLagSec === 0 &&
+          Number.isFinite(creationTs) &&
+          Number.isFinite(transitionTs) &&
+          transitionTs >= creationTs
+        ) {
           podSpinUpLagSec = parseFloat(Math.min(120, (transitionTs - creationTs) / 1000).toFixed(2));
         }
 
         return {
           podReplicaCount: readyReplicas > 0 ? readyReplicas : replicas,
-          hpaTriggerEvents: Math.max(0, Number(data.status?.collisionCount ?? 0)),
+          hpaTriggerEvents,
           podSpinUpLagSec,
           uptimeSeconds,
         };

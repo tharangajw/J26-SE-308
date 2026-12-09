@@ -68,6 +68,9 @@ export class TelemetryMongoDatabase {
 
       const snapshots = this.db.collection('telemetry_snapshots');
       await snapshots.createIndex({ serviceId: 1, timestamp: -1 });
+
+      const pscoreHistory = this.db.collection('pscore_history');
+      await pscoreHistory.createIndex({ timestampMs: -1 });
     } catch {
       // Ignore index errors if already exist
     }
@@ -280,6 +283,56 @@ export class TelemetryMongoDatabase {
         ...d,
         _id: d._id.toString(),
       }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Persists a minute-level composite P-Score history snapshot to MongoDB.
+   */
+  public async savePScoreHistoryPoint(point: any): Promise<{ success: boolean; id?: string }> {
+    const isConnected = await this.connect();
+    if (!isConnected || !this.db) return { success: false };
+
+    try {
+      const col = this.db.collection('pscore_history');
+      const timestampMs = Number(point.timestampMs) || Date.now();
+      const doc = {
+        timestampMs,
+        timeSlot: String(point.timeSlot || new Date(timestampMs).toISOString().slice(11, 19)),
+        overallPScore: Number(point.overallPScore ?? 0),
+        driftHealthScore: Number(point.driftHealthScore ?? 0),
+        fanOutHealthScore: Number(point.fanOutHealthScore ?? 0),
+        anomalyHealthScore: Number(point.anomalyHealthScore ?? 0),
+        apdexScore: Number(point.apdexScore ?? 0),
+        createdAt: new Date(),
+      };
+      const res = await col.insertOne(doc);
+      return { success: true, id: res.insertedId.toString() };
+    } catch (err: any) {
+      console.warn('[TelemetryMongoDatabase] Failed to save P-Score history point:', err?.message);
+      return { success: false };
+    }
+  }
+
+  /**
+   * Retrieves the latest composite P-Score history snapshots from MongoDB in chronological order.
+   */
+  public async getPScoreHistory(limit: number = 60): Promise<any[]> {
+    const isConnected = await this.connect();
+    if (!isConnected || !this.db) return [];
+
+    try {
+      const col = this.db.collection('pscore_history');
+      const safeLimit = Math.max(1, Math.min(500, Number(limit) || 60));
+      const docs = await col
+        .find({}, { projection: { _id: 0, createdAt: 0 } })
+        .sort({ timestampMs: -1 })
+        .limit(safeLimit)
+        .toArray();
+
+      return docs.reverse();
     } catch {
       return [];
     }

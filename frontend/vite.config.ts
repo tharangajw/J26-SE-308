@@ -11,9 +11,11 @@ export default defineConfig({
     react()
   ],
   server: {
-    host: 'localhost',
-    port: process.env.VITE_DEV_PORT ? Number(process.env.VITE_DEV_PORT) : 5174,
-    strictPort: true,
+    host: '127.0.0.1',
+    port: 3000,
+    watch: {
+      usePolling: process.env.CHOKIDAR_USEPOLLING === 'true',
+    },
     proxy: {
       '/api/observability': {
         target: process.env.OBSERVABILITY_PROXY_TARGET || 'http://localhost:18011',
@@ -35,7 +37,7 @@ export default defineConfig({
         rewrite: (path) => path.replace(/^\/proxy\/jaeger/, '')
       },
       '/api/telemetry': {
-        target: 'http://localhost:8787',
+        target: process.env.TELEMETRY_PROXY_TARGET || 'http://localhost:8787',
         changeOrigin: true
       },
       '/api/anomaly': {

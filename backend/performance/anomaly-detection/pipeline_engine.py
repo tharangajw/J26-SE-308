@@ -16,7 +16,7 @@ class LiveTelemetryPipelineEngine:
         self.collector_url = collector_url
         # Rolling history of real snapshots per service: service_id -> list of raw dicts
         self.history_buffer: Dict[str, List[Dict[str, Any]]] = {}
-        self.max_buffer_len = 36  # 3 minutes of 5s samples
+        self.max_buffer_len = 60  # 5 minutes of 5s samples
 
         self.bounds = {
             "cpu_millicores": {"min": 0.0, "max": 2000.0},
@@ -27,15 +27,16 @@ class LiveTelemetryPipelineEngine:
             "error_rate": {"min": 0.0, "max": 1.0},
         }
 
-    # Performs HTTP GET requests with fallback hosts (localhost, container hostname, 127.0.0.1)
-    # to reliably retrieve JSON payloads from the telemetry collector daemon.
+    # Performs HTTP GET requests preferring the configured COLLECTOR_URL first,
+    # with localhost fallbacks for local non-Docker development.
     def _fetch_json(self, path: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
-        urls = [
-            f"http://localhost:8787{path}",
-            f"{self.collector_url}{path}",
-            f"http://127.0.0.1:8787{path}",
-        ]
-        for url in urls:
+        base_urls = list(dict.fromkeys([
+            self.collector_url.rstrip("/"),
+            "http://localhost:8787",
+            "http://127.0.0.1:8787",
+        ]))
+        for base in base_urls:
+            url = f"{base}{path}"
             try:
                 req = urllib.request.Request(url, method="GET")
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -87,6 +88,8 @@ class LiveTelemetryPipelineEngine:
 
         buf = self.history_buffer.setdefault(service_id, [])
         buf.append(record)
+        window_start_ms = ts_ms - 300_000
+        buf[:] = [sample for sample in buf if sample["timestamp_ms"] >= window_start_ms]
         if len(buf) > self.max_buffer_len:
             del buf[0 : len(buf) - self.max_buffer_len]
 
@@ -176,8 +179,8 @@ class LiveTelemetryPipelineEngine:
         if len(grid_df) >= 2:
             min_ts = int(grid_df["grid_ts_ms"].min())
             max_ts = int(grid_df["grid_ts_ms"].max())
-            # Cap grid range to last 2 minutes
-            min_ts = max(min_ts, max_ts - 120_000)
+            # Keep the full five-minute anomaly-analysis window.
+            min_ts = max(min_ts, max_ts - 300_000)
             full_grid = pd.DataFrame({"grid_ts_ms": list(range(min_ts, max_ts + 5000, 5000))})
             grid_df = pd.merge(full_grid, grid_df, on="grid_ts_ms", how="left")
 

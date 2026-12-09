@@ -1,49 +1,91 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { PageContainer } from '../components/layout/PageContainer';
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/Card';
-import { mockAssessmentData } from '../data/mockData';
 import { useTelemetry } from '../context/TelemetryContext';
 import { FileText, Download, Gauge } from 'lucide-react';
 
-const downloadPScoreDetails = () => {
-  const performance = mockAssessmentData.dimensions.performance;
-  const deductions = [
-    ['Response time', 7, 'P99 latency rises to 1.24 s during peak traffic.'],
-    ['Load testing', 6, 'Automated load tests are not yet part of the CI pipeline.'],
-    ['Performance regression', 5, 'No release gate currently protects the latency budget.'],
-    ['Resource utilization', 4, 'CPU reaches 88% under the midday workload spike.'],
-  ] as const;
+interface PScoreServiceEvaluation {
+  serviceId: string;
+  hasTelemetry: boolean;
+  pScore: number;
+  maturityTier: { tier: string };
+  apdexAndTail?: { apdexScore: number; tailLatencyRatio: number };
+  penalties: {
+    driftPenaltyPts: number;
+    fanOutPenaltyPts: number;
+    anomalyPenaltyPts: number;
+    totalPenaltyPts: number;
+  };
+  rawMetrics: {
+    avgResponseTimeMs: number;
+    p95LatencyMs: number;
+    p99LatencyMs?: number;
+  };
+  signals: {
+    driftScore: number;
+    fanOutScore: number;
+    directFanOutCount: number;
+    anomalyScore: number;
+    isAnomaly: boolean;
+  };
+}
+
+interface PScoreResponse {
+  evaluatedAt: number;
+  evaluationLatencyMs: number;
+  overallPScore: number;
+  maturityTier: { tier: string };
+  clusterSubScores: {
+    driftHealthScore: number;
+    fanOutHealthScore: number;
+    anomalyHealthScore: number;
+  };
+  serviceEvaluations: PScoreServiceEvaluation[];
+  recommendations: Array<{
+    title: string;
+    impact: string;
+    description: string;
+  }>;
+}
+
+const downloadPScoreDetails = (pScore: PScoreResponse | null) => {
+  if (!pScore) return;
+  const activeServices = pScore.serviceEvaluations.filter((service) => service.hasTelemetry);
+  const anomalies = activeServices.filter((service) => service.signals.isAnomaly).length;
+  const peakP99 = activeServices.reduce(
+    (peak, service) => Math.max(peak, service.rawMetrics.p99LatencyMs ?? 0),
+    0,
+  );
   const report = [
     'PERFORMANCE SCORE DETAILS',
-    `Project: ${mockAssessmentData.projectName}`,
-    `Assessment: ${mockAssessmentData.id}`,
+    'Project: Adaptive Microservice Quality & Maturity Evaluation Engine',
+    'Assessment: Live P-Score evaluation',
     `Generated: ${new Date().toISOString()}`,
+    `Evaluated at: ${new Date(pScore.evaluatedAt).toISOString()}`,
     '',
-    `P-Score: 78/100`,
-    'Maturity tier: Mature',
-    'Points deducted: 22',
+    `P-Score: ${pScore.overallPScore.toFixed(1)}/100`,
+    `Maturity tier: ${pScore.maturityTier.tier}`,
+    `Points deducted: ${(100 - pScore.overallPScore).toFixed(1)}`,
+    `Evaluation latency: ${pScore.evaluationLatencyMs.toFixed(2)} ms`,
     '',
-    'WHY THE SCORE IS BELOW 100',
-    ...deductions.map(([label, points, reason]) => `- ${label}: -${points} points. ${reason}`),
+    'CLUSTER SUB-SCORES',
+    `- Drift health: ${pScore.clusterSubScores.driftHealthScore.toFixed(1)}/100`,
+    `- Fan-out health: ${pScore.clusterSubScores.fanOutHealthScore.toFixed(1)}/100`,
+    `- Anomaly health: ${pScore.clusterSubScores.anomalyHealthScore.toFixed(1)}/100`,
     '',
-    'METRIC SCORES',
-    ...performance.metrics.map((metric) => `- ${metric.name}: ${metric.score}/100 (weight ${metric.weight})`),
-    '',
-    'CURRENT SIGNALS',
-    '- Active anomalies: 2',
-    '- Fan-out depth: 5 downstream services',
-    '- Selected service: order-service',
+    'LIVE SIGNALS',
+    `- Active anomalies: ${anomalies}`,
+    `- Peak P99 latency: ${peakP99 > 0 ? `${peakP99.toFixed(2)} ms` : 'Unavailable'}`,
     '',
     'RECOMMENDED ACTIONS',
-    '- High: Add Redis caching layer',
-    '- High: Automate load testing in CI',
-    '- Medium: Set resource requests and limits',
-    '- Low: Define latency SLOs',
+    ...(pScore.recommendations.length > 0
+      ? pScore.recommendations.map((item) => `- ${item.impact}: ${item.title} — ${item.description}`)
+      : ['- No recommendations returned by the live P-Score engine.']),
   ].join('\n');
   const url = URL.createObjectURL(new Blob([report], { type: 'text/plain;charset=utf-8' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `p-score-details-${mockAssessmentData.id.toLowerCase()}.txt`;
+  link.download = `p-score-details-${new Date(pScore.evaluatedAt).toISOString().slice(0, 10)}.txt`;
   link.click();
   URL.revokeObjectURL(url);
 };
@@ -52,8 +94,8 @@ const downloadObservabilityDetails = (score: number, telemetry: any) => {
   const calculation = telemetry?.calculation;
   const report = [
     'OBSERVABILITY SCORE DETAILS',
-    `Project: ${mockAssessmentData.projectName}`,
-    `Assessment: ${mockAssessmentData.id}`,
+    'Project: Adaptive Microservice Quality & Maturity Evaluation Engine',
+    'Assessment: Live observability evaluation',
     `Generated: ${new Date().toISOString()}`,
     '',
     `O-Score: ${score.toFixed(1)}/100`,
@@ -72,16 +114,47 @@ const downloadObservabilityDetails = (score: number, telemetry: any) => {
   const url = URL.createObjectURL(new Blob([report], { type: 'text/plain;charset=utf-8' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `observability-details-${mockAssessmentData.id.toLowerCase()}.txt`;
+  link.download = `observability-details-${new Date().toISOString().slice(0, 10)}.txt`;
   link.click();
   URL.revokeObjectURL(url);
 };
 
 export const Reports: React.FC = () => {
   const { telemetry, oScore } = useTelemetry();
-  const observabilityScore = telemetry ? oScore : null;
+  const [pScore, setPScore] = useState<PScoreResponse | null>(null);
+  const [pScoreError, setPScoreError] = useState<string | null>(null);
+  const observabilityScore = telemetry ? oScore : 0;
   const traceSourceLive = telemetry?.sources.jaeger ?? false;
   const traceCount = telemetry?.traces.samples.length ?? 0;
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchPScore = async () => {
+      try {
+        const urls = ['/api/anomaly/pscore/evaluate', 'http://localhost:8000/pscore/evaluate'];
+        for (const url of urls) {
+          const response = await fetch(url);
+          if (!response.ok) continue;
+          const payload = await response.json();
+          if (!cancelled) {
+            setPScore(payload);
+            setPScoreError(null);
+          }
+          return;
+        }
+        if (!cancelled) setPScoreError('P-Score engine is unavailable');
+      } catch {
+        if (!cancelled) setPScoreError('P-Score engine is unavailable');
+      }
+    };
+
+    fetchPScore();
+    const interval = window.setInterval(fetchPScore, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, []);
   return (
     <PageContainer className="space-y-6">
       <div className="mb-6 flex items-center justify-between">
@@ -103,38 +176,38 @@ export const Reports: React.FC = () => {
             <FileText className="w-5 h-5 text-text-muted" />
             <div>
               <CardTitle className="text-lg">Executive Summary Report</CardTitle>
-              <p className="text-xs text-text-muted mt-1 font-mono">ID: {mockAssessmentData.id} • {mockAssessmentData.lastEvaluated}</p>
+              <p className="text-xs text-text-muted mt-1 font-mono">Live platform evaluation</p>
             </div>
           </div>
         </CardHeader>
         <CardContent className="p-8 space-y-8 max-w-4xl mx-auto">
           <div className="text-center space-y-2">
             <h1 className="text-3xl font-semibold">Architecture Maturity Assessment</h1>
-            <p className="text-text-secondary text-lg">{mockAssessmentData.projectName}</p>
+            <p className="text-text-secondary text-lg">Adaptive Microservice Quality &amp; Maturity Evaluation Engine</p>
           </div>
 
           <div className="grid grid-cols-2 gap-8 border-y border-border py-6">
             <div>
               <h4 className="text-sm uppercase tracking-wider text-text-muted mb-2">Overall Score</h4>
-              <div className="text-5xl font-mono">{mockAssessmentData.overallScore.toFixed(1)}</div>
-              <div className="text-lg text-text-secondary mt-1">{mockAssessmentData.overallLevel}</div>
+              <div className="text-5xl font-mono">{pScore ? pScore.overallPScore.toFixed(1) : '—'}</div>
+              <div className="text-lg text-text-secondary mt-1">{pScore?.maturityTier.tier ?? 'P-Score unavailable'}</div>
             </div>
             <div className="space-y-2">
               <div className="flex justify-between border-b border-border/50 pb-2">
                 <span className="text-text-secondary">CI/CD Maturity</span>
-                <span className="font-mono">{mockAssessmentData.dimensions.cicd.score}</span>
+                <span className="font-mono">Live page</span>
               </div>
               <div className="flex justify-between border-b border-border/50 pb-2">
                 <span className="text-text-secondary">Performance</span>
-                <span className="font-mono">{mockAssessmentData.dimensions.performance.score}</span>
+                <span className="font-mono">{pScore ? pScore.overallPScore.toFixed(1) : '—'}</span>
               </div>
               <div className="flex justify-between border-b border-border/50 pb-2">
                 <span className="text-text-secondary">Observability</span>
-                <span className="font-mono">{mockAssessmentData.dimensions.observability.score}</span>
+                <span className="font-mono">{telemetry ? observabilityScore.toFixed(1) : '—'}</span>
               </div>
               <div className="flex justify-between pb-2">
                 <span className="text-text-secondary">Fault Tolerance</span>
-                <span className="font-mono">{mockAssessmentData.dimensions.faultTolerance.score}</span>
+                <span className="font-mono">Live page</span>
               </div>
             </div>
           </div>
@@ -217,10 +290,12 @@ export const Reports: React.FC = () => {
               <Gauge className="w-5 h-5 text-brand-perf" />
               <div>
                 <CardTitle className="text-lg">P-Score Performance Report</CardTitle>
-                <p className="text-xs text-text-muted mt-1 font-mono">ID: {mockAssessmentData.id}-PERF • Live analysis</p>
+                <p className="text-xs text-text-muted mt-1 font-mono">
+                  {pScore ? `Live analysis · ${new Date(pScore.evaluatedAt).toLocaleTimeString()}` : pScoreError ?? 'Connecting...'}
+                </p>
               </div>
             </div>
-            <button onClick={downloadPScoreDetails} className="border border-brand-perf/50 text-brand-perf px-3 py-2 rounded-md text-sm font-medium flex items-center gap-2 hover:bg-brand-perf/10 transition-colors">
+            <button disabled={!pScore} onClick={() => downloadPScoreDetails(pScore)} className="border border-brand-perf/50 text-brand-perf px-3 py-2 rounded-md text-sm font-medium flex items-center gap-2 hover:bg-brand-perf/10 transition-colors disabled:cursor-not-allowed disabled:opacity-50">
               <Download className="w-4 h-4" /> <span className="hidden sm:inline">Download Details</span>
             </button>
           </div>
@@ -229,20 +304,28 @@ export const Reports: React.FC = () => {
           <div className="grid gap-6 md:grid-cols-[1fr_1.5fr]">
             <div className="border-r-0 border-border md:border-r md:pr-8">
               <p className="text-sm uppercase tracking-wider text-text-muted">Live P-Score</p>
-              <div className="mt-2 font-mono text-5xl text-brand-perf">78<span className="text-xl text-text-muted">/100</span></div>
-              <p className="mt-2 text-sm text-text-secondary">Mature performance tier</p>
+              <div className="mt-2 font-mono text-5xl text-brand-perf">
+                {pScore ? pScore.overallPScore.toFixed(1) : '—'}<span className="text-xl text-text-muted">/100</span>
+              </div>
+              <p className="mt-2 text-sm text-text-secondary">{pScore?.maturityTier.tier ?? 'Waiting for live telemetry'}</p>
             </div>
             <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
-              <div><p className="text-xs text-text-muted">Points deducted</p><p className="mt-1 font-mono text-xl text-rose-400">22</p></div>
-              <div><p className="text-xs text-text-muted">Active anomalies</p><p className="mt-1 font-mono text-xl text-rose-400">2</p></div>
-              <div><p className="text-xs text-text-muted">Fan-out services</p><p className="mt-1 font-mono text-xl text-brand-perf">5</p></div>
-              <div><p className="text-xs text-text-muted">Peak P99 latency</p><p className="mt-1 font-mono text-xl text-amber-400">1.24s</p></div>
+              <div><p className="text-xs text-text-muted">Points deducted</p><p className="mt-1 font-mono text-xl text-rose-400">{pScore ? (100 - pScore.overallPScore).toFixed(1) : '—'}</p></div>
+              <div><p className="text-xs text-text-muted">Active anomalies</p><p className="mt-1 font-mono text-xl text-rose-400">{pScore ? pScore.serviceEvaluations.filter((s) => s.hasTelemetry && s.signals.isAnomaly).length : '—'}</p></div>
+              <div><p className="text-xs text-text-muted">Avg fan-out health</p><p className="mt-1 font-mono text-xl text-brand-perf">{pScore ? `${pScore.clusterSubScores.fanOutHealthScore.toFixed(1)}%` : '—'}</p></div>
+              <div><p className="text-xs text-text-muted">Peak P99 latency</p><p className="mt-1 font-mono text-xl text-amber-400">{pScore ? `${pScore.serviceEvaluations.reduce((peak, s) => Math.max(peak, s.rawMetrics.p99LatencyMs ?? 0), 0).toFixed(2)} ms` : '—'}</p></div>
             </div>
           </div>
           <div className="mt-6 border-t border-border/60 pt-5">
             <h3 className="text-sm font-medium">Primary score reductions</h3>
             <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {['Response time (-7)', 'Load testing (-6)', 'Regression guard (-5)', 'Resource usage (-4)'].map((item) => <div key={item} className="rounded-md bg-surface-secondary/50 px-3 py-2 text-xs text-text-secondary">{item}</div>)}
+              {(pScore?.recommendations.length
+                ? pScore.recommendations.slice(0, 4).map((item) => `${item.title} (${item.impact})`)
+                : pScoreError
+                  ? [pScoreError]
+                  : ['Waiting for live P-Score recommendations']).map((item) => (
+                    <div key={item} className="rounded-md bg-surface-secondary/50 px-3 py-2 text-xs text-text-secondary">{item}</div>
+                  ))}
             </div>
           </div>
         </CardContent>

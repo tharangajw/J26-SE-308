@@ -1,4 +1,5 @@
 import os
+import logging
 import time
 import urllib.request
 import urllib.parse
@@ -31,6 +32,11 @@ SAATY_SCALE_VALUES = np.array(
     ],
     dtype=float,
 )
+PSCORE_HISTORY_INTERVAL_SECONDS = 60
+MATURITY_TIER_WINDOW_MS = 60 * 60 * 1000
+MATURITY_TIER_MAX_POINTS = 60
+ANOMALY_WINDOW_MS = 5 * 60 * 1000
+logger = logging.getLogger(__name__)
 
 
 # Quantizes an arbitrary continuous importance ratio to the closest discrete
@@ -50,6 +56,7 @@ class PScoreAndRecommendationEngine:
         detector: AnomalyDetectionService,
         collector_url: str = "http://telemetry-collector:8787",
         history_path: Optional[str] = None,
+        sync_to_collector: Optional[bool] = None,
     ):
         self.detector = detector
         self.collector_url = collector_url
@@ -58,17 +65,24 @@ class PScoreAndRecommendationEngine:
             "fanout": 0.40,
             "anomaly": 0.20,
         }
+        self.sync_to_collector = (
+            bool(sync_to_collector)
+            if sync_to_collector is not None
+            else (history_path is None)
+        )
+        self._mongo_history_synced = False
         self.history_path = history_path or os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "data",
             "pscore_history.json",
         )
         self.pscore_history: List[Dict[str, Any]] = []
-        self.max_history_points = 40
+        self.max_history_points = MATURITY_TIER_MAX_POINTS
         self._last_recorded_ts = 0.0
+        self.anomaly_sample_windows: Dict[str, List[Dict[str, Any]]] = {}
         self._load_pscore_history()
 
-    # Loads the recent sliding history of cluster P-Score snapshots from persistent JSON storage.
+    # Loads the recent sliding history of cluster P-Score snapshots from MongoDB (with JSON fallback).
     def _load_pscore_history(self) -> None:
         try:
             if os.path.exists(self.history_path):
@@ -76,8 +90,34 @@ class PScoreAndRecommendationEngine:
                     loaded = json.load(f)
                 if isinstance(loaded, list):
                     self.pscore_history = loaded[-self.max_history_points :]
-        except Exception:
+                    if self.pscore_history:
+                        self._last_recorded_ts = (
+                            float(self.pscore_history[-1].get("timestampMs", 0)) / 1000.0
+                        )
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            logger.exception("Unable to load P-Score history")
             self.pscore_history = []
+
+        if self.sync_to_collector:
+            self._sync_history_from_mongo()
+
+    def _sync_history_from_mongo(self) -> bool:
+        resp = self._fetch_json(
+            f"/api/telemetry/pscore-history?limit={self.max_history_points}",
+            timeout=1.5,
+        )
+        if not isinstance(resp, dict) or not isinstance(resp.get("history"), list):
+            return False
+
+        self._mongo_history_synced = True
+        mongo_points = resp["history"][-self.max_history_points :]
+        if mongo_points:
+            self.pscore_history = mongo_points
+            self._last_recorded_ts = (
+                float(self.pscore_history[-1].get("timestampMs", 0)) / 1000.0
+            )
+            self._persist_pscore_history()
+        return True
 
     # Writes the in-memory P-Score trend history to disk for persistent dashboard charting.
     def _persist_pscore_history(self) -> None:
@@ -85,11 +125,11 @@ class PScoreAndRecommendationEngine:
             os.makedirs(os.path.dirname(self.history_path), exist_ok=True)
             with open(self.history_path, "w", encoding="utf-8") as f:
                 json.dump(self.pscore_history, f, indent=2)
-        except Exception:
-            pass
+        except OSError:
+            logger.exception("Unable to persist P-Score history")
 
-    # Records a new time-stamped cluster score snapshot with throttling (every 15s or on score shift)
-    # to maintain an informative historical trajectory without flooding disk I/O.
+    # Records one time-stamped cluster score snapshot per minute
+    # and persists it to both MongoDB (via telemetry-collector) and local JSON cache.
     def _record_pscore_snapshot(
         self,
         overall_pscore: float,
@@ -102,14 +142,10 @@ class PScoreAndRecommendationEngine:
             return self.pscore_history
 
         now = time.time()
-        last_score = (
-            float(self.pscore_history[-1].get("overallPScore", -1.0))
-            if self.pscore_history
-            else -1.0
-        )
-        score_changed = abs(overall_pscore - last_score) >= 0.2
-
-        if not self.pscore_history or (now - self._last_recorded_ts) >= 15.0 or score_changed:
+        if (
+            not self.pscore_history
+            or now - self._last_recorded_ts >= PSCORE_HISTORY_INTERVAL_SECONDS
+        ):
             entry = {
                 "timestampMs": int(now * 1000),
                 "timeSlot": time.strftime("%H:%M:%S", time.localtime(now)),
@@ -126,16 +162,19 @@ class PScoreAndRecommendationEngine:
                 ]
             self._last_recorded_ts = now
             self._persist_pscore_history()
+            if self.sync_to_collector:
+                self._post_json("/api/telemetry/pscore-history", entry, timeout=1.0)
 
         return self.pscore_history
 
     def _fetch_json(self, path: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
-        urls = [
-            f"http://127.0.0.1:8787{path}",
-            f"http://localhost:8787{path}",
-            f"{self.collector_url}{path}",
-        ]
-        for url in urls:
+        base_urls = list(dict.fromkeys([
+            self.collector_url.rstrip("/"),
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+        ]))
+        for base in base_urls:
+            url = f"{base}{path}"
             try:
                 req = urllib.request.Request(url, method="GET")
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -144,6 +183,73 @@ class PScoreAndRecommendationEngine:
             except Exception:
                 continue
         return None
+
+    def _post_json(
+        self, path: str, payload: Dict[str, Any], timeout: float = 1.0
+    ) -> Optional[Dict[str, Any]]:
+        base_urls = list(dict.fromkeys([
+            self.collector_url.rstrip("/"),
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+        ]))
+        body = json.dumps(payload).encode("utf-8")
+        for base in base_urls:
+            url = f"{base}{path}"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        return json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                continue
+        return None
+
+    def _rolling_anomaly_vector(
+        self, service_id: str, feature_vector: List[float], uptime_seconds: float
+    ) -> List[float]:
+        now_ms = int(time.time() * 1000)
+        window = self.anomaly_sample_windows.setdefault(service_id, [])
+        if (
+            uptime_seconds < 90.0
+            or (window and window[-1]["uptimeSeconds"] < 90.0)
+            or (window and uptime_seconds < window[-1]["uptimeSeconds"])
+        ):
+            window.clear()
+
+        cutoff_ms = now_ms - ANOMALY_WINDOW_MS
+        window[:] = [sample for sample in window if sample["timestampMs"] >= cutoff_ms]
+        window.append({
+            "timestampMs": now_ms,
+            "featureVector": [float(value) for value in feature_vector],
+            "uptimeSeconds": uptime_seconds,
+        })
+        rolling_mean = np.mean(
+            [sample["featureVector"] for sample in window],
+            axis=0,
+        )
+        return [float(value) for value in rolling_mean]
+
+    @staticmethod
+    def _maturity_score_from_history(
+        history: List[Dict[str, Any]], now_ms: Optional[int] = None
+    ) -> float:
+        current_time_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        window_start_ms = current_time_ms - MATURITY_TIER_WINDOW_MS
+        window = [
+            point
+            for point in history
+            if int(point.get("timestampMs", 0)) >= window_start_ms
+        ]
+        return round(
+            sum(float(point.get("overallPScore", 0.0)) for point in window)
+            / max(1, len(window)),
+            1,
+        )
 
     # Validates weighting matrix mathematically via Saaty's Analytic Hierarchy Process (AHP),
     # verifying that the Consistency Ratio (CR) remains below the strict 0.10 threshold.
@@ -493,6 +599,9 @@ class PScoreAndRecommendationEngine:
     ) -> Dict[str, Any]:
         start_t = time.perf_counter()
 
+        if self.sync_to_collector and not self._mongo_history_synced:
+            self._sync_history_from_mongo()
+
         w_drift = float((custom_weights or {}).get("drift", self.default_weights["drift"]))
         w_fanout = float((custom_weights or {}).get("fanout", self.default_weights["fanout"]))
         w_anomaly = float((custom_weights or {}).get("anomaly", self.default_weights["anomaly"]))
@@ -522,6 +631,7 @@ class PScoreAndRecommendationEngine:
                 "engine": "Python FastAPI Composite P-Score & Recommendation Engine",
                 "evaluatedAt": int(time.time() * 1000),
                 "overallPScore": 0.0,
+                "maturityScore": 0.0,
                 "maturityTier": self.map_score_to_tier(0.0),
                 "weights": weights,
                 "ahpValidation": ahp_info,
@@ -583,7 +693,8 @@ class PScoreAndRecommendationEngine:
                     uptime_sec = float(raw_k8s_uptime)
                 else:
                     uptime_sec = 120.0
-                anom_res = self.detector.predict(vec, uptime_sec)
+                rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
+                anom_res = self.detector.predict(rolling_vec, uptime_sec)
             else:
                 cpu_norm = min(
                     1.0, max(0.0, float(prom.get("cpuUsageMillicores") or 0.0) / 1000.0)
@@ -613,7 +724,8 @@ class PScoreAndRecommendationEngine:
                     round(lat_norm, 3),
                     round(err_norm, 3),
                 ]
-                anom_res = self.detector.predict(vec, uptime_sec)
+                rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
+                anom_res = self.detector.predict(rolling_vec, uptime_sec)
 
             drift_score = round(
                 min(1.0, max(0.0, float(drift_info.get("driftScore") or 0.0))), 3
@@ -769,6 +881,7 @@ class PScoreAndRecommendationEngine:
             anomaly_health,
             cluster_apdex,
         )
+        maturity_score = self._maturity_score_from_history(history_records)
 
         eval_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
 
@@ -777,7 +890,8 @@ class PScoreAndRecommendationEngine:
             "evaluatedAt": int(time.time() * 1000),
             "evaluationLatencyMs": eval_ms,
             "overallPScore": overall_p_score,
-            "maturityTier": self.map_score_to_tier(overall_p_score),
+            "maturityScore": maturity_score,
+            "maturityTier": self.map_score_to_tier(maturity_score),
             "weights": weights,
             "ahpValidation": ahp_info,
             "clusterApdex": {

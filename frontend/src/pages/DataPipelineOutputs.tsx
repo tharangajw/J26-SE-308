@@ -197,7 +197,7 @@ export const DataPipelineOutputs: React.FC = () => {
 
   useEffect(() => {
     discoverLiveServices();
-    const interval = setInterval(discoverLiveServices, 8000);
+    const interval = setInterval(discoverLiveServices, 30_000);
     return () => clearInterval(interval);
   }, [discoverLiveServices]);
 

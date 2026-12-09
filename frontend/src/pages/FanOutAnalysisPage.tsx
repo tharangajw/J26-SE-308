@@ -319,7 +319,7 @@ export const FanOutAnalysisPage: React.FC = () => {
             rootSpanLatencyMs: 0,
             amplificationMultiplier: 1.0,
             isApiGateway: false,
-            summary: `No live distributed trace found for "${targetCandidate}". Scrape metrics or run load tests in Step 1.`,
+            summary: `No live distributed trace found for "${targetCandidate}". Ensure Telemetry Collector (:8787) and target services are active.`,
           });
         }
 
@@ -354,7 +354,7 @@ export const FanOutAnalysisPage: React.FC = () => {
     fetchLiveTopology();
     const id = setInterval(() => {
       fetchLiveTopology();
-    }, 5000);
+    }, 15 * 60_000);
     return () => clearInterval(id);
   }, [fetchLiveTopology]);
 
@@ -555,7 +555,7 @@ export const FanOutAnalysisPage: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-brand-perf">
-              Step 3B of 4 — Sub-Engine 2: Topological Coupling &amp; Fan-Out (40% P-Score Weight)
+              Step 1B — Sub-Engine 2: Topological Coupling &amp; Fan-Out (40% P-Score Weight)
             </p>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
