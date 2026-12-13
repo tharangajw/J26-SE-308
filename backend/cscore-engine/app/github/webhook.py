@@ -6,7 +6,8 @@ import json
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 
 from app.core import db
-from app.core.config import GITHUB_WEBHOOK_SECRET
+from app.core.config import DEPLOY_BRANCHES, GITHUB_WEBHOOK_SECRET
+from app.services.deployments import record_pr_merge_deployment, record_push_deployment
 from app.services.pipeline import run_pipeline
 
 router = APIRouter()
@@ -61,5 +62,27 @@ async def github_webhook(
         background_tasks.add_task(
             run_pipeline, repo, pr["number"], pr["head"]["sha"], pr["base"]["ref"]
         )
+
+    # Merged Pull Request -> record deployment in deploy_events & notify Latency Drift
+    elif (
+        x_github_event == "pull_request"
+        and payload.get("action") == "closed"
+        and payload.get("pull_request", {}).get("merged") is True
+    ):
+        pr = payload["pull_request"]
+        full_name = payload["repository"]["full_name"]
+        installation_id = (payload.get("installation") or {}).get("id")
+        repo = db.add_repo(full_name, installation_id)
+        background_tasks.add_task(record_pr_merge_deployment, repo, pr, installation_id)
+
+    # Direct push to main/master/dev -> record deployment & notify Latency Drift
+    elif x_github_event == "push" and not payload.get("deleted"):
+        ref = str(payload.get("ref") or "")
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+        if branch in DEPLOY_BRANCHES:
+            full_name = payload["repository"]["full_name"]
+            installation_id = (payload.get("installation") or {}).get("id")
+            repo = db.add_repo(full_name, installation_id)
+            background_tasks.add_task(record_push_deployment, repo, payload)
 
     return {"received": True}

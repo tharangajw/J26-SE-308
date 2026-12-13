@@ -34,6 +34,16 @@ GITHUB_PRIVATE_KEY_PATH = os.path.join(
     BASE_DIR, os.environ.get("GITHUB_PRIVATE_KEY_PATH", "github-app.pem")
 )
 
+# Telemetry Collector (Latency Drift Deployment Notifications)
+TELEMETRY_COLLECTOR_URL = os.environ.get(
+    "TELEMETRY_COLLECTOR_URL", "http://localhost:8787"
+).rstrip("/")
+DEPLOY_BRANCHES = {
+    b.strip()
+    for b in os.environ.get("DEPLOY_BRANCHES", "main,master,dev").split(",")
+    if b.strip()
+}
+
 # C-Score > THRESHOLD  -> High Risk (pipeline fails)
 THRESHOLD = float(os.environ.get("CSCORE_THRESHOLD", 28.9))
 

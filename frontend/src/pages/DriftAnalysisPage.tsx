@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { PageContainer } from '../components/layout/PageContainer';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
 import {
@@ -6,7 +6,12 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  GitBranch,
+  GitCommitHorizontal,
+  GitPullRequest,
+  History,
   RefreshCw,
+  Server,
   TrendingDown,
   TrendingUp,
   Zap,
@@ -29,11 +34,45 @@ import {
   PerformanceFlowHeader,
   PerformanceStepFooter
 } from '../components/performace/PerformanceFlowNav';
+import { DeploymentHistoryModal } from '../components/performace/DeploymentHistoryModal';
 
 interface HistoricalDeployment {
   version: string;
   evaluatedAt: string;
   p95LatencyMs: number;
+  timestampMs?: number;
+  commitSha?: string;
+  prNumber?: number;
+  branch?: string;
+  author?: string;
+  repository?: string;
+  deploymentSource?: 'github-webhook' | 'docker' | 'daily-rollup' | 'legacy-snapshot' | 'manual';
+  recordType?: 'DEPLOYMENT' | 'ROLLUP' | 'SNAPSHOT';
+}
+
+function isCodeDeploymentRecord(h: HistoricalDeployment): boolean {
+  const v = (h.version || '').trim();
+  if (v.toLowerCase().startsWith('live')) return false;
+  if (h.recordType === 'DEPLOYMENT') {
+    if (v.startsWith('Snapshot #') || v.startsWith('Daily Rollup') || v === 'Container Deploy Baseline') {
+      return false;
+    }
+    return true;
+  }
+  if (h.deploymentSource === 'github-webhook' || h.deploymentSource === 'manual') {
+    return true;
+  }
+  if (h.prNumber !== undefined || Boolean(h.commitSha)) {
+    return true;
+  }
+  return v.startsWith('PR #') || v.startsWith('Commit ') || v.startsWith('Deployment ');
+}
+
+function parseDeploymentTimestamp(h: { timestampMs?: number; evaluatedAt: string }): number {
+  if (h.timestampMs && Number.isFinite(h.timestampMs)) return h.timestampMs;
+  if (!h.evaluatedAt) return 0;
+  const parsed = Date.parse(h.evaluatedAt.replace(' ', 'T'));
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 interface PredictedDeployment {
@@ -82,202 +121,188 @@ interface DiscoveredServicesState {
   allServices: string[];
 }
 
-const DRIFT_CACHE_KEY = 'pscore_drift_cached_data';
-
-const DEFAULT_DRIFT_PRESET: TelemetryPhase3Response = {
-  pipeline: 'Phase 3: Core Signal Sub-Modules (Drift Analysis & Fan-Out Engine)',
-  requestedServices: ['user-service-1', 'order-service-1', 'book-service-1', 'gateway-1'],
-  evaluatedAt: Date.now(),
-  historicalDriftAnalysis: [
-    {
-      serviceId: 'user-service-1',
-      hasTelemetry: true,
-      liveP95LatencyMs: 21.6,
-      historicalBaselineMs: 20.6,
-      latencyDeltaMs: 1.0,
-      driftRatio: 1.049,
-      driftScore: 0.049,
-      driftLevel: 'NO_DRIFT',
-      historicalDeployments: [
-        { version: 'Release v1.0.0', evaluatedAt: '2026-10-17 10:00:00', p95LatencyMs: 18.2 },
-        { version: 'Release v1.1.0', evaluatedAt: '2026-10-18 10:00:00', p95LatencyMs: 20.5 },
-        { version: 'Release v1.2.0', evaluatedAt: '2026-10-19 10:00:00', p95LatencyMs: 23.1 },
-        { version: 'Live (Current)', evaluatedAt: 'Current', p95LatencyMs: 21.6 },
-      ],
-      recommendation: 'Performance matches historical baseline. No action required.',
-      forecast: {
-        trendSlopeMsPerRelease: 1.15,
-        trendDirection: 'STABLE',
-        predictedDeployments: [
-          { version: 'Forecast +1', evaluatedAt: '+1 Window', predictedP95Ms: 24.2, lowerBoundMs: 19.5, upperBoundMs: 29.0 },
-          { version: 'Forecast +2', evaluatedAt: '+2 Window', predictedP95Ms: 25.4, lowerBoundMs: 19.8, upperBoundMs: 31.0 },
-          { version: 'Forecast +3', evaluatedAt: '+3 Window', predictedP95Ms: 26.5, lowerBoundMs: 20.0, upperBoundMs: 33.0 },
-        ],
-        estimatedDeploymentsToSLABreach: 25,
-        predictedNextDriftScore: 0.12,
-        proactiveWarning: 'Performance trend is healthy and stable.',
-      },
-    },
-    {
-      serviceId: 'order-service-1',
-      hasTelemetry: true,
-      liveP95LatencyMs: 30.5,
-      historicalBaselineMs: 28.2,
-      latencyDeltaMs: 2.3,
-      driftRatio: 1.082,
-      driftScore: 0.082,
-      driftLevel: 'NO_DRIFT',
-      historicalDeployments: [
-        { version: 'Release v1.0.0', evaluatedAt: '2026-10-17 10:00:00', p95LatencyMs: 24.5 },
-        { version: 'Release v1.1.0', evaluatedAt: '2026-10-18 10:00:00', p95LatencyMs: 28.2 },
-        { version: 'Release v1.2.0', evaluatedAt: '2026-10-19 10:00:00', p95LatencyMs: 31.8 },
-        { version: 'Live (Current)', evaluatedAt: 'Current', p95LatencyMs: 30.5 },
-      ],
-      recommendation: 'Performance matches historical baseline. No action required.',
-      forecast: {
-        trendSlopeMsPerRelease: 2.0,
-        trendDirection: 'STABLE',
-        predictedDeployments: [
-          { version: 'Forecast +1', evaluatedAt: '+1 Window', predictedP95Ms: 33.8, lowerBoundMs: 26.0, upperBoundMs: 41.0 },
-        ],
-        estimatedDeploymentsToSLABreach: 10,
-        predictedNextDriftScore: 0.20,
-        proactiveWarning: 'Performance trend is healthy and stable.',
-      },
-    },
-    {
-      serviceId: 'book-service-1',
-      hasTelemetry: true,
-      liveP95LatencyMs: 16.5,
-      historicalBaselineMs: 15.7,
-      latencyDeltaMs: 0.8,
-      driftRatio: 1.051,
-      driftScore: 0.051,
-      driftLevel: 'NO_DRIFT',
-      historicalDeployments: [
-        { version: 'Release v1.0.0', evaluatedAt: '2026-10-17 10:00:00', p95LatencyMs: 14.1 },
-        { version: 'Release v1.1.0', evaluatedAt: '2026-10-18 10:00:00', p95LatencyMs: 15.8 },
-        { version: 'Release v1.2.0', evaluatedAt: '2026-10-19 10:00:00', p95LatencyMs: 17.2 },
-        { version: 'Live (Current)', evaluatedAt: 'Current', p95LatencyMs: 16.5 },
-      ],
-      recommendation: 'Performance matches historical baseline. No action required.',
-      forecast: {
-        trendSlopeMsPerRelease: 0.8,
-        trendDirection: 'STABLE',
-        predictedDeployments: [
-          { version: 'Forecast +1', evaluatedAt: '+1 Window', predictedP95Ms: 18.0, lowerBoundMs: 14.0, upperBoundMs: 22.0 },
-        ],
-        estimatedDeploymentsToSLABreach: 40,
-        predictedNextDriftScore: 0.05,
-        proactiveWarning: 'Performance trend is healthy and stable.',
-      },
-    },
-    {
-      serviceId: 'gateway-1',
-      hasTelemetry: true,
-      liveP95LatencyMs: 10.2,
-      historicalBaselineMs: 9.6,
-      latencyDeltaMs: 0.6,
-      driftRatio: 1.062,
-      driftScore: 0.062,
-      driftLevel: 'NO_DRIFT',
-      historicalDeployments: [
-        { version: 'Release v1.0.0', evaluatedAt: '2026-10-17 10:00:00', p95LatencyMs: 8.2 },
-        { version: 'Release v1.1.0', evaluatedAt: '2026-10-18 10:00:00', p95LatencyMs: 9.5 },
-        { version: 'Release v1.2.0', evaluatedAt: '2026-10-19 10:00:00', p95LatencyMs: 11.0 },
-        { version: 'Live (Current)', evaluatedAt: 'Current', p95LatencyMs: 10.2 },
-      ],
-      recommendation: 'Performance matches historical baseline. No action required.',
-      forecast: {
-        trendSlopeMsPerRelease: 0.6,
-        trendDirection: 'STABLE',
-        predictedDeployments: [
-          { version: 'Forecast +1', evaluatedAt: '+1 Window', predictedP95Ms: 11.8, lowerBoundMs: 8.0, upperBoundMs: 15.0 },
-        ],
-        estimatedDeploymentsToSLABreach: 60,
-        predictedNextDriftScore: 0.05,
-        proactiveWarning: 'Performance trend is healthy and stable.',
-      },
-    },
-  ],
-};
-
-function getInitialDriftData(): TelemetryPhase3Response {
-  try {
-    const raw = sessionStorage.getItem(DRIFT_CACHE_KEY) || localStorage.getItem(DRIFT_CACHE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.historicalDriftAnalysis) && parsed.historicalDriftAnalysis.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {}
-  return DEFAULT_DRIFT_PRESET;
-}
+const LEGACY_DRIFT_CACHE_KEY = 'pscore_drift_cached_data';
 
 export const DriftAnalysisPage: React.FC = () => {
-  const [data, setData] = useState<TelemetryPhase3Response>(getInitialDriftData);
+  const [data, setData] = useState<TelemetryPhase3Response | null>(null);
   const [discovered, setDiscovered] = useState<DiscoveredServicesState | null>(null);
+  const [customServices, setCustomServices] = useState<string[]>(() =>
+    TelemetryService.getCollectedServices()
+  );
   const [selectedServiceId, setSelectedServiceId] = useState<string>(() => {
-    const active = TelemetryService.getActiveService();
-    if (active) return active;
-    const initial = getInitialDriftData();
-    return initial.historicalDriftAnalysis[0]?.serviceId || 'user-service-1';
+    return TelemetryService.getActiveService() || '';
   });
-  const [customServices, setCustomServices] = useState<string[]>(() => {
-    const stored = TelemetryService.getCollectedServices();
-    if (stored.length > 0) return stored;
-    return ['user-service-1', 'order-service-1', 'book-service-1', 'gateway-1'];
-  });
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const selectedServiceRef = useRef<string>(selectedServiceId);
+  selectedServiceRef.current = selectedServiceId;
+
+  const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(new Date());
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
+  const [codeDeployments, setCodeDeployments] = useState<HistoricalDeployment[]>([]);
+
+  useEffect(() => {
+    // Clear any previously cached hardcoded preset data
+    try {
+      sessionStorage.removeItem(LEGACY_DRIFT_CACHE_KEY);
+      localStorage.removeItem(LEGACY_DRIFT_CACHE_KEY);
+    } catch {}
+  }, []);
 
   const fetchTelemetry = useCallback(async (serviceToSelect?: string) => {
     setIsRefreshing(true);
     try {
       const collected = TelemetryService.getCollectedServices();
-      const activeFromStore = serviceToSelect || TelemetryService.getActiveService() || selectedServiceId;
+      const activeFromStore =
+        serviceToSelect || selectedServiceRef.current || TelemetryService.getActiveService() || '';
 
-      // Start discovery in background without blocking drift queries
-      TelemetryService.discoverServices().then(setDiscovered).catch(() => {});
+      const discoveredResult = await TelemetryService.discoverServices().catch(() => null);
+      if (discoveredResult) {
+        setDiscovered(discoveredResult);
+      }
+
+      const discoveredAppPool =
+        discoveredResult?.applicationServices && discoveredResult.applicationServices.length > 0
+          ? discoveredResult.applicationServices
+          : discoveredResult?.allServices || [];
 
       const candidateServices = Array.from(new Set([
         ...(activeFromStore ? [activeFromStore] : []),
         ...collected,
         ...customServices,
-        ...(discovered?.applicationServices || []),
+        ...discoveredAppPool,
       ])).filter(Boolean);
 
-      const queryParam = encodeURIComponent(candidateServices.join(','));
+      const querySuffix =
+        candidateServices.length > 0
+          ? `?services=${encodeURIComponent(candidateServices.join(','))}`
+          : '';
+
       let response: Response;
       try {
-        response = await fetch(`/api/telemetry/phase3?services=${queryParam}`);
+        response = await fetch(`/api/telemetry/phase3${querySuffix}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
       } catch {
-        response = await fetch(`http://localhost:8787/api/telemetry/phase3?services=${queryParam}`);
+        response = await fetch(`http://localhost:8787/api/telemetry/phase3${querySuffix}`);
       }
 
-      if (response.ok) {
-        const json: TelemetryPhase3Response = await response.json();
-        if (json && Array.isArray(json.historicalDriftAnalysis) && json.historicalDriftAnalysis.length > 0) {
-          setData(json);
-          try {
-            sessionStorage.setItem(DRIFT_CACHE_KEY, JSON.stringify(json));
-            localStorage.setItem(DRIFT_CACHE_KEY, JSON.stringify(json));
-          } catch {}
-          setLastRefreshed(new Date());
-          setError(null);
-        }
+      if (!response.ok) {
+        throw new Error(`Telemetry Collector returned HTTP ${response.status}`);
       }
-    } catch {
-      // If live collector fails, we already have rendered cached data!
+
+      const json: TelemetryPhase3Response = await response.json();
+      setData({
+        pipeline: json?.pipeline || 'Phase 3: Core Signal Sub-Modules (Drift Analysis & Fan-Out Engine)',
+        requestedServices: Array.isArray(json?.requestedServices) ? json.requestedServices : [],
+        evaluatedAt: json?.evaluatedAt || Date.now(),
+        historicalDriftAnalysis: Array.isArray(json?.historicalDriftAnalysis)
+          ? json.historicalDriftAnalysis
+          : [],
+      });
+
+      const returnedIds = (json?.historicalDriftAnalysis || []).map((s) => s.serviceId);
+      const nextService =
+        serviceToSelect ||
+        (activeFromStore && (returnedIds.includes(activeFromStore) || candidateServices.includes(activeFromStore))
+          ? activeFromStore
+          : returnedIds[0] || discoveredAppPool[0] || '');
+
+      if (nextService) {
+        setSelectedServiceId(nextService);
+        TelemetryService.setActiveService(nextService);
+      }
+
+      setLastRefreshed(new Date());
+      setError(null);
+    } catch (err: any) {
+      setError(
+        err?.message ||
+          'Unable to reach Telemetry Collector (:8787) to evaluate live latency drift.'
+      );
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [customServices, selectedServiceId]);
+  }, [customServices]);
+
+  const availableServices = useMemo(() => {
+    const discoveredPool =
+      discovered?.applicationServices && discovered.applicationServices.length > 0
+        ? discovered.applicationServices
+        : discovered?.allServices || [];
+    const returnedIds = (data?.historicalDriftAnalysis || []).map((s) => s.serviceId);
+    return Array.from(
+      new Set([
+        ...returnedIds,
+        ...discoveredPool,
+        ...TelemetryService.getCollectedServices(),
+        ...customServices,
+        ...(selectedServiceId ? [selectedServiceId] : []),
+      ])
+    ).filter(Boolean);
+  }, [data, discovered, customServices, selectedServiceId]);
+
+  const handleSelectService = useCallback(
+    (serviceId: string) => {
+      const trimmed = serviceId.trim();
+      if (!trimmed) return;
+      setSelectedServiceId(trimmed);
+      TelemetryService.setActiveService(trimmed);
+      const alreadyLoaded = (data?.historicalDriftAnalysis || []).some(
+        (s) => s.serviceId === trimmed
+      );
+      if (!alreadyLoaded) {
+        fetchTelemetry(trimmed);
+      }
+    },
+    [data, fetchTelemetry]
+  );
+
+  const handleAddService = useCallback(
+    (serviceId: string) => {
+      const trimmed = serviceId.trim();
+      if (!trimmed) return;
+      const next = customServices.includes(trimmed)
+        ? customServices
+        : [...customServices, trimmed];
+      setCustomServices(next);
+      TelemetryService.setCollectedServices(next, trimmed);
+      setSelectedServiceId(trimmed);
+      fetchTelemetry(trimmed);
+    },
+    [customServices, fetchTelemetry]
+  );
+
+  const fetchCodeDeployments = useCallback(async (serviceId: string) => {
+    if (!serviceId) {
+      setCodeDeployments([]);
+      return;
+    }
+    const params = new URLSearchParams({
+      service: serviceId,
+      type: 'DEPLOYMENT',
+      limit: '100',
+    });
+    try {
+      let res: Response;
+      try {
+        res = await fetch(`/api/telemetry/drift/history?${params.toString()}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch {
+        res = await fetch(`http://localhost:8787/api/telemetry/drift/history?${params.toString()}`);
+      }
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json && Array.isArray(json.records)) {
+        setCodeDeployments(
+          json.records.filter((r: HistoricalDeployment) => isCodeDeploymentRecord(r))
+        );
+      }
+    } catch {
+      // Non-fatal: drift history endpoint may be offline
+    }
+  }, []);
 
   useEffect(() => {
     fetchTelemetry();
@@ -285,14 +310,13 @@ export const DriftAnalysisPage: React.FC = () => {
     return () => clearInterval(interval);
   }, [fetchTelemetry]);
 
-  const handleAddService = (serviceId: string) => {
-    const trimmed = serviceId.trim();
-    if (!trimmed) return;
-    const next = customServices.includes(trimmed) ? customServices : [...customServices, trimmed];
-    setCustomServices(next);
-    TelemetryService.setCollectedServices(next, trimmed);
-    fetchTelemetry(trimmed);
-  };
+  useEffect(() => {
+    if (!selectedServiceId) {
+      setCodeDeployments([]);
+      return;
+    }
+    fetchCodeDeployments(selectedServiceId);
+  }, [selectedServiceId, fetchCodeDeployments]);
 
   const currentServiceAnalysis = useMemo(() => {
     if (!selectedServiceId) return null;
@@ -312,44 +336,104 @@ export const DriftAnalysisPage: React.FC = () => {
     };
   }, [data, selectedServiceId]);
 
+  const mergedHistoricalRecords = useMemo(() => {
+    if (!currentServiceAnalysis) return [];
+    const baseHistory = (currentServiceAnalysis.historicalDeployments || []).filter(
+      (h) => !h.version.toLowerCase().startsWith('live')
+    );
+
+    const map = new Map<string, HistoricalDeployment>();
+    const addEntry = (entry: HistoricalDeployment) => {
+      const key = `${entry.version}|${entry.evaluatedAt}`;
+      const existing = map.get(key);
+      if (!existing || (isCodeDeploymentRecord(entry) && !isCodeDeploymentRecord(existing))) {
+        map.set(key, entry);
+      }
+    };
+
+    for (const h of baseHistory) addEntry(h);
+    for (const d of codeDeployments) addEntry(d);
+
+    return Array.from(map.values()).sort(
+      (a, b) => parseDeploymentTimestamp(a) - parseDeploymentTimestamp(b)
+    );
+  }, [currentServiceAnalysis, codeDeployments]);
+
   const chartData = useMemo(() => {
     if (!currentServiceAnalysis) return [];
 
     const baseline = currentServiceAnalysis.historicalBaselineMs;
-    const history = currentServiceAnalysis.historicalDeployments || [];
     const forecast = currentServiceAnalysis.forecast?.predictedDeployments || [];
 
-    const historicalPoints = history
-      .filter((h) => !h.version.toLowerCase().startsWith('live'))
-      .map((h) => ({
+    const historicalPoints = mergedHistoricalRecords.map((h, idx) => {
+      const isCodeDeploy = isCodeDeploymentRecord(h);
+      return {
+        pointId: `hist-${idx}-${h.version}`,
         release: h.version,
         date: h.evaluatedAt,
         actualLatency: h.p95LatencyMs,
+        codeDeploymentLatency: isCodeDeploy ? h.p95LatencyMs : (null as number | null),
         forecastLatency: null as number | null,
-        baseline: baseline,
-        type: 'Historical',
-      }));
+        baseline,
+        type: isCodeDeploy ? 'Code Deployment' : 'Historical',
+        isCodeDeployment: isCodeDeploy,
+        commitSha: h.commitSha,
+        prNumber: h.prNumber,
+        branch: h.branch,
+        author: h.author,
+        deploymentSource: h.deploymentSource,
+      };
+    });
 
     const livePoint = {
+      pointId: 'live-active',
       release: 'Live Active',
       date: 'Current',
       actualLatency: currentServiceAnalysis.liveP95LatencyMs,
+      codeDeploymentLatency: null as number | null,
       forecastLatency: currentServiceAnalysis.liveP95LatencyMs,
-      baseline: baseline,
+      baseline,
       type: 'Live Active',
+      isCodeDeployment: false,
+      commitSha: undefined as string | undefined,
+      prNumber: undefined as number | undefined,
+      branch: undefined as string | undefined,
+      author: undefined as string | undefined,
+      deploymentSource: undefined as HistoricalDeployment['deploymentSource'],
     };
 
-    const futurePoints = forecast.map((f) => ({
+    const futurePoints = forecast.map((f, idx) => ({
+      pointId: `forecast-${idx}-${f.version}`,
       release: f.version.replace(' (Forecast)', ''),
       date: f.evaluatedAt,
       actualLatency: null as number | null,
+      codeDeploymentLatency: null as number | null,
       forecastLatency: f.predictedP95Ms,
-      baseline: baseline,
+      baseline,
       type: 'Forecast',
+      isCodeDeployment: false,
+      commitSha: undefined as string | undefined,
+      prNumber: undefined as number | undefined,
+      branch: undefined as string | undefined,
+      author: undefined as string | undefined,
+      deploymentSource: undefined as HistoricalDeployment['deploymentSource'],
     }));
 
     return [...historicalPoints, livePoint, ...futurePoints];
-  }, [currentServiceAnalysis]);
+  }, [currentServiceAnalysis, mergedHistoricalRecords]);
+
+  const codeDeploymentPoints = useMemo(
+    () => chartData.filter((pt) => pt.isCodeDeployment),
+    [chartData]
+  );
+
+  const pointLabelMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const pt of chartData) {
+      m.set(pt.pointId, pt.release);
+    }
+    return m;
+  }, [chartData]);
 
   const getDriftBadge = (level: ServiceDriftAnalysis['driftLevel'] | undefined) => {
     switch (level) {
@@ -410,7 +494,13 @@ export const DriftAnalysisPage: React.FC = () => {
   if (isLoading && !data) {
     return (
       <PageContainer className="space-y-6">
-        <PerformanceFlowHeader currentStep="drift" />
+        <PerformanceFlowHeader
+          currentStep="drift"
+          services={availableServices}
+          selectedService={selectedServiceId}
+          onSelectService={handleSelectService}
+          onAddService={handleAddService}
+        />
         <div className="space-y-6">
           <div className="rounded-xl border border-border bg-surface p-6 shadow-sm">
             <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
@@ -426,8 +516,8 @@ export const DriftAnalysisPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {[1, 2, 3, 4].map((i) => (
+          <div className="grid gap-4 md:grid-cols-2">
+            {[1, 2].map((i) => (
               <div key={i} className="h-28 rounded-xl border border-border bg-surface-secondary/20 p-4 animate-pulse" />
             ))}
           </div>
@@ -445,10 +535,16 @@ export const DriftAnalysisPage: React.FC = () => {
     );
   }
 
-  if (error || !data || !currentServiceAnalysis) {
+  if (error || !data) {
     return (
       <PageContainer className="space-y-6">
-        <PerformanceFlowHeader currentStep="drift" />
+        <PerformanceFlowHeader
+          currentStep="drift"
+          services={availableServices}
+          selectedService={selectedServiceId}
+          onSelectService={handleSelectService}
+          onAddService={handleAddService}
+        />
         <div className="flex flex-col items-center justify-center rounded-xl border border-rose-500/20 bg-rose-500/5 p-12 text-center">
           <ServerCrash className="h-12 w-12 text-rose-400" />
           <h3 className="mt-4 text-lg font-semibold text-rose-300">Telemetry Services Unreachable</h3>
@@ -474,28 +570,88 @@ export const DriftAnalysisPage: React.FC = () => {
     );
   }
 
+  if (!currentServiceAnalysis) {
+    return (
+      <PageContainer className="space-y-6">
+        <PerformanceFlowHeader
+          currentStep="drift"
+          services={availableServices}
+          selectedService={selectedServiceId}
+          onSelectService={handleSelectService}
+          onAddService={handleAddService}
+        />
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-400">
+              Step 1A — Sub-Engine 1: Temporal Latency Stability (40% P-Score Weight)
+            </p>
+            <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-text-primary">
+              Historical Drift &amp; Predictive Trend Analyzer
+            </h1>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setIsHistoryOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-400 transition-colors hover:bg-sky-500/20"
+            >
+              <History className="h-3.5 w-3.5" />
+              Deployment History
+            </button>
+            <button
+              type="button"
+              onClick={() => fetchTelemetry()}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-secondary px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-secondary/80 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-brand-perf' : ''}`} />
+              Refresh Drift Evaluation
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col items-center justify-center rounded-xl border border-amber-500/20 bg-amber-500/5 p-12 text-center">
+          <AlertTriangle className="h-10 w-10 text-amber-400" />
+          <h3 className="mt-4 text-base font-semibold text-text-primary">
+            No Connected Services Detected
+          </h3>
+          <p className="mt-2 max-w-lg text-xs leading-relaxed text-text-secondary">
+            No running application services were discovered from Prometheus (:9090), Jaeger (:16686), or Docker.
+            Start or connect your microservices, or add a target service above to evaluate live latency drift.
+          </p>
+          <button
+            type="button"
+            onClick={() => fetchTelemetry()}
+            disabled={isRefreshing}
+            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-brand-perf px-4 py-2 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            Retry Service Discovery
+          </button>
+        </div>
+
+        <PerformanceStepFooter currentStep="drift" />
+
+        <DeploymentHistoryModal
+          isOpen={isHistoryOpen}
+          onClose={() => setIsHistoryOpen(false)}
+          selectedServiceId={selectedServiceId}
+        />
+      </PageContainer>
+    );
+  }
+
   const driftBadge = getDriftBadge(currentServiceAnalysis.driftLevel);
   const trendBadge = getTrendBadge(currentServiceAnalysis.forecast?.trendDirection);
   const isDegrading = currentServiceAnalysis.latencyDeltaMs > 0;
-  const serviceIds = Array.from(
-    new Set([
-      ...customServices,
-      ...(data?.historicalDriftAnalysis?.map((s) => s.serviceId) || []),
-      selectedServiceId,
-    ])
-  ).filter(Boolean);
 
   return (
     <PageContainer className="space-y-6">
-      {/* Unified Pipeline Flow Header */}
       <PerformanceFlowHeader
         currentStep="drift"
-        services={serviceIds}
+        services={availableServices}
         selectedService={selectedServiceId}
-        onSelectService={(svcId) => {
-          setSelectedServiceId(svcId);
-          TelemetryService.setActiveService(svcId);
-        }}
+        onSelectService={handleSelectService}
         onAddService={handleAddService}
       />
 
@@ -525,7 +681,24 @@ export const DriftAnalysisPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {availableServices.length > 0 && (
+            <label className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs">
+              <Server className="h-3.5 w-3.5 text-brand-perf shrink-0" />
+              <select
+                aria-label="Select microservice"
+                value={selectedServiceId}
+                onChange={(e) => handleSelectService(e.target.value)}
+                className="bg-transparent font-mono text-xs font-medium text-text-primary focus:outline-none cursor-pointer"
+              >
+                {availableServices.map((svcId) => (
+                  <option key={svcId} value={svcId} className="bg-surface text-text-primary">
+                    {svcId}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {lastRefreshed && (
             <span className="flex items-center gap-1 text-xs text-text-muted">
               <Clock className="h-3 w-3" />
@@ -534,7 +707,18 @@ export const DriftAnalysisPage: React.FC = () => {
           )}
           <button
             type="button"
-            onClick={() => fetchTelemetry()}
+            onClick={() => setIsHistoryOpen(true)}
+            className="inline-flex items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-400 transition-colors hover:bg-sky-500/20"
+          >
+            <History className="h-3.5 w-3.5" />
+            Deployment History
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              fetchTelemetry();
+              if (selectedServiceId) fetchCodeDeployments(selectedServiceId);
+            }}
             disabled={isRefreshing}
             className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-secondary px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-secondary/80 disabled:opacity-50"
           >
@@ -564,7 +748,7 @@ export const DriftAnalysisPage: React.FC = () => {
               <button
                 key={s}
                 type="button"
-                onClick={() => setSelectedServiceId(s)}
+                onClick={() => handleSelectService(s)}
                 className="rounded border border-border bg-surface px-2.5 py-1 font-mono text-[11px] text-text-primary hover:border-brand-perf"
               >
                 {s}
@@ -574,40 +758,8 @@ export const DriftAnalysisPage: React.FC = () => {
         </div>
       ) : (
         <>
-          {/* 4 Focused KPI Cards */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <Card className="bg-surface border-border">
-              <CardContent className="p-5">
-                <div className="flex items-center justify-between text-text-muted">
-                  <span className="text-xs font-medium uppercase tracking-wider">Live P95 Latency</span>
-                  <Activity className="h-4 w-4 text-brand-perf" />
-                </div>
-                <div className="mt-3 flex items-baseline gap-1.5">
-                  <span className="text-3xl font-bold tracking-tight text-text-primary font-mono">
-                    {currentServiceAnalysis.liveP95LatencyMs.toFixed(1)}
-                  </span>
-                  <span className="text-sm font-medium text-text-muted">ms</span>
-                </div>
-                <p className="mt-1 text-xs text-text-secondary">Current active response time from telemetry</p>
-              </CardContent>
-            </Card>
-
-            <Card className="bg-surface border-border">
-              <CardContent className="p-5">
-                <div className="flex items-center justify-between text-text-muted">
-                  <span className="text-xs font-medium uppercase tracking-wider">Historical Baseline</span>
-                  <Clock className="h-4 w-4 text-sky-400" />
-                </div>
-                <div className="mt-3 flex items-baseline gap-1.5">
-                  <span className="text-3xl font-bold tracking-tight text-text-primary font-mono">
-                    {currentServiceAnalysis.historicalBaselineMs.toFixed(1)}
-                  </span>
-                  <span className="text-sm font-medium text-text-muted">ms</span>
-                </div>
-                <p className="mt-1 text-xs text-text-secondary">Moving average baseline of past deployments</p>
-              </CardContent>
-            </Card>
-
+          {/* Focused KPI Cards */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <Card className="bg-surface border-border">
               <CardContent className="p-5">
                 <div className="flex items-center justify-between text-text-muted">
@@ -659,13 +811,19 @@ export const DriftAnalysisPage: React.FC = () => {
                     Latency Progression &amp; Future Horizon ({currentServiceAnalysis.serviceId})
                   </CardTitle>
                   <p className="text-xs text-text-secondary mt-1">
-                    Historical deployments (solid blue) → Live active latency (highlighted) → Predicted releases (dashed orange)
+                    Historical telemetry (solid blue) → Code deployments (green markers) → Live active latency → Predicted releases (dashed orange)
                   </p>
                 </div>
-                <div className="flex items-center gap-4 text-xs font-mono">
+                <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
                   <div className="flex items-center gap-1.5">
                     <span className="h-2 w-2 rounded-full bg-sky-400" />
                     <span className="text-text-secondary">Historical Latency</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-emerald-500/30" />
+                    <span className="text-emerald-400">
+                      Code Deployments ({codeDeploymentPoints.length})
+                    </span>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span className="h-2 w-2 rounded-full bg-brand-perf" />
@@ -681,13 +839,14 @@ export const DriftAnalysisPage: React.FC = () => {
             <CardContent className="pt-6">
               <div className="h-80 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 10 }}>
+                  <LineChart data={chartData} margin={{ top: 16, right: 30, left: 0, bottom: 10 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#252C35" />
                     <XAxis
-                      dataKey="release"
+                      dataKey="pointId"
                       stroke="#5E6875"
                       fontSize={12}
                       tickLine={false}
+                      tickFormatter={(id: string) => pointLabelMap.get(id) ?? id}
                     />
                     <YAxis
                       stroke="#5E6875"
@@ -697,17 +856,46 @@ export const DriftAnalysisPage: React.FC = () => {
                       tickLine={false}
                     />
                     <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#10141A',
-                        borderColor: '#252C35',
-                        borderRadius: '8px',
-                        fontSize: '12px',
-                        color: '#F1F5F9'
-                      }}
-                      formatter={(value: any, name?: any) => {
-                        if (value === null || value === undefined) return ['', ''];
-                        const label = name === 'actualLatency' ? 'Actual Latency' : name === 'forecastLatency' ? 'Predicted Latency' : String(name || '');
-                        return [`${Number(value).toFixed(1)} ms`, label];
+                      content={({ active, payload }) => {
+                        if (!active || !payload || payload.length === 0) return null;
+                        const pt = payload[0]?.payload;
+                        if (!pt) return null;
+                        const latencyVal = pt.actualLatency ?? pt.forecastLatency;
+                        return (
+                          <div className="rounded-lg border border-border bg-[#10141A] px-3 py-2.5 text-xs shadow-xl">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-slate-100">{pt.release}</span>
+                              {pt.isCodeDeployment ? (
+                                <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400">
+                                  CODE DEPLOY
+                                </span>
+                              ) : (
+                                <span className="rounded border border-border bg-surface-secondary px-1.5 py-0.5 text-[10px] text-text-muted">
+                                  {pt.type}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 font-mono text-[11px] text-slate-400">{pt.date}</p>
+                            {latencyVal !== null && latencyVal !== undefined && (
+                              <p className="mt-1.5 font-mono text-slate-100">
+                                P95 Latency:{' '}
+                                <strong className={pt.isCodeDeployment ? 'text-emerald-400' : 'text-sky-400'}>
+                                  {Number(latencyVal).toFixed(1)} ms
+                                </strong>
+                              </p>
+                            )}
+                            <p className="font-mono text-[11px] text-slate-400">
+                              Baseline: {Number(pt.baseline).toFixed(1)} ms
+                            </p>
+                            {pt.isCodeDeployment && (pt.branch || pt.commitSha || pt.author) && (
+                              <div className="mt-1.5 space-y-0.5 border-t border-border/60 pt-1.5 font-mono text-[10px] text-slate-300">
+                                {pt.branch && <div>Branch: {pt.branch}</div>}
+                                {pt.commitSha && <div>Commit: {pt.commitSha.slice(0, 7)}</div>}
+                                {pt.author && <div>Author: {pt.author}</div>}
+                              </div>
+                            )}
+                          </div>
+                        );
                       }}
                     />
                     <Legend verticalAlign="top" height={36} />
@@ -722,6 +910,21 @@ export const DriftAnalysisPage: React.FC = () => {
                         position: 'insideBottomRight'
                       }}
                     />
+                    {codeDeploymentPoints.map((pt) => (
+                      <ReferenceLine
+                        key={`deploy-line-${pt.pointId}`}
+                        x={pt.pointId}
+                        stroke="#10B981"
+                        strokeDasharray="3 3"
+                        strokeOpacity={0.55}
+                        label={{
+                          value: pt.prNumber !== undefined ? `PR #${pt.prNumber}` : pt.commitSha ? pt.commitSha.slice(0, 7) : 'Deploy',
+                          fill: '#34D399',
+                          fontSize: 10,
+                          position: 'top',
+                        }}
+                      />
+                    ))}
                     <Line
                       type="monotone"
                       dataKey="actualLatency"
@@ -730,6 +933,16 @@ export const DriftAnalysisPage: React.FC = () => {
                       strokeWidth={2.5}
                       dot={{ r: 4, fill: '#38BDF8', strokeWidth: 0 }}
                       activeDot={{ r: 6 }}
+                      connectNulls={false}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="codeDeploymentLatency"
+                      name="Code Deployments"
+                      stroke="transparent"
+                      strokeWidth={0}
+                      dot={{ r: 6, fill: '#10B981', stroke: '#064E3B', strokeWidth: 2 }}
+                      activeDot={{ r: 8, fill: '#34D399', stroke: '#064E3B', strokeWidth: 2 }}
                       connectNulls={false}
                     />
                     <Line
@@ -779,9 +992,19 @@ export const DriftAnalysisPage: React.FC = () => {
           {/* Deployment Table */}
           <Card className="bg-surface border-border">
             <CardHeader className="border-b border-border/60 pb-3">
-              <CardTitle className="text-sm font-semibold text-text-primary">
-                Deployment Latency Records ({currentServiceAnalysis.serviceId})
-              </CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-sm font-semibold text-text-primary">
+                  Deployment Latency Records ({currentServiceAnalysis.serviceId})
+                </CardTitle>
+                <button
+                  type="button"
+                  onClick={() => setIsHistoryOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-400 transition-colors hover:bg-sky-500/20"
+                >
+                  <History className="h-3 w-3" />
+                  View Full History
+                </button>
+              </div>
             </CardHeader>
             <CardContent className="p-0">
               <div className="overflow-x-auto">
@@ -796,21 +1019,65 @@ export const DriftAnalysisPage: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40 text-text-secondary">
-                    {currentServiceAnalysis.historicalDeployments.map((h, i) => {
+                    {[
+                      ...mergedHistoricalRecords,
+                      {
+                        version: 'Live (Current)',
+                        evaluatedAt: 'Current',
+                        p95LatencyMs: currentServiceAnalysis.liveP95LatencyMs,
+                      },
+                    ].map((h, i) => {
                       const isLive = h.version.toLowerCase().startsWith('live');
+                      const isCodeDeploy = !isLive && isCodeDeploymentRecord(h);
                       const diff = h.p95LatencyMs - currentServiceAnalysis.historicalBaselineMs;
                       return (
-                        <tr key={`hist-${i}`} className={isLive ? 'bg-brand-perf/5 text-text-primary' : ''}>
-                          <td className="px-5 py-3 font-semibold">{h.version}</td>
+                        <tr
+                          key={`hist-${i}`}
+                          className={
+                            isLive
+                              ? 'bg-brand-perf/5 text-text-primary'
+                              : isCodeDeploy
+                                ? 'bg-emerald-500/5 text-text-primary'
+                                : ''
+                          }
+                        >
+                          <td className="px-5 py-3 font-semibold">
+                            <div className="flex items-center gap-1.5">
+                              {h.prNumber !== undefined ? (
+                                <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              ) : h.commitSha ? (
+                                <GitCommitHorizontal className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              ) : null}
+                              <span>{h.version}</span>
+                            </div>
+                            {(h.branch || h.commitSha || h.author) && (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-normal text-text-muted">
+                                {h.branch && (
+                                  <span className="inline-flex items-center gap-0.5 text-sky-300">
+                                    <GitBranch className="h-2.5 w-2.5" />
+                                    {h.branch}
+                                  </span>
+                                )}
+                                {h.commitSha && <span>{h.commitSha.slice(0, 7)}</span>}
+                                {h.author && <span>by {h.author}</span>}
+                              </div>
+                            )}
+                          </td>
                           <td className="px-5 py-3 text-text-muted">{h.evaluatedAt}</td>
                           <td className="px-5 py-3 font-semibold text-text-primary">
                             {h.p95LatencyMs.toFixed(1)} ms
                           </td>
                           <td className="px-5 py-3">
-                            <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-semibold ${
-                              isLive ? 'bg-brand-perf/20 text-brand-perf' : 'bg-surface-secondary text-text-secondary'
-                            }`}>
-                              {isLive ? 'LIVE ACTIVE' : 'HISTORICAL'}
+                            <span
+                              className={`inline-block rounded px-2 py-0.5 text-[10px] font-semibold ${
+                                isLive
+                                  ? 'bg-brand-perf/20 text-brand-perf'
+                                  : isCodeDeploy
+                                    ? 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-400'
+                                    : 'bg-surface-secondary text-text-secondary'
+                              }`}
+                            >
+                              {isLive ? 'LIVE ACTIVE' : isCodeDeploy ? 'CODE DEPLOYMENT' : 'HISTORICAL'}
                             </span>
                           </td>
                           <td className={`px-5 py-3 ${diff > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
@@ -850,6 +1117,13 @@ export const DriftAnalysisPage: React.FC = () => {
 
       {/* Bottom Step Navigation Footer */}
       <PerformanceStepFooter currentStep="drift" />
+
+      {/* Past Deployment History Side Drawer */}
+      <DeploymentHistoryModal
+        isOpen={isHistoryOpen}
+        onClose={() => setIsHistoryOpen(false)}
+        selectedServiceId={selectedServiceId}
+      />
     </PageContainer>
   );
 };
