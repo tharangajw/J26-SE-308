@@ -13,21 +13,18 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 3000,
-    watch: {
-      usePolling: process.env.CHOKIDAR_USEPOLLING === 'true',
-    },
     proxy: {
       '/api/observability': {
-        target: process.env.OBSERVABILITY_PROXY_TARGET || 'http://localhost:18011',
+        target: 'http://localhost:8010',
         changeOrigin: true,
       },
       '/proxy/prometheus': {
-        target: process.env.PROMETHEUS_PROXY_TARGET || 'http://localhost:9200',
+        target: process.env.PROMETHEUS_PROXY_TARGET || 'http://localhost:9090',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/proxy\/prometheus/, '')
       },
       '/proxy/loki': {
-        target: process.env.LOKI_PROXY_TARGET || 'http://localhost:13300',
+        target: process.env.LOKI_PROXY_TARGET || 'http://localhost:3100',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/proxy\/loki/, '')
       },
@@ -37,17 +34,14 @@ export default defineConfig({
         rewrite: (path) => path.replace(/^\/proxy\/jaeger/, '')
       },
       '/api/telemetry': {
-        target: process.env.TELEMETRY_PROXY_TARGET || 'http://localhost:8787',
+        target: 'http://localhost:8787',
         changeOrigin: true
       },
       '/api/anomaly': {
-        target: process.env.ANOMALY_PROXY_TARGET || 'http://localhost:8000',
+        target: 'http://localhost:8000',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api\/anomaly/, '')
       }
     }
   }
 })
-
-
-

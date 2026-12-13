@@ -2,18 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Card, CardContent } from '../ui/Card';
 import { mockAssessmentData } from '../../data/mockData';
-import { useTelemetry } from '../../context/TelemetryContext';
 
 export const MaturityScore: React.FC = () => {
-  const { oScore, telemetry } = useTelemetry();
   const [livePerfScore, setLivePerfScore] = useState<number | null>(null);
-  const [smoothedPerfScore, setSmoothedPerfScore] = useState<number | null>(null);
   const [score, setScore] = useState(0);
 
   useEffect(() => {
     let mounted = true;
     const fetchLivePerf = async () => {
-      const urls = ['/api/anomaly/pscore/evaluate'];
+      const urls = ['/api/anomaly/pscore/evaluate', 'http://localhost:8000/pscore/evaluate'];
       for (const url of urls) {
         try {
           const res = await fetch(url);
@@ -21,10 +18,6 @@ export const MaturityScore: React.FC = () => {
             const data = await res.json();
             if (mounted && typeof data.overallPScore === 'number') {
               setLivePerfScore(Number(data.overallPScore.toFixed(1)));
-              const maturityScore = typeof data.maturityScore === 'number'
-                ? data.maturityScore
-                : data.overallPScore;
-              setSmoothedPerfScore(Number(maturityScore.toFixed(1)));
             }
             break;
           }
@@ -34,7 +27,7 @@ export const MaturityScore: React.FC = () => {
       }
     };
     fetchLivePerf();
-    const timer = setInterval(fetchLivePerf, 60_000);
+    const timer = setInterval(fetchLivePerf, 8000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -43,19 +36,17 @@ export const MaturityScore: React.FC = () => {
 
   // Recompute overall score incorporating live Performance P-Score when available
   const targetScore =
-    smoothedPerfScore !== null
+    livePerfScore !== null
       ? Number(
           (
             (mockAssessmentData.dimensions.cicd.score +
-              smoothedPerfScore +
+              livePerfScore +
               mockAssessmentData.dimensions.observability.score +
               mockAssessmentData.dimensions.faultTolerance.score) /
             4
           ).toFixed(1)
         )
-      : telemetry
-        ? Number(((mockAssessmentData.dimensions.cicd.score + mockAssessmentData.dimensions.performance.score + oScore + mockAssessmentData.dimensions.faultTolerance.score) / 4).toFixed(1))
-        : mockAssessmentData.overallScore;
+      : mockAssessmentData.overallScore;
 
   useEffect(() => {
     let startTime: number;
@@ -127,11 +118,6 @@ export const MaturityScore: React.FC = () => {
               {livePerfScore !== null && (
                 <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
                   Live P-Score: {livePerfScore}
-                </span>
-              )}
-              {telemetry && (
-                <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-400">
-                  Live O-Score: {oScore.toFixed(1)}
                 </span>
               )}
             </div>

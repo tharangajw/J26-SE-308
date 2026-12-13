@@ -124,32 +124,10 @@ flowchart LR
 From the repository root, start the frontend, backend APIs, and telemetry services with:
 
 ```bash
-docker compose up --build -d
+docker compose up --build
 ```
 
-To send live telemetry, also start the `rp-core-product` microservices Compose project. Its services expose Prometheus metrics, export traces to Jaeger, and Alloy forwards their container logs to Loki:
-
-```bash
-# From the rp-core-product project directory
-docker compose up --build -d
-```
-
-Open the frontend at `http://localhost:5173`. For local frontend development with `npm run dev`, Vite uses `http://localhost:5174` so it can run alongside the Compose frontend. Prometheus is at `http://localhost:9200`, Jaeger at `http://localhost:16686`, and Loki's API at `http://localhost:13300`. The resilience API is available at `http://localhost:3010` and the telemetry collector at `http://localhost:8787`. Docker Compose reads optional `GEMINI_API_KEY` and `GEMINI_MODEL` values from the root `.env` file for resilience insights.
-
-### Operational refresh cadence
-
-| Component | Cadence |
-|---|---|
-| Raw Prometheus telemetry | Scrape every 30 seconds |
-| Anomaly detection | Score a rolling five-minute feature window; refresh the anomaly view every five minutes |
-| Live P-Score | Re-evaluate and refresh the dashboard every minute |
-| Fan-out topology | Refresh every 15 minutes or when a container deployment changes |
-| Historical drift | Add a record on deployment changes and once per day |
-| Maturity tier | Use the trailing 60-minute average of minute-level P-Score history |
-| Elasticity signals | Update when a replica-count change is observed during telemetry collection |
-| Isolation Forest retraining | Bootstrap after 20 real samples, then retrain weekly when new samples are available |
-
-Elasticity changes are detected from collected replica state; the collector does not currently maintain a Kubernetes watch stream.
+Open the frontend at `http://localhost:5173`. Stop the services with `Ctrl+C`, or run `docker compose down` in another terminal. The resilience API is available at `http://localhost:3010` and the telemetry collector at `http://localhost:8787`. Docker Compose reads optional `GEMINI_API_KEY` and `GEMINI_MODEL` values from the root `.env` file for resilience insights.
 
 ### Prerequisites
 - Docker + Kubernetes (minikube / kind / cloud sandbox)
