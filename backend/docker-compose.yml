@@ -91,6 +91,19 @@ services:
     networks:
       - pscore-net
 
+  alloy:
+    image: grafana/alloy:latest
+    container_name: pscore-alloy
+    profiles: ["observability"]
+    volumes:
+      - ../alloy-config.alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    command: run /etc/alloy/config.alloy
+    depends_on:
+      - loki
+    networks:
+      - pscore-net
+
   mongodb:
     image: mongo:7
     container_name: pscore-mongo

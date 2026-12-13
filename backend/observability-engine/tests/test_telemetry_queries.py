@@ -52,3 +52,45 @@ def test_connected_empty_backends_return_no_synthetic_samples(monkeypatch):
     }
     assert snapshot["logs"]["recentLogs"] == []
     assert snapshot["traces"]["samples"] == []
+
+
+def test_jaeger_traces_are_requested_for_each_discovered_service(monkeypatch):
+    trace_requests = []
+
+    def response(url, params=None):
+        if url.endswith("/api/v1/status/buildinfo"):
+            return {"status": "success", "data": {"version": "test"}}
+        if url.endswith("/loki/api/v1/query_range"):
+            return {"status": "success", "data": {"result": []}}
+        if url.endswith("/api/services"):
+            return {"data": ["gateway-1", "order-service-1"]}
+        if url.endswith("/api/traces"):
+            trace_requests.append(params)
+            service = params["service"]
+            return {
+                "data": [{
+                    "traceID": f"trace-{service}",
+                    "spans": [{
+                        "startTime": 1000,
+                        "duration": 2000,
+                        "operationName": "request",
+                        "process": {"serviceName": service},
+                        "tags": [],
+                    }],
+                }]
+            }
+        return {"status": "success", "data": {"result": []}}
+
+    monkeypatch.setattr(telemetry, "_get_json", response)
+    monkeypatch.setattr(telemetry, "telemetry_experiment", lambda: None)
+
+    snapshot = telemetry.collect_telemetry()
+
+    assert {request["service"] for request in trace_requests} == {
+        "gateway-1",
+        "order-service-1",
+    }
+    assert {sample["id"] for sample in snapshot["traces"]["samples"]} == {
+        "trace-gateway-1",
+        "trace-order-service-1",
+    }

@@ -4,16 +4,23 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
+# Saaty's random-index values used to determine whether a pairwise AHP matrix
+# is consistent.
 RI = {1: 0.0, 2: 0.0, 3: 0.58, 4: 0.90, 5: 1.12, 6: 1.24, 7: 1.32, 8: 1.41, 9: 1.45, 10: 1.49}
 PILLAR_LABELS = ["Metrics Coverage", "Trace Propagation", "Log Structural Integrity"]
+# Relative importance matrix for the three observability pillars.
 PILLAR_MATRIX = [[1.0, 1.0, 1.2], [1.0, 1.0, 1.2], [1 / 1.2, 1 / 1.2, 1.0]]
 
-
 def run_ahp(matrix: list[list[float]], labels: list[str]) -> dict[str, Any]:
+    """Calculate pillar weights and consistency metrics using pairwise AHP."""
+
     n = len(matrix)
+    # Normalize each column, then average the normalized rows to derive weights.
     col_sums = [sum(matrix[r][c] for r in range(n)) for c in range(n)]
     normalised = [[matrix[r][c] / col_sums[c] for c in range(n)] for r in range(n)]
     weights = [sum(row) / n for row in normalised]
+    # Use the principal eigenvalue approximation and random-index ratio to
+    # assess the consistency of the preference matrix.
     w_sum = [sum(matrix[r][c] * weights[c] for c in range(n)) for r in range(n)]
     lambda_max = sum(w_sum[i] / weights[i] for i in range(n)) / n
     ci = (lambda_max - n) / (n - 1) if n > 1 else 0.0
@@ -27,28 +34,39 @@ def run_ahp(matrix: list[list[float]], labels: list[str]) -> dict[str, Any]:
 
 OBS_AHP = run_ahp(PILLAR_MATRIX, PILLAR_LABELS)
 
-
 def _timestamp_ms(val: Any) -> float | None:
+    """Normalize a telemetry timestamp to milliseconds, or return None."""
+
+    # Telemetry backends may return nanosecond, microsecond, or millisecond
+    # timestamps, while correlation requires a common millisecond scale.
     try:
         n = float(val)
         return n / 1_000_000 if n > 1e17 else n / 1_000 if n > 1e14 else n * 1_000 if n < 1e11 else n
     except (TypeError, ValueError):
         return None
 
-
 def _service_name(value: Any) -> str:
+    """Normalize a service name for consistent event matching."""
+
+    # Normalize service names so underscore and case differences do not prevent
+    # events from being correlated.
     return str(value or "").strip().lower().replace("_", "-")
 
-
 def _pillar_available(snapshot: dict[str, Any], pillar: str) -> bool:
+    """Return whether a specific observability pillar is available."""
+
+    # Prefer an explicit availability result, and fall back to the underlying
+    # source connection state for older snapshots.
     availability = snapshot.get("availability")
     if isinstance(availability, dict) and pillar in availability:
         return bool(availability[pillar])
     source_key = {"metrics": "prometheus", "traces": "jaeger", "logs": "loki"}[pillar]
     return bool(snapshot.get("sources", {}).get(source_key, False))
 
-
 def _number_or_zero(value: Any) -> float:
+    """Convert a finite numeric value to float, otherwise return zero."""
+
+    # Invalid or non-finite telemetry values must not contaminate score calculations.
     try:
         number = float(value)
         return number if math.isfinite(number) else 0.0
@@ -59,17 +77,21 @@ def _number_or_zero(value: Any) -> float:
 # ==================== CCI: TIME-WINDOW CORRELATION ====================
 # Normalize timestamps to milliseconds, then allow matching events from the
 # same service (or an unknown service) when they are within the 2-second window.
+
 def _within_window(left: dict[str, Any], right: dict[str, Any], window_ms: int = 2_000) -> bool:
+    """Check whether two telemetry events belong to compatible services and a time window."""
+
     lt, rt = _timestamp_ms(left.get("timestamp", left.get("time"))), _timestamp_ms(right.get("timestamp", right.get("time")))
     if lt is None or rt is None:
         return False
     ls, rs = _service_name(left.get("service")), _service_name(right.get("service"))
     return (not ls or not rs or "unknown" in {ls, rs} or ls == rs) and abs(lt - rt) <= window_ms
 
-
 def calculate_cci(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Calculate pillar coverage, error-event correlation, and CCI blind spots."""
+
     sources = snapshot["sources"]
+    # Coverage is based on the availability of each telemetry pillar.
     error_count = int(snapshot["logs"]["errorCount"])
     error_rate = _number_or_zero(snapshot["traces"].get("errorRate"))
     metrics_available = _pillar_available(snapshot, "metrics")
@@ -100,6 +122,8 @@ def calculate_cci(snapshot: dict[str, Any]) -> dict[str, Any]:
                 matched_trace_indexes.add(tidx)
                 break
 
+    # Count every distinct indication of an error, so confidence reflects both
+    # error logs, error traces, and service-level fault signals.
     observed_events = max(len(error_logs), len(error_traces), 1 if error_rate > 0 else 0, 1 if service_fault.get("type") == "SERVICE_DOWN" else 0)
     matched_events = 0 if observed_events == 0 else min(matched_pairs, observed_events)
     correlation_confidence = 100.0 if not missing else 0.0 if observed_events == 0 else round((matched_events / observed_events) * 100, 2)
@@ -157,6 +181,7 @@ def calculate_cci(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 def calculate_observability(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Calculate the weighted observability score and apply the blind-spot penalty."""
+
     metrics, traces, logs = (
         1.0 if _pillar_available(snapshot, pillar) else 0.0
         for pillar in ("metrics", "traces", "logs")

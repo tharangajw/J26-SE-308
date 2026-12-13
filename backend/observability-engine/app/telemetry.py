@@ -290,11 +290,6 @@ def collect_telemetry() -> dict:
             _get_json, f"{LOKI_URL}/loki/api/v1/query_range", loki_params
         )
         jaeger_future = executor.submit(_get_json, f"{JAEGER_URL}/api/services")
-        traces_future = executor.submit(
-            _get_json,
-            f"{JAEGER_URL}/api/traces",
-            {"lookback": "1h", "limit": "100"},
-        )
 
         chosen: dict[str, tuple[str | None, dict | None, float | None]] = {}
         # [STEP 1 / PROMETHEUS] Select CPU, memory, request, latency, and error metrics.
@@ -316,13 +311,31 @@ def collect_telemetry() -> dict:
         prometheus_status = status_future.result()
         loki = loki_future.result()
         jaeger = jaeger_future.result()
-        traces_payload = traces_future.result()
+        jaeger_services = (
+            jaeger.get("data", []) if isinstance(jaeger, dict) else []
+        )
+        if not isinstance(jaeger_services, list):
+            jaeger_services = []
+        trace_futures = {
+            service: executor.submit(
+                _get_json,
+                f"{JAEGER_URL}/api/traces",
+                {"service": service, "lookback": "1h", "limit": "100"},
+            )
+            for service in jaeger_services
+        }
+        traces_payload = {
+            "data": [
+                trace
+                for future in trace_futures.values()
+                for trace in ((future.result() or {}).get("data") or [])
+            ]
+        }
         series_payloads = {
             key: future.result() for key, future in range_futures.items()
         }
 
     streams = (loki or {}).get("data", {}).get("result", [])
-    jaeger_services = (jaeger or {}).get("data", [])
     recent_logs = []
     # [STEP 1 / LOKI] Normalize runtime log entries for the JSON snapshot.
     for stream in streams:

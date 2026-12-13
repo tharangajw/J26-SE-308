@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -101,6 +101,18 @@ def _add_service(
         if source not in service["sources"]:
             service["sources"].append(source)
         if details:
+            if "ports" in details and "ports" in service:
+                existing = {
+                    (p.get("port"), p.get("protocol"), p.get("name"))
+                    for p in service["ports"]
+                }
+                merged = list(service["ports"])
+                for p in details["ports"]:
+                    sig = (p.get("port"), p.get("protocol"), p.get("name"))
+                    if sig not in existing:
+                        existing.add(sig)
+                        merged.append(p)
+                details = {**details, "ports": merged}
             service.update(details)
 
 
@@ -135,7 +147,42 @@ def _discover_prometheus(
         )
         if name:
             discovered.add(name)
-            _add_service(services, name, "prometheus")
+            namespace = next(
+                (
+                    str(labels[key]).strip()
+                    for key in (
+                        "namespace",
+                        "kubernetes_namespace",
+                        "exported_namespace",
+                        "service_namespace",
+                        "project",
+                        "compose_project",
+                        "env",
+                        "environment",
+                    )
+                    if labels.get(key)
+                ),
+                None,
+            )
+            port_num: int | None = None
+            scrape_url = str(target.get("scrapeUrl") or "").strip()
+            if scrape_url:
+                try:
+                    port_num = urlparse(scrape_url).port
+                except ValueError:
+                    port_num = None
+            if port_num is None:
+                instance = str(labels.get("instance") or "").strip()
+                if ":" in instance:
+                    port_part = instance.rsplit(":", 1)[1]
+                    if port_part.isdigit():
+                        port_num = int(port_part)
+            details = (
+                {"ports": [{"port": port_num, "protocol": "TCP"}]}
+                if port_num is not None
+                else None
+            )
+            _add_service(services, name, "prometheus", namespace, details)
     return _source(True, len(discovered))
 
 

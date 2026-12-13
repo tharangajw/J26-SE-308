@@ -32,7 +32,16 @@ loki.source.docker "product_services" {
   host       = "unix:///var/run/docker.sock"
   targets    = discovery.relabel.product_services.output
   labels     = { job = "docker", project = "rp-core-product" }
+  forward_to = [loki.process.product_services.receiver]
+}
+
+loki.process "product_services" {
   forward_to = [loki.write.local.receiver]
+
+  stage.drop {
+    older_than          = "24h"
+    drop_counter_reason = "too_old"
+  }
 }
 
 loki.write "local" {
