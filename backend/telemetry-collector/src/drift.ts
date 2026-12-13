@@ -67,7 +67,7 @@ export class HistoricalDriftAnalyzer {
   private storageFilePath: string;
   private sqliteDb: any = null;
   private readonly dockerCollector: DockerCollector;
-  private static readonly DAILY_ROLLUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  private static readonly MIN_SNAPSHOT_INTERVAL_MS = 15 * 1000; // Record new baseline checkpoint every 15s
   private static readonly MAX_HISTORY_PER_SERVICE = 20;
 
   constructor(customStoragePath?: string) {
@@ -381,15 +381,18 @@ export class HistoricalDriftAnalyzer {
       }
     }
 
-    // Keep drift history tied to deployment changes and daily rollups, not scrape cadence.
+    // 6. Record authentic live observation if interval elapsed
     if (effectiveLiveMs > 0) {
       const now = Date.now();
-      const appendHistoryRecord = (version: string, timestampMs: number) => {
+      const lastRec = history[history.length - 1];
+      const lastTs = lastRec?.timestampMs || 0;
+
+      if (!lastRec || now - lastTs >= HistoricalDriftAnalyzer.MIN_SNAPSHOT_INTERVAL_MS) {
         const nextEntry: HistoricalDeploymentRecord = {
-          version,
-          evaluatedAt: new Date(timestampMs).toISOString().replace('T', ' ').slice(0, 19),
+          version: `Snapshot #${history.length + 1}`,
+          evaluatedAt: new Date(now).toISOString().replace('T', ' ').slice(0, 19),
           p95LatencyMs: parseFloat(effectiveLiveMs.toFixed(2)),
-          timestampMs,
+          timestampMs: now,
         };
         history.push(nextEntry);
         if (history.length > HistoricalDriftAnalyzer.MAX_HISTORY_PER_SERVICE) {
@@ -398,35 +401,6 @@ export class HistoricalDriftAnalyzer {
         this.baselineHistory.set(sId, history);
         this.saveRecordToStorage(sId, nextEntry);
         this.persistBaselines();
-      };
-      const getLatestTimestamp = (records: HistoricalDeploymentRecord[]) =>
-        records.reduce((latest, record) => {
-          const timestamp = record.timestampMs ?? Date.parse(record.evaluatedAt);
-          return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
-        }, 0);
-
-      if (container) {
-        const inspect = await this.dockerCollector.getContainerInspect(container.id);
-        const deploymentTimestamp = inspect?.startedAt ? Date.parse(inspect.startedAt) : NaN;
-        const latestDeploymentTimestamp = getLatestTimestamp(
-          history.filter((record) =>
-            record.version.startsWith('Deployment') ||
-            record.version === 'Container Deploy Baseline'
-          )
-        );
-        if (Number.isFinite(deploymentTimestamp) && deploymentTimestamp > latestDeploymentTimestamp) {
-          appendHistoryRecord(`Deployment ${new Date(deploymentTimestamp).toISOString()}`, deploymentTimestamp);
-        }
-      }
-
-      const latestDailyRollupTimestamp = getLatestTimestamp(
-        history.filter((record) => record.version.startsWith('Daily Rollup'))
-      );
-      if (
-        latestDailyRollupTimestamp === 0 ||
-        now - latestDailyRollupTimestamp >= HistoricalDriftAnalyzer.DAILY_ROLLUP_INTERVAL_MS
-      ) {
-        appendHistoryRecord(`Daily Rollup ${new Date(now).toISOString().slice(0, 10)}`, now);
       }
     }
 

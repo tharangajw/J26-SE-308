@@ -25,20 +25,6 @@ export interface AnomalyInferenceResponse {
 export interface AnomalyServiceHealth {
   status: string;
   model_trained: boolean;
-  model_source?: string;
-  trained_samples_count?: number;
-  contamination?: number;
-  benchmark_summary?: {
-    dataset?: string;
-    trainExperiments?: number;
-    testExperiments?: number;
-    precision?: number;
-    recall?: number;
-    f1Score?: number;
-    rocAuc?: number;
-    coldStartFilterAccuracyPercent?: number;
-    causalRollingF1?: number;
-  } | null;
 }
 
 export interface ServiceAnomalyEvaluation {
@@ -61,9 +47,17 @@ export interface ServiceAnomalyEvaluation {
 }
 
 const ANOMALY_BASE_URL = '/api/anomaly';
+const FALLBACK_ANOMALY_URL = 'http://localhost:8000';
 
 async function fetchAnomalyJson<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${ANOMALY_BASE_URL}${path}`, options);
+  let response: Response;
+  try {
+    response = await fetch(`${ANOMALY_BASE_URL}${path}`, options);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch {
+    response = await fetch(`${FALLBACK_ANOMALY_URL}${path}`, options);
+  }
+
   if (!response.ok) {
     throw new Error(`Anomaly service responded with status ${response.status}`);
   }

@@ -1,4 +1,3 @@
-// Monitors host and service health signals used by the resilience dashboard.
 import os from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { exec } from 'node:child_process';
@@ -85,7 +84,6 @@ export class DeviceMonitor {
   private probeTimer: NodeJS.Timeout | null = null;
   private netstatTimer: NodeJS.Timeout | null = null;
 
-  // Initializes device metrics and starts periodic host monitoring.
   constructor(_serverPort: number = 3010) {
     this.prevCpuTimes = os.cpus().map(c => ({ ...c.times }));
     this.sampleDeviceMemory();
@@ -98,7 +96,6 @@ export class DeviceMonitor {
 
   private isCpuSamplingInProgress: boolean = false;
 
-  // Samples CPU utilization from operating-system counters.
   private async sampleDeviceCpu(): Promise<void> {
     // 1. Immediate OS CPU delta sampling
     const currentCpus = os.cpus();
@@ -159,7 +156,6 @@ export class DeviceMonitor {
   // Memory
   // ══════════════════════════════════════════════════════════════════════════
 
-  // Calculates current memory utilization from total and free system memory.
   private sampleDeviceMemory(): void {
     const total = os.totalmem();
     const free  = os.freemem();
@@ -172,7 +168,10 @@ export class DeviceMonitor {
   // Multi-endpoint Availability, Latency, Failover, MTTR
   // ══════════════════════════════════════════════════════════════════════════
 
-  // Probes all configured endpoints and updates availability, latency, failover, and recovery metrics.
+  /**
+   * Fires one probe round against all PROBE_ENDPOINTS in parallel.
+   * Results feed the rolling window that drives all 4 real-time metrics.
+   */
   private async performLiveProbe(): Promise<void> {
     const settled = await Promise.allSettled(
       PROBE_ENDPOINTS.map(ep => this.probeEndpoint(ep.url, ep.label))
@@ -226,7 +225,7 @@ export class DeviceMonitor {
     }
   }
 
-  // Checks one endpoint with a timeout and records its availability and latency.
+  /** HTTP-fetch one endpoint with a hard 800 ms timeout. */
   private async probeEndpoint(url: string, label: string): Promise<ProbeResult> {
     const start = performance.now();
     let success = false;
@@ -255,7 +254,11 @@ export class DeviceMonitor {
   // Real OS Error Rate — Windows `netstat -s -p TCP` delta
   // ══════════════════════════════════════════════════════════════════════════
 
-  // Calculates a network error-rate estimate from successive TCP retransmit counters.
+  /**
+   * Reads cumulative TCP segment / retransmit counters from Windows netstat.
+   * Computes the DELTA between successive readings to get a real-time
+   * retransmit ratio (proxy for network-level error rate).
+   */
   private async sampleOsErrorRate(): Promise<void> {
     try {
       const { stdout } = await execAsync('netstat -s -p TCP', { timeout: 3000 });
@@ -284,7 +287,7 @@ export class DeviceMonitor {
     }
   }
 
-  // Combines the HTTP error rate and TCP retransmit rate using the higher value.
+  /** Blend HTTP 5xx rate with OS TCP retransmit rate; take whichever is higher. */
   private getBlendedErrorRate(): number {
     let httpRate = 0.0;
     if (this.recentRequestsWindow.length >= 5) {
@@ -300,7 +303,7 @@ export class DeviceMonitor {
   // Public API — called by server.ts / collector.ts
   // ══════════════════════════════════════════════════════════════════════════
 
-  // Records request errors and response duration for rolling telemetry metrics.
+  /** Record each incoming HTTP request for the 5xx error rate computation. */
   public recordRequest(isError: boolean = false, durationMs?: number): void {
     const now = Date.now();
     this.recentRequestsWindow.push({ timestamp: now, isError });
@@ -318,7 +321,7 @@ export class DeviceMonitor {
     }
   }
 
-  // Marks the start of an injected fault for recovery-time and failover tracking.
+  /** Called by chaos injection to manually mark a fault start. */
   public recordFaultStart(): void {
     if (this.failureStartTimestamp === null) {
       this.failureStartTimestamp = Date.now();
@@ -330,7 +333,7 @@ export class DeviceMonitor {
     );
   }
 
-  // Records a completed recovery and updates the observed mean recovery time.
+  /** Called when chaos is cleared; computes and stores one real MTTR sample. */
   public recordFaultRecovered(): number {
     if (this.failureStartTimestamp !== null) {
       const recSec = parseFloat(
@@ -355,7 +358,7 @@ export class DeviceMonitor {
     return this.currentMttr;
   }
 
-  // Returns the current host telemetry snapshot used by the resilience engine.
+  /** Return a complete real-time snapshot of all 8 device metrics. */
   public getRealMetrics(): RealDeviceMetrics {
     this.sampleDeviceMemory(); // always read fresh RAM
     return {
@@ -370,7 +373,7 @@ export class DeviceMonitor {
     };
   }
 
-  // Returns host identity and hardware capacity information.
+  /** Return static host hardware identity info. */
   public getHardwareInfo(): DeviceHardwareInfo {
     const total = os.totalmem();
     const free  = os.freemem();
@@ -393,7 +396,6 @@ export class DeviceMonitor {
   // Background timers
   // ══════════════════════════════════════════════════════════════════════════
 
-  // Starts recurring CPU, memory, endpoint, and TCP error-rate sampling.
   private startBackgroundSampling(): void {
     this.sampleDeviceCpu();
     this.sampleDeviceMemory();
@@ -418,7 +420,6 @@ export class DeviceMonitor {
     this.sampleOsErrorRate().catch(() => {});
   }
 
-  // Stops all recurring device-monitor sampling timers.
   public stop(): void {
     if (this.sampleTimer)  clearInterval(this.sampleTimer);
     if (this.probeTimer)   clearInterval(this.probeTimer);

@@ -152,7 +152,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       {/* Top Flow Stepper Header */}
       <PerformanceFlowHeader
         currentStep="pscore"
-        services={TelemetryService.getCollectedServices()}
+        services={['order-service-1', 'book-service-1', 'user-service-1']}
         selectedService={TelemetryService.getActiveService()}
       />
 

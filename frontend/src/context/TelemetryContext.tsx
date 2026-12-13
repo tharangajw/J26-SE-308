@@ -1,4 +1,3 @@
-// Shared two-second polling context keeps dashboard views on one live snapshot.
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { TelemetryService } from '../services/telemetry';
 import type { TelemetryData } from '../services/telemetry';
@@ -11,8 +10,8 @@ export interface HistoryRecord {
   traces: number;
   logs: number;
   blindSpots: number;
-  errorRate: number | null;
-  latency: number | null;
+  errorRate: number;
+  latency: number;
   status: string;
 }
 
