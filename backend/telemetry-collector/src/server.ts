@@ -9,7 +9,7 @@ import {
 } from './pipeline.js';
 
 import { HistoricalDriftAnalyzer } from './drift.js';
-import { FanOutEngine } from './fanout.js';
+import { FanOutEngine, type FanOutAnalysisResult } from './fanout.js';
 import { telemetryMongo } from './mongodb.js';
 
 const port = Number(process.env.PORT ?? 8787);
@@ -28,6 +28,12 @@ const fanOutEngine = new FanOutEngine({
 // Remembers the services most recently collected via /api/telemetry/snapshot so all downstream modules stay in sync
 let lastCollectedServices: string[] = [];
 let cachedSnapshotResult: { snapshots: any[]; timestamp: number } | null = null;
+const fanOutRefreshState = new Map<string, {
+  deploymentSignature: string;
+  refreshedAt: number;
+  result: FanOutAnalysisResult;
+}>();
+const FAN_OUT_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 
 const sendJson = (response: import('node:http').ServerResponse, status: number, body: unknown) => {
   response.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
@@ -52,7 +58,10 @@ const readJsonBody = async (req: import('node:http').IncomingMessage): Promise<a
 createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
   if (request.method === 'OPTIONS') return sendJson(response, 204, {});
-  if (request.method !== 'GET' && !(request.method === 'POST' && url.pathname === '/api/telemetry/report/save')) {
+  const isAllowedPost =
+    request.method === 'POST' &&
+    (url.pathname === '/api/telemetry/report/save' || url.pathname === '/api/telemetry/pscore-history');
+  if (request.method !== 'GET' && !isAllowedPost) {
     return sendJson(response, 405, { error: 'Method not allowed' });
   }
 
@@ -169,6 +178,10 @@ createServer(async (request, response) => {
     }
 
     const runningContainers = await (engine as any).dockerCollector?.getRunningContainers().catch(() => []) ?? [];
+    const deploymentSignature = runningContainers
+      .map((container: { id: string }) => container.id)
+      .sort()
+      .join(',');
 
     const driftResults = await Promise.all(
       services.map(async (serviceId) => {
@@ -180,10 +193,27 @@ createServer(async (request, response) => {
     );
 
     const fanOutResults = await Promise.all(
-      services.map((serviceId) => {
+      services.map(async (serviceId) => {
         const snap = snapshots.find((s: any) => s.serviceId === serviceId);
         const liveLatency = snap ? (snap.prometheus.avgResponseTimeMs || 0) : 0;
-        return fanOutEngine.analyzeTopology(serviceId, liveLatency);
+        const previous = fanOutRefreshState.get(serviceId);
+        const deploymentChanged = previous?.deploymentSignature !== deploymentSignature;
+        const refreshDue =
+          !previous || Date.now() - previous.refreshedAt >= FAN_OUT_REFRESH_INTERVAL_MS;
+        if (!deploymentChanged && !refreshDue && previous) {
+          return previous.result;
+        }
+        const result = await fanOutEngine.analyzeTopology(
+          serviceId,
+          liveLatency,
+          true
+        );
+        fanOutRefreshState.set(serviceId, {
+          deploymentSignature,
+          refreshedAt: Date.now(),
+          result,
+        });
+        return result;
       })
     );
 
@@ -211,6 +241,22 @@ createServer(async (request, response) => {
     const limit = Number(url.searchParams.get('limit') || 20);
     const history = await telemetryMongo.getPScoreReportHistory(service, limit);
     return sendJson(response, 200, { service: service || 'all', count: history.length, history });
+  }
+
+  if (url.pathname === '/api/telemetry/pscore-history' && request.method === 'POST') {
+    try {
+      const payload = await readJsonBody(request);
+      const res = await telemetryMongo.savePScoreHistoryPoint(payload);
+      return sendJson(response, 200, res);
+    } catch (err: any) {
+      return sendJson(response, 400, { success: false, error: err?.message || 'Invalid JSON body' });
+    }
+  }
+
+  if (url.pathname === '/api/telemetry/pscore-history' && request.method === 'GET') {
+    const limit = Number(url.searchParams.get('limit') || 60);
+    const history = await telemetryMongo.getPScoreHistory(limit);
+    return sendJson(response, 200, { count: history.length, history });
   }
 
   return sendJson(response, 404, { error: 'Route not found' });

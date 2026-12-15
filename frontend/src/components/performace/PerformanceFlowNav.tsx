@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  ServerCog,
-  Activity,
   TrendingUp,
   GitMerge,
   ShieldAlert,
@@ -18,7 +16,6 @@ import {
 import { TelemetryService } from '../../services/telemetry';
 
 export type PerformanceStepId =
-  | 'collection'
   | 'drift'
   | 'fanout'
   | 'anomaly'
@@ -38,61 +35,50 @@ interface StepDefinition {
 
 export const PERFORMANCE_PIPELINE_STEPS: StepDefinition[] = [
   {
-    id: 'collection',
-    stepBadge: 'Step 1',
-    shortTitle: 'Telemetry Collection',
-    fullTitle: 'Step 1: Multi-Source Raw Telemetry Collection',
-    subtitle: 'Discover active containers & scrape Prometheus, Jaeger, Loki & Docker cgroup metrics',
-    path: '/dimensions/performance/collection',
-    nextDataFlowText:
-      'Container snapshots are aligned on a 5s UTC grid and Min-Max normalized via Python Pandas to feed Step 2A, 2B, and 2C.',
-    icon: <ServerCog className="h-4 w-4" />,
-  },
-  {
     id: 'drift',
-    stepBadge: 'Step 2A',
+    stepBadge: 'Step 1A',
     shortTitle: 'Latency Drift',
-    fullTitle: 'Step 2A: Historical Latency Drift & OLS Forecast',
-    subtitle: 'Evaluate P95 latency regression against historical release baselines',
+    fullTitle: 'Step 1A: Historical Latency Drift & OLS Forecast',
+    subtitle: 'Evaluate P95 latency regression against historical release baselines from Telemetry Collector',
     path: '/dimensions/performance/drift',
     weightBadge: '40% Weight',
     nextDataFlowText:
-      'Normalized Drift Penalty (40% AHP weight) is forwarded alongside Call-Tree Fan-Out (Step 2B) to the Composite P-Score Engine.',
+      'Normalized Drift Penalty (40% AHP weight) is forwarded alongside Call-Tree Fan-Out (Step 1B) to the Composite P-Score Engine.',
     icon: <TrendingUp className="h-4 w-4" />,
   },
   {
     id: 'fanout',
-    stepBadge: 'Step 2B',
+    stepBadge: 'Step 1B',
     shortTitle: 'Call-Tree Fan-Out',
-    fullTitle: 'Step 2B: Service Fan-Out & Gateway Attenuation',
+    fullTitle: 'Step 1B: Service Fan-Out & Gateway Attenuation',
     subtitle: 'Analyze distributed trace DAG depth, synchronous N+1 calls & 0.3x API Gateway factor',
     path: '/dimensions/performance/fanout',
     weightBadge: '40% Weight',
     nextDataFlowText:
-      'Attenuated Fan-Out Penalty (40% AHP weight) is combined with Isolation Forest ML Anomaly detection (Step 2C).',
+      'Attenuated Fan-Out Penalty (40% AHP weight) is combined with Isolation Forest ML Anomaly detection (Step 1C).',
     icon: <GitMerge className="h-4 w-4" />,
   },
   {
     id: 'anomaly',
-    stepBadge: 'Step 2C',
+    stepBadge: 'Step 1C',
     shortTitle: 'ML Anomaly Engine',
-    fullTitle: 'Step 2C: Isolation Forest ML & 90s Startup Filter',
+    fullTitle: 'Step 1C: Isolation Forest ML & 90s Startup Filter',
     subtitle: 'Unsupervised 4D anomaly inference with Cao & Long 90s warmup suppression & XAI',
     path: '/dimensions/performance/anomaly',
     weightBadge: '20% Weight',
     nextDataFlowText:
-      'All three penalties — Drift (40%), Fan-Out (40%), and ML Anomaly (20%) — converge in Step 3 to compute the Composite P-Score.',
+      'All three penalties — Drift (40%), Fan-Out (40%), and ML Anomaly (20%) — converge in Step 2 to compute the Composite P-Score.',
     icon: <ShieldAlert className="h-4 w-4" />,
   },
   {
     id: 'pscore',
-    stepBadge: 'Step 3',
+    stepBadge: 'Step 2',
     shortTitle: 'Composite P-Score',
-    fullTitle: 'Step 3: Composite P-Score, AHP Validator & Remediation Simulator',
+    fullTitle: 'Step 2: Composite P-Score, AHP Validator & Remediation Simulator',
     subtitle: 'Synthesize weighted penalties into the final P-Score maturity tier & simulate architectural fixes',
     path: '/dimensions/performance',
     nextDataFlowText:
-      'Closed-loop cycle: Re-collect telemetry in Step 1 after applying Redis caching, DB indexing, or container tuning to benchmark actual P-Score gains.',
+      'Closed-loop cycle: Live telemetry streams continuously from Telemetry Collector (:8787) to benchmark P-Score gains after applying Redis caching, DB indexing, or container tuning.',
     icon: <Zap className="h-4 w-4" />,
   },
 ];
@@ -171,7 +157,7 @@ export const PerformanceFlowHeader: React.FC<PerformanceFlowHeaderProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           {PERFORMANCE_PIPELINE_STEPS.map((step, idx) => {
             const isCurrent = step.id === currentStep;
             const isPast = idx < currentIdx;
@@ -338,7 +324,7 @@ export const PerformanceStepFooter: React.FC<PerformanceStepFooterProps> = ({ cu
             </Link>
           ) : (
             <span className="inline-flex items-center gap-1.5 font-mono text-xs text-brand-perf">
-              <Zap className="h-3.5 w-3.5" /> Pipeline Entry Point (Step 1)
+              <Zap className="h-3.5 w-3.5" /> Pipeline Entry Point (Step 1A)
             </span>
           )}
         </div>
@@ -361,10 +347,10 @@ export const PerformanceStepFooter: React.FC<PerformanceStepFooterProps> = ({ cu
             </Link>
           ) : (
             <Link
-              to="/dimensions/performance/collection"
+              to="/dimensions/performance/drift"
               className="inline-flex items-center gap-2 rounded-lg border border-brand-perf/50 bg-brand-perf/15 px-4 py-2 text-xs font-semibold text-brand-perf hover:bg-brand-perf/25 transition-colors"
             >
-              <span>Re-run Step 1: Collect New Telemetry Snapshot</span>
+              <span>Review from Step 1A: Latency Drift</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </Link>
           )}

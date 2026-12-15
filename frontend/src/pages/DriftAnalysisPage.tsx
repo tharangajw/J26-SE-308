@@ -247,11 +247,8 @@ export const DriftAnalysisPage: React.FC = () => {
         ...(activeFromStore ? [activeFromStore] : []),
         ...collected,
         ...customServices,
-        'user-service-1',
-        'order-service-1',
-        'book-service-1',
-        'gateway-1',
-      ]));
+        ...(discovered?.applicationServices || []),
+      ])).filter(Boolean);
 
       const queryParam = encodeURIComponent(candidateServices.join(','));
       let response: Response;
@@ -284,7 +281,7 @@ export const DriftAnalysisPage: React.FC = () => {
 
   useEffect(() => {
     fetchTelemetry();
-    const interval = setInterval(() => fetchTelemetry(), 10000);
+    const interval = setInterval(() => fetchTelemetry(), 24 * 60 * 60_000);
     return () => clearInterval(interval);
   }, [fetchTelemetry]);
 
@@ -507,7 +504,7 @@ export const DriftAnalysisPage: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-400">
-              Step 2A of 3 — Sub-Engine 1: Temporal Latency Stability (40% P-Score Weight)
+              Step 1A — Sub-Engine 1: Temporal Latency Stability (40% P-Score Weight)
             </p>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />

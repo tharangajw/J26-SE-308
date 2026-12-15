@@ -7,15 +7,22 @@ services:
     restart: unless-stopped
     ports:
       - "5173:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
     environment:
+      CHOKIDAR_USEPOLLING: "true"
       PROMETHEUS_PROXY_TARGET: http://prometheus:9090
       LOKI_PROXY_TARGET: http://loki:3100
       JAEGER_PROXY_TARGET: http://jaeger:16686
       OBSERVABILITY_PROXY_TARGET: http://observability-engine:8010
+      TELEMETRY_PROXY_TARGET: http://telemetry-collector:8787
       ANOMALY_PROXY_TARGET: http://anomaly-detection:8000
     depends_on:
       - resilience-api
       - performance-engine
+      - telemetry-collector
+      - observability-engine
     networks:
       - pscore-net
 
@@ -81,7 +88,7 @@ services:
     image: prom/prometheus:v2.45.0
     container_name: pscore-prometheus
     ports:
-      - "9091:9090"
+      - "9200:9090"
     volumes:
       - ./backend/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     networks:
@@ -97,11 +104,28 @@ services:
     networks:
       - pscore-net
 
+  alloy:
+    image: grafana/alloy:v1.8.3
+    container_name: pscore-alloy
+    restart: unless-stopped
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./alloy-config.alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    networks:
+      - pscore-net
+
   loki:
     image: grafana/loki:2.9.8
     container_name: pscore-loki
     ports:
-      - "13100:3100"
+      - "13300:3100"
     command: -config.file=/etc/loki/loki-config.yaml
     volumes:
       - ./backend/observability/loki-config.yaml:/etc/loki/loki-config.yaml:ro
@@ -120,6 +144,22 @@ services:
       PROMETHEUS_URL: http://prometheus:9090
       LOKI_URL: http://loki:3100
       JAEGER_URL: http://jaeger:16686
+      PROMETHEUS_BEARER_TOKEN: ${PROMETHEUS_BEARER_TOKEN:-}
+      PROMETHEUS_USERNAME: ${PROMETHEUS_USERNAME:-}
+      PROMETHEUS_PASSWORD: ${PROMETHEUS_PASSWORD:-}
+      PROMETHEUS_CA_CERT: ${PROMETHEUS_CA_CERT:-}
+      LOKI_BEARER_TOKEN: ${LOKI_BEARER_TOKEN:-}
+      LOKI_USERNAME: ${LOKI_USERNAME:-}
+      LOKI_PASSWORD: ${LOKI_PASSWORD:-}
+      LOKI_CA_CERT: ${LOKI_CA_CERT:-}
+      JAEGER_BEARER_TOKEN: ${JAEGER_BEARER_TOKEN:-}
+      JAEGER_USERNAME: ${JAEGER_USERNAME:-}
+      JAEGER_PASSWORD: ${JAEGER_PASSWORD:-}
+      JAEGER_CA_CERT: ${JAEGER_CA_CERT:-}
+      KUBERNETES_URL: ${KUBERNETES_URL:-}
+      KUBERNETES_NAMESPACE: ${KUBERNETES_NAMESPACE:-}
+      KUBERNETES_BEARER_TOKEN: ${KUBERNETES_BEARER_TOKEN:-}
+      KUBERNETES_CA_CERT: ${KUBERNETES_CA_CERT:-}
       OBSERVABILITY_TIMEOUT_SECONDS: 2
       GEMINI_API_KEY: ${GEMINI_API_KEY:-${VITE_GEMINI_API_KEY:-}}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -132,17 +172,40 @@ services:
       - prometheus
       - loki
       - jaeger
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - pscore-net
 
   performance-engine:
     build:
-      context: ./backend
-      dockerfile: Dockerfile.performance
+      context: ./backend/performance/anomaly-detection
+      dockerfile: Dockerfile
     image: pscore-performance-engine:latest
     container_name: pscore-performance-engine
     ports:
       - "8000:8000"
+      - "18002:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      COLLECTOR_URL: http://telemetry-collector:8787
+    depends_on:
+      - telemetry-collector
+    networks:
+      pscore-net:
+        aliases:
+          - performance-engine
+          - anomaly-detection
+
+  telemetry-collector:
+    build:
+      context: ./backend/telemetry-collector
+      dockerfile: Dockerfile
+    container_name: pscore-telemetry-collector
+    ports:
       - "8787:8787"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -150,7 +213,6 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       PORT: 8787
-      COLLECTOR_URL: http://127.0.0.1:8787
       PROMETHEUS_URL: http://prometheus:9090
       JAEGER_URL: http://jaeger:16686
       LOKI_URL: http://loki:3100
@@ -162,7 +224,6 @@ services:
       pscore-net:
         aliases:
           - telemetry-collector
-          - anomaly-detection
     deploy:
       resources:
         limits:
@@ -172,8 +233,6 @@ services:
   mongodb:
     image: mongo:7
     container_name: pscore-mongo
-    ports:
-      - "27017:27017"
     volumes:
       - mongo-data:/data/db
     networks:
