@@ -6,19 +6,14 @@ discovery.relabel "product_services" {
   targets = discovery.docker.containers.targets
 
   rule {
-    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    regex         = "rp-core-product"
-    action        = "keep"
-  }
-
-  rule {
-    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
-    regex         = "(gateway|book-service|user-service|order-service)"
-    action        = "keep"
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/?pscore-.*"
+    action        = "drop"
   }
 
   rule {
     source_labels = ["__meta_docker_container_name"]
+    regex         = "/?(.*)"
     target_label  = "service"
   }
 
@@ -26,12 +21,17 @@ discovery.relabel "product_services" {
     source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
     target_label  = "app_service"
   }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
 }
 
 loki.source.docker "product_services" {
   host       = "unix:///var/run/docker.sock"
   targets    = discovery.relabel.product_services.output
-  labels     = { job = "docker", project = "rp-core-product" }
+  labels     = { job = "docker" }
   forward_to = [loki.process.product_services.receiver]
 }
 

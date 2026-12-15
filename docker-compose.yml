@@ -86,10 +86,14 @@ services:
   prometheus:
     image: prom/prometheus:v2.45.0
     container_name: pscore-prometheus
+    user: root
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "9200:9090"
     volumes:
       - ./backend/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - pscore-net
 
@@ -140,9 +144,10 @@ services:
     ports:
       - "18011:8010"
     environment:
-      PROMETHEUS_URL: http://prometheus:9090
-      LOKI_URL: http://loki:3100
-      JAEGER_URL: http://jaeger:16686
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      LOKI_URL: ${LOKI_URL:-http://loki:3100}
+      JAEGER_URL: ${JAEGER_URL:-http://jaeger:16686}
+      LOKI_QUERY_FILTER: ${LOKI_QUERY_FILTER:-{job=~".+"}}
       PROMETHEUS_BEARER_TOKEN: ${PROMETHEUS_BEARER_TOKEN:-}
       PROMETHEUS_USERNAME: ${PROMETHEUS_USERNAME:-}
       PROMETHEUS_PASSWORD: ${PROMETHEUS_PASSWORD:-}

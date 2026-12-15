@@ -310,6 +310,16 @@ def collect_telemetry() -> dict:
         }
         prometheus_status = status_future.result()
         loki = loki_future.result()
+        if loki is not None and not (loki.get("data", {}).get("result")):
+            loki_fallback = _get_json(
+                f"{LOKI_URL}/loki/api/v1/query_range",
+                {
+                    **loki_params,
+                    "start": (now - timedelta(hours=24)).isoformat(),
+                },
+            )
+            if loki_fallback is not None:
+                loki = loki_fallback
         jaeger = jaeger_future.result()
         jaeger_services = (
             jaeger.get("data", []) if isinstance(jaeger, dict) else []

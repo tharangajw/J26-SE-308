@@ -152,6 +152,7 @@ def _operator_guidance(
     target_service: str,
     elapsed: int,
     simulated: bool,
+    kubernetes_connected: bool = False,
 ) -> dict[str, Any]:
     target = f" for `{target_service}`" if target_service else ""
     if simulated:
@@ -161,6 +162,53 @@ def _operator_guidance(
             "from the experiment controls; no Kubernetes patch is required."
         )
         mode = "simulation"
+    elif target_service and not kubernetes_connected:
+        service_key = target_service.strip().replace(" ", "_")
+        compose_service = re.sub(r"-\d+$", "", service_key)
+        if scenario == "SERVICE_DOWN":
+            compose_patch = (
+                "services:\n"
+                f"  {compose_service}:\n"
+                "    restart: unless-stopped\n"
+                "    stop_grace_period: 30s\n"
+            )
+            impact = "Ensures Docker automatically restarts the service after unexpected termination."
+            added_keys = "`restart` and `stop_grace_period`"
+        else:
+            compose_patch = (
+                "services:\n"
+                f"  {compose_service}:\n"
+                "    environment:\n"
+                "      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317\n"
+                f"      OTEL_SERVICE_NAME: {compose_service}\n"
+                "    logging:\n"
+                "      driver: json-file\n"
+                "      options:\n"
+                '        max-size: "10m"\n'
+                '        max-file: "3"\n'
+            )
+            impact = "Enables OTLP trace export and bounded JSON logging for the Docker service."
+            added_keys = "`environment` (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`) and `logging`"
+        return {
+            "script_type": "docker_compose",
+            "script": compose_patch,
+            "guardrail_status": "validated",
+            "description": (
+                f"Docker Compose patch for `{compose_service}` "
+                f"({scenario.replace('_', ' ').lower()})."
+            ),
+            "risk_level": "low",
+            "estimated_impact": impact,
+            "rollback_steps": [
+                "Open `docker-compose.yml` in your project folder.",
+                f"Under `services -> {compose_service}` (use the service name in `docker-compose.yml`, not the container name `{service_key}`), remove the added {added_keys} keys.",
+                f"Save `docker-compose.yml` and run: `docker compose up -d {compose_service}`",
+            ],
+            "provider": provider,
+            "mode": "docker_compose",
+            "model": "observability-engine",
+            "ai_response_time_ms": elapsed,
+        }
     else:
         message = (
             f"The telemetry indicates {scenario.replace('_', ' ').lower()}{target}, but this report "
@@ -241,8 +289,15 @@ def _build_scenario_remediation(
             "ai_response_time_ms": elapsed,
         }
 
+    k8s_connected = bool(
+        isinstance(report, dict)
+        and isinstance(report.get("discovery"), dict)
+        and isinstance(report["discovery"].get("sources"), dict)
+        and isinstance(report["discovery"]["sources"].get("kubernetes"), dict)
+        and report["discovery"]["sources"]["kubernetes"].get("connected")
+    )
     return _operator_guidance(
-        provider, scenario, target_service, elapsed, simulated
+        provider, scenario, target_service, elapsed, simulated, k8s_connected
     )
 
     if scenario == "TRACE_GAP":

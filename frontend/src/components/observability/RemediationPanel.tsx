@@ -226,7 +226,7 @@ export default function RemediationPanel({ rcaReport, currentTelemetry }: any) {
                 ✓ {applySuccess}
               </div>
             )}
-            <pre className="max-h-[480px] overflow-x-auto bg-background p-5 font-mono text-xs leading-relaxed text-emerald-300">
+            <pre className="max-h-[480px] overflow-x-auto whitespace-pre-wrap break-words bg-background p-5 font-mono text-xs leading-relaxed text-emerald-300">
               {remediation.script}
             </pre>
           </Card>
