@@ -2,16 +2,19 @@ import { ScoringWeights, ServiceSignals, PScoreEvaluationResult } from './types'
 import { MaturityTierMapper } from './maturity_mapper';
 import { evaluateGatedPenaltyScore, normalizeWeights } from './scoring_utils';
 
-export const DEFAULT_PERFORMANCE_WEIGHTS: ScoringWeights = {
-  latencyDriftWeight: 0.40,
-  fanOutWeight: 0.40,
-  anomalyWeight: 0.20,
+// 15% Performance rubric: Drift 4% + Fan-Out 3% + Throughput 3% + Resource 2% + Anomaly 3% = 15%
+export const DEFAULT_PERFORMANCE_WEIGHTS: Required<ScoringWeights> = {
+  latencyDriftWeight: parseFloat((4 / 15).toFixed(4)),
+  fanOutWeight: parseFloat((3 / 15).toFixed(4)),
+  throughputWeight: parseFloat((3 / 15).toFixed(4)),
+  resourceWeight: parseFloat((2 / 15).toFixed(4)),
+  anomalyWeight: parseFloat((3 / 15).toFixed(4)),
 };
 
-// TypeScript P-Score computation engine that calculates composite performance efficiency
-// by penalizing latency drift, call-tree fan-out amplification, and ML runtime anomalies.
+// TypeScript 5-component P-Score computation engine that calculates composite performance efficiency
+// across latency drift, call-tree fan-out, throughput efficiency, resource efficiency, and ML anomalies.
 export class PScoreEngineService {
-  private readonly weights: ScoringWeights;
+  private readonly weights: Required<ScoringWeights>;
   private readonly gateThreshold: number;
   private readonly gateCap: number;
 
@@ -22,19 +25,38 @@ export class PScoreEngineService {
     gateThreshold = 0.8,
     gateCap = 50
   ) {
-    this.weights = normalizeWeights(weights, 'performance');
+    const fullWeights: Required<ScoringWeights> = {
+      latencyDriftWeight: weights.latencyDriftWeight,
+      fanOutWeight: weights.fanOutWeight,
+      throughputWeight: weights.throughputWeight ?? 0,
+      resourceWeight: weights.resourceWeight ?? 0,
+      anomalyWeight: weights.anomalyWeight,
+    };
+    this.weights = normalizeWeights(fullWeights, 'performance');
     this.gateThreshold = gateThreshold;
     this.gateCap = gateCap;
   }
 
-  // Calculates the final 0-100 P-Score from input signals using: PScore = 100 * (1 - TotalPenalty),
+  // Calculates the final 0-100 P-Score from 5 input signals using: PScore = 100 * (1 - TotalPenalty),
   // applies the critical-component gate rule, assigns maturity tiers, and measures runtime overhead.
   public calculatePScore(signals: ServiceSignals): PScoreEvaluationResult {
     const startTime = performance.now();
 
     const { score: pScore, gateApplied, penaltyPts } = evaluateGatedPenaltyScore(
-      [signals.driftScore, signals.fanOutScore, signals.anomalyScore],
-      [this.weights.latencyDriftWeight, this.weights.fanOutWeight, this.weights.anomalyWeight],
+      [
+        signals.driftScore,
+        signals.fanOutScore,
+        signals.throughputScore ?? 0,
+        signals.resourceScore ?? 0,
+        signals.anomalyScore,
+      ],
+      [
+        this.weights.latencyDriftWeight,
+        this.weights.fanOutWeight,
+        this.weights.throughputWeight,
+        this.weights.resourceWeight,
+        this.weights.anomalyWeight,
+      ],
       this.gateThreshold,
       this.gateCap
     );
@@ -51,7 +73,9 @@ export class PScoreEngineService {
       componentScores: {
         latencyDriftContribution: penaltyPts[0],
         fanOutContribution: penaltyPts[1],
-        anomalyContribution: penaltyPts[2],
+        throughputContribution: penaltyPts[2],
+        resourceContribution: penaltyPts[3],
+        anomalyContribution: penaltyPts[4],
       },
       evaluationLatencyMs,
     };

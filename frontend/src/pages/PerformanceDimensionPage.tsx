@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Zap,
   CheckCircle2,
   XCircle,
   RefreshCw,
@@ -24,15 +23,22 @@ import {
   Download,
   FileSpreadsheet,
   Sliders,
-  Cpu
+  Cpu,
+  Activity,
+  Zap
 } from 'lucide-react';
 import { PageContainer } from '../components/layout/PageContainer';
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
 import { TelemetryService } from '../services/telemetry';
 import {
   PerformanceFlowHeader,
   PerformanceStepFooter
 } from '../components/performace/PerformanceFlowNav';
+import {
+  EditorialHighlight,
+  EditorialNodesDoodle,
+  EditorialSparkle,
+  ShellBackdropArc
+} from '../components/performace/PerformanceEditorialAccents';
 import {
   PScoreExecutiveReportModal
 } from '../components/performace/PScoreExecutiveReportModal';
@@ -97,6 +103,18 @@ interface ServiceEvaluation {
     sequentialRatio?: number;
     isApiGateway: boolean;
     attenuationFactor: number;
+    throughputScore?: number;
+    throughputLevel?: string;
+    observedRps?: number;
+    successfulRps?: number;
+    baselineRps?: number;
+    capacityRetentionPct?: number;
+    resourceScore?: number;
+    resourceLevel?: string;
+    cpuUtilizationPct?: number;
+    memoryUtilizationPct?: number;
+    cpuPerRequestMillicores?: number;
+    memoryPerRequestMB?: number;
     anomalyScore: number;
     isAnomaly: boolean;
     prefiltered: boolean;
@@ -105,6 +123,8 @@ interface ServiceEvaluation {
   penalties: {
     driftPenaltyPts: number;
     fanOutPenaltyPts: number;
+    throughputPenaltyPts?: number;
+    resourcePenaltyPts?: number;
     anomalyPenaltyPts: number;
     totalPenaltyPts: number;
   };
@@ -122,7 +142,7 @@ interface RecommendationItem {
   id?: string;
   ruleId: string;
   serviceId: string;
-  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE';
+  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE' | 'THROUGHPUT_OPTIMIZATION' | 'RESOURCE_EFFICIENCY';
   title: string;
   impact: 'HIGH' | 'MEDIUM' | 'LOW';
   effort: 'HIGH' | 'MEDIUM' | 'LOW';
@@ -137,11 +157,15 @@ interface AHPValidationInfo {
   weights: {
     drift: number;
     fanout: number;
+    throughput?: number;
+    resource?: number;
     anomaly: number;
   };
   normalizedWeights?: {
     drift: number;
     fanout: number;
+    throughput?: number;
+    resource?: number;
     anomaly: number;
   };
   pairwiseMatrix: number[][];
@@ -157,12 +181,17 @@ interface AHPValidationInfo {
 }
 
 interface PScoreHistoryPoint {
-  timestamp: number;
+  timestampMs?: number;
+  timestamp?: number;
+  timeSlot?: string;
   overallPScore: number;
   driftHealthScore: number;
   fanOutHealthScore: number;
+  throughputHealthScore?: number;
+  resourceHealthScore?: number;
   anomalyHealthScore: number;
-  tierLevel: number;
+  apdexScore?: number;
+  tierLevel?: number;
 }
 
 interface BaselineSnapshot {
@@ -178,19 +207,26 @@ interface PythonPScoreResponse {
   evaluatedAt: number;
   evaluationLatencyMs: number;
   overallPScore: number;
+  maturityScore?: number;
   maturityTier: MaturityTierInfo;
   weights: {
     drift: number;
     fanout: number;
+    throughput?: number;
+    resource?: number;
     anomaly: number;
   };
   ahpValidation?: AHPValidationInfo;
   clusterSubScores: {
     driftHealthScore: number;
     fanOutHealthScore: number;
+    throughputHealthScore?: number;
+    resourceHealthScore?: number;
     anomalyHealthScore: number;
     avgDriftPenalty: number;
     avgFanOutPenalty: number;
+    avgThroughputPenalty?: number;
+    avgResourcePenalty?: number;
     avgAnomalyPenalty: number;
     avgApdexScore?: number;
     avgTailLatencyRatio?: number;
@@ -205,6 +241,8 @@ interface WeightPreset {
   label: string;
   drift: number;
   fanout: number;
+  throughput: number;
+  resource: number;
   anomaly: number;
   a12: number;
   a13: number;
@@ -229,36 +267,42 @@ const SAATY_SCALE_OPTIONS: { value: number; label: string }[] = [
 const WEIGHT_PRESETS: WeightPreset[] = [
   {
     id: 'BALANCED',
-    label: 'Balanced (40/40/20)',
-    drift: 0.4,
-    fanout: 0.4,
-    anomaly: 0.2,
+    label: 'OP Standard 15% (4/3/3/2/3)',
+    drift: 4 / 15,
+    fanout: 3 / 15,
+    throughput: 3 / 15,
+    resource: 2 / 15,
+    anomaly: 3 / 15,
     a12: 1,
-    a13: 2,
-    a23: 2,
-    description: 'Default AHP weight distribution balancing temporal latency stability and topological fan-out.'
+    a13: 1,
+    a23: 1,
+    description: 'Default 5-component OP rubric (Drift 4%, Fan-Out 3%, Throughput 3%, Resource 2%, ML Anomaly 3% = 15% Performance).'
   },
   {
     id: 'LATENCY_CRITICAL',
-    label: 'Latency-SLA Critical (55/25/20)',
-    drift: 0.55,
-    fanout: 0.25,
-    anomaly: 0.2,
+    label: 'Latency-SLA Critical (35/15/20/10/20)',
+    drift: 0.35,
+    fanout: 0.15,
+    throughput: 0.20,
+    resource: 0.10,
+    anomaly: 0.20,
     a12: 2,
-    a13: 3,
+    a13: 2,
     a23: 1,
-    description: 'Prioritizes OLS regression latency drift for strict P95/P99 SLA-bound payment & checkout pipelines.'
+    description: 'Prioritizes P95 latency drift and throughput retention for strict SLA-bound payment & checkout pipelines.'
   },
   {
-    id: 'MESH_HEAVY',
-    label: 'High-Fan-Out Mesh (25/55/20)',
-    drift: 0.25,
-    fanout: 0.55,
-    anomaly: 0.2,
-    a12: 0.5,
-    a13: 1,
-    a23: 3,
-    description: 'Prioritizes synchronous call-tree amplification and deep microservice dependency chains.'
+    id: 'CAPACITY_HEAVY',
+    label: 'Throughput & Resource Heavy (20/15/30/20/15)',
+    drift: 0.20,
+    fanout: 0.15,
+    throughput: 0.30,
+    resource: 0.20,
+    anomaly: 0.15,
+    a12: 1,
+    a13: 0.5,
+    a23: 0.5,
+    description: 'Prioritizes request processing capacity (RPS) and per-request CPU/memory efficiency for high-volume workloads.'
   }
 ];
 
@@ -274,24 +318,24 @@ function classifyScoreToTier(pScore: number): MaturityTierInfo {
   if (pScore >= 70) {
     return {
       level: 3,
-      tier: 'Level 3: Resilient (Observable & Stable)',
-      shortLabel: 'Level 3: Resilient',
-      summary: 'Healthy runtime telemetry with minor synchronous fan-out or mild temporal latency drift.'
+      tier: 'Level 3: Resilient & Tuned (Managed)',
+      shortLabel: 'Level 3: Resilient & Tuned',
+      summary: 'Healthy latency baselines with moderate synchronous fan-out couplings.'
     };
   }
   if (pScore >= 50) {
     return {
       level: 2,
-      tier: 'Level 2: Managed (Emerging Bottlenecks)',
-      shortLabel: 'Level 2: Managed',
-      summary: 'Noticeable latency drift or unattenuated synchronous fan-out requiring caching or indexing.'
+      tier: 'Level 2: Developing (Reactive)',
+      shortLabel: 'Level 2: Developing',
+      summary: 'Noticeable call-tree amplification or latency drift requiring targeted caching or indexing.'
     };
   }
   return {
     level: 1,
-    tier: 'Level 1: Reactive (Critical Degradation)',
-    shortLabel: 'Level 1: Reactive',
-    summary: 'Severe performance degradation across latency drift, deep call chains, or ML container anomalies.'
+    tier: 'Level 1: Foundational (Unoptimized / High Risk)',
+    shortLabel: 'Level 1: Foundational',
+    summary: 'Severe latency regression, deep synchronous N+1 fan-out, or active resource saturation.'
   };
 }
 
@@ -313,9 +357,13 @@ function buildScenarioData(
       clusterSubScores: {
         driftHealthScore: 95.0,
         fanOutHealthScore: 92.0,
+        throughputHealthScore: 96.0,
+        resourceHealthScore: 90.0,
         anomalyHealthScore: 100.0,
         avgDriftPenalty: 0.02,
         avgFanOutPenalty: 0.05,
+        avgThroughputPenalty: 0.04,
+        avgResourcePenalty: 0.10,
         avgAnomalyPenalty: 0.0,
         avgApdexScore: 0.995,
         avgTailLatencyRatio: 1.15
@@ -420,9 +468,13 @@ function buildScenarioData(
       clusterSubScores: {
         driftHealthScore: 62.0,
         fanOutHealthScore: 55.0,
+        throughputHealthScore: 64.0,
+        resourceHealthScore: 58.0,
         anomalyHealthScore: 88.0,
         avgDriftPenalty: 0.38,
         avgFanOutPenalty: 0.45,
+        avgThroughputPenalty: 0.36,
+        avgResourcePenalty: 0.42,
         avgAnomalyPenalty: 0.12,
         avgApdexScore: 0.81,
         avgTailLatencyRatio: 2.38
@@ -500,9 +552,13 @@ function buildScenarioData(
       clusterSubScores: {
         driftHealthScore: 85.0,
         fanOutHealthScore: 85.0,
+        throughputHealthScore: 88.0,
+        resourceHealthScore: 76.0,
         anomalyHealthScore: 100.0,
         avgDriftPenalty: 0.15,
         avgFanOutPenalty: 0.15,
+        avgThroughputPenalty: 0.12,
+        avgResourcePenalty: 0.24,
         avgAnomalyPenalty: 0.0,
         avgApdexScore: 0.96,
         avgTailLatencyRatio: 1.35
@@ -553,9 +609,13 @@ function buildScenarioData(
       clusterSubScores: {
         driftHealthScore: 35.0,
         fanOutHealthScore: 42.0,
+        throughputHealthScore: 45.0,
+        resourceHealthScore: 22.0,
         anomalyHealthScore: 28.0,
         avgDriftPenalty: 0.65,
         avgFanOutPenalty: 0.58,
+        avgThroughputPenalty: 0.55,
+        avgResourcePenalty: 0.78,
         avgAnomalyPenalty: 0.72,
         avgApdexScore: 0.54,
         avgTailLatencyRatio: 3.25
@@ -664,7 +724,7 @@ export const PerformanceDimensionPage: React.FC = () => {
       if (activeFromStore && !collected.includes(activeFromStore)) {
         collected.push(activeFromStore);
       }
-      let qs = `?w_drift=${activePreset.drift}&w_fanout=${activePreset.fanout}&w_anomaly=${activePreset.anomaly}`;
+      let qs = `?w_drift=${activePreset.drift.toFixed(4)}&w_fanout=${activePreset.fanout.toFixed(4)}&w_throughput=${activePreset.throughput.toFixed(4)}&w_resource=${activePreset.resource.toFixed(4)}&w_anomaly=${activePreset.anomaly.toFixed(4)}`;
       if (collected.length > 0) {
         qs += `&services=${encodeURIComponent(collected.join(','))}`;
       }
@@ -853,13 +913,13 @@ export const PerformanceDimensionPage: React.FC = () => {
   const getTierBadgeColor = (level?: number) => {
     switch (level) {
       case 4:
-        return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400';
+        return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300';
       case 3:
-        return 'border-sky-500/40 bg-sky-500/15 text-sky-400';
+        return 'border-sky-500/35 bg-sky-500/12 text-sky-300';
       case 2:
-        return 'border-amber-500/40 bg-amber-500/15 text-amber-400';
+        return 'border-amber-500/35 bg-amber-500/12 text-amber-300';
       default:
-        return 'border-rose-500/40 bg-rose-500/15 text-rose-400';
+        return 'border-rose-500/35 bg-rose-500/12 text-rose-300';
     }
   };
 
@@ -867,28 +927,40 @@ export const PerformanceDimensionPage: React.FC = () => {
     switch (cat) {
       case 'DATABASE_INDEXING':
         return (
-          <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-400">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/12 border border-sky-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-sky-300">
             <Database className="h-3 w-3" /> DB INDEXING
           </span>
         );
       case 'REDIS_CACHING':
         return (
-          <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-400">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 border border-emerald-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-300">
             <Layers className="h-3 w-3" /> REDIS CACHING
           </span>
         );
       case 'CONTAINER_BASE_IMAGE':
         return (
-          <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-400">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/12 border border-amber-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-amber-300">
             <Cpu className="h-3 w-3" /> CONTAINER &amp; HPA
+          </span>
+        );
+      case 'THROUGHPUT_OPTIMIZATION':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 border border-emerald-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-300">
+            <Zap className="h-3 w-3" /> THROUGHPUT
+          </span>
+        );
+      case 'RESOURCE_EFFICIENCY':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-500/12 border border-violet-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-violet-300">
+            <Cpu className="h-3 w-3" /> RESOURCE EFF
           </span>
         );
     }
   };
 
   return (
-    <PageContainer className="space-y-5">
-      {/* Compact Pipeline Header & Microservice Switcher */}
+    <PageContainer className="perf-editorial-page max-w-[1280px] px-5 sm:px-10 lg:px-12 py-8 sm:py-10 space-y-10">
+      {/* Top Pipeline Navigation & Microservice Switcher */}
       <PerformanceFlowHeader
         currentStep="pscore"
         services={(activeData?.serviceEvaluations || []).map((s) => s.serviceId)}
@@ -910,126 +982,229 @@ export const PerformanceDimensionPage: React.FC = () => {
         }}
       />
 
-      {/* Clean Header & Compact Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-2xl font-bold tracking-tight text-text-primary flex items-center gap-2">
-              <Zap className="h-6 w-6 text-brand-perf" />
-              Performance Efficiency (P-Score)
-            </h1>
+      {/* Editorial Hero Feature Shell */}
+      <section className="perf-shell p-7 sm:p-10 lg:p-12 space-y-8">
+        <ShellBackdropArc />
+
+        {/* Top Eyebrow & Pill Action Bar */}
+        <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="perf-eyebrow">Performance Dimension · P-Score Engine</span>
+            <EditorialNodesDoodle />
             {!errorMsg && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Live
+                Live Telemetry
               </span>
             )}
           </div>
-          <p className="mt-1 text-sm text-text-secondary">
-            Composite cluster performance score combining latency drift, call-tree fan-out, and ML anomalies.
-            {lastUpdated && (
-              <span className="ml-2 font-mono text-xs text-text-muted">
-                · Updated {lastUpdated.toLocaleTimeString()}
-              </span>
-            )}
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={fetchCompositePScore}
-            disabled={isRefreshing}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-secondary/50 px-3 py-2 text-xs font-medium text-text-primary hover:bg-surface-secondary transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-brand-perf' : ''}`} />
-            Refresh
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowScenarios((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-              showScenarios || activeScenario !== 'LIVE'
-                ? 'border-brand-perf bg-brand-perf/15 text-brand-perf'
-                : 'border-border bg-surface-secondary/50 text-text-secondary hover:text-text-primary'
-            }`}
-          >
-            <Sliders className="h-3.5 w-3.5" />
-            {activeScenario === 'LIVE' ? 'Demo Scenarios' : `Scenario: ${activeScenario}`}
-          </button>
-
-          <div className="relative">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={() => setShowReportsMenu((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-brand-perf px-3.5 py-2 text-xs font-semibold text-slate-950 hover:opacity-90 transition-opacity"
+              onClick={fetchCompositePScore}
+              disabled={isRefreshing}
+              className="perf-pill-secondary px-4 py-2 text-xs"
             >
-              <FileText className="h-3.5 w-3.5" />
-              Reports &amp; Export
-              <ChevronDown className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-[#60A5FA]' : ''}`} />
+              Refresh
             </button>
 
-            {showReportsMenu && (
-              <div
-                onMouseLeave={() => setShowReportsMenu(false)}
-                className="absolute right-0 z-30 mt-1.5 w-56 rounded-xl border border-border bg-surface p-1.5 shadow-xl space-y-0.5"
+            <button
+              type="button"
+              onClick={() => setShowScenarios((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-2 text-xs font-medium transition-all ${
+                showScenarios || activeScenario !== 'LIVE'
+                  ? 'border-[#F5C451]/60 bg-[#F5C451]/15 text-[#F5C451]'
+                  : 'border-white/[0.14] bg-[#141924]/80 text-zinc-300 hover:border-[#60A5FA]/40 hover:text-white'
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              {activeScenario === 'LIVE' ? 'Demo Scenarios' : `Scenario: ${activeScenario}`}
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowReportsMenu((v) => !v)}
+                className="perf-pill-primary px-5 py-2 text-xs"
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowReportsMenu(false);
-                    handleOpenReport();
-                  }}
-                  className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-text-primary hover:bg-surface-secondary"
+                <FileText className="h-3.5 w-3.5" />
+                Reports &amp; Export
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+
+              {showReportsMenu && (
+                <div
+                  onMouseLeave={() => setShowReportsMenu(false)}
+                  className="absolute right-0 z-30 mt-2 w-60 rounded-[20px] border border-white/[0.12] bg-[#111622] p-2 shadow-[0_24px_56px_-12px_rgba(0,0,0,0.85)] space-y-1"
                 >
-                  <FileText className="h-3.5 w-3.5 text-brand-perf" />
-                  Executive Report Preview
-                </button>
-                <Link
-                  to={`/reports/summary?service=${encodeURIComponent(focusServiceId)}&autoPrint=true`}
-                  target="_blank"
-                  onClick={() => setShowReportsMenu(false)}
-                  className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-emerald-400 hover:bg-surface-secondary"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  Summary PDF
-                </Link>
-                <Link
-                  to={`/reports/technical?service=${encodeURIComponent(focusServiceId)}&autoPrint=true`}
-                  target="_blank"
-                  onClick={() => setShowReportsMenu(false)}
-                  className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-amber-400 hover:bg-surface-secondary"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  Technical Audit PDF
-                </Link>
-                <div className="my-1 border-t border-border/60" />
-                <a
-                  href="/api/anomaly/export/research-benchmarks?format=csv"
-                  download="pscore_research_benchmarks.csv"
-                  onClick={() => setShowReportsMenu(false)}
-                  className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-sky-400 hover:bg-surface-secondary"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5" />
-                  Export Benchmarks (CSV)
-                </a>
-                <a
-                  href="/api/anomaly/export/research-benchmarks?format=json"
-                  download="pscore_research_benchmarks.json"
-                  onClick={() => setShowReportsMenu(false)}
-                  className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-purple-400 hover:bg-surface-secondary"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Export Benchmarks (JSON)
-                </a>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowReportsMenu(false);
+                      handleOpenReport();
+                    }}
+                    className="w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-xs text-zinc-200 hover:bg-white/[0.06]"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[#60A5FA]" />
+                    Executive Report Preview
+                  </button>
+                  <Link
+                    to={`/reports/summary?service=${encodeURIComponent(focusServiceId)}&autoPrint=true`}
+                    target="_blank"
+                    onClick={() => setShowReportsMenu(false)}
+                    className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs text-emerald-300 hover:bg-white/[0.06]"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    Summary PDF
+                  </Link>
+                  <Link
+                    to={`/reports/technical?service=${encodeURIComponent(focusServiceId)}&autoPrint=true`}
+                    target="_blank"
+                    onClick={() => setShowReportsMenu(false)}
+                    className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs text-amber-300 hover:bg-white/[0.06]"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    Technical Audit PDF
+                  </Link>
+                  <div className="my-1.5 border-t border-white/[0.08]" />
+                  <a
+                    href="/api/anomaly/export/research-benchmarks?format=csv"
+                    download="pscore_research_benchmarks.csv"
+                    onClick={() => setShowReportsMenu(false)}
+                    className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs text-sky-300 hover:bg-white/[0.06]"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    Export Benchmarks (CSV)
+                  </a>
+                  <a
+                    href="/api/anomaly/export/research-benchmarks?format=json"
+                    download="pscore_research_benchmarks.json"
+                    onClick={() => setShowReportsMenu(false)}
+                    className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs text-violet-300 hover:bg-white/[0.06]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export Benchmarks (JSON)
+                  </a>
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Collapsible Scenario Injector (Hidden by default to keep UI clean) */}
+        {/* Main 12-Column Editorial Hero Grid */}
+        <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+          {/* Left Editorial Headline & Verdict */}
+          <div className="lg:col-span-7 space-y-6">
+            <h1 className="text-3xl sm:text-4xl lg:text-[44px] font-medium tracking-[-0.03em] leading-[1.15] text-zinc-100">
+              Measuring{' '}
+              <EditorialHighlight accent="blue" underline="wave">
+                performance
+              </EditorialHighlight>
+              ,<br className="hidden sm:inline" />
+              <span className="inline-flex items-center gap-3 mt-1">
+                <span className="inline-block h-4 w-4 rounded-full bg-[#F5C451] shrink-0 shadow-[0_0_16px_rgba(245,196,81,0.45)]" />
+                <span>
+                  speed &amp;{' '}
+                  <EditorialHighlight accent="perf" underline="none">
+                    efficiency
+                  </EditorialHighlight>
+                  .
+                </span>
+              </span>
+            </h1>
+
+            <p className="text-[15px] leading-[1.7] text-zinc-400 max-w-xl">
+              Overall system speed and health score combining temporal latency trends, service call-tree connections, and real-time ML anomaly alerts.
+            </p>
+
+            {/* Maturity Tier & Live Verdict */}
+            <div className="space-y-3 pt-1">
+              <div className="flex flex-wrap items-center gap-3">
+                {activeData?.maturityTier && (
+                  <span
+                    className={`inline-flex items-center rounded-full border px-4 py-1.5 font-mono text-xs font-semibold ${getTierBadgeColor(
+                      activeData.maturityTier.level
+                    )}`}
+                  >
+                    {activeData.maturityTier.tier}
+                  </span>
+                )}
+                {lastUpdated && (
+                  <span className="font-mono text-xs text-zinc-500">
+                    Synced {lastUpdated.toLocaleTimeString()}
+                  </span>
+                )}
+              </div>
+              <p className="text-sm text-zinc-300 leading-relaxed max-w-xl">{heroVerdict}</p>
+            </div>
+          </div>
+
+          {/* Right Elevated Composite P-Score Card */}
+          <div className="lg:col-span-5">
+            <div className="perf-card p-6 sm:p-7 space-y-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <span className="perf-eyebrow">Composite Index</span>
+                  <div className="flex items-baseline gap-1.5 mt-2">
+                    <span className="text-5xl font-bold font-mono tracking-tight text-[#FB923C]">
+                      {isLoading || !activeData ? '--' : activeData.overallPScore.toFixed(1)}
+                    </span>
+                    <span className="text-sm font-mono text-zinc-500">/100</span>
+                  </div>
+                  {activeData?.maturityScore != null && (
+                    <div className="mt-1.5 font-mono text-[11px] text-zinc-400">
+                      1h Maturity Mean:{' '}
+                      <strong className="text-zinc-200">{activeData.maturityScore.toFixed(1)}</strong>
+                    </div>
+                  )}
+                  {simulationSummary.isSimulating && (
+                    <span className="mt-2 inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3 py-0.5 font-mono text-xs font-semibold text-emerald-300">
+                      → {simulationSummary.projectedOverallScore.toFixed(1)} (+{simulationSummary.totalClusterGain.toFixed(1)})
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-col items-end gap-2">
+                  <EditorialSparkle className="h-5 w-5" />
+                  <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-3 py-1 font-mono text-[10px] text-zinc-400">
+                    5-Pillar · 15% OP
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 font-mono">
+                <div className="perf-inner-tile px-4 py-3">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">Avg P95 Latency</div>
+                  <div className="text-base font-bold text-zinc-100 mt-1">
+                    {activeEvals.length > 0 ? `${avgLatency.toFixed(1)} ms` : '--'}
+                  </div>
+                </div>
+                <div className="perf-inner-tile px-4 py-3">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">Cluster Apdex</div>
+                  <div className="text-base font-bold text-emerald-400 mt-1">
+                    {avgApdex.toFixed(3)}
+                  </div>
+                </div>
+                <div className="perf-inner-tile px-4 py-3">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">Live Services</div>
+                  <div className="text-base font-bold text-zinc-100 mt-1">
+                    {activeEvals.length}
+                  </div>
+                </div>
+                <div className="perf-inner-tile px-4 py-3">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">Avg Memory</div>
+                  <div className="text-base font-bold text-zinc-100 mt-1">
+                    {activeEvals.length > 0 ? `${avgMemory.toFixed(0)} MB` : '--'}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Collapsible Scenario Injector */}
       {showScenarios && (
         <PerformanceScenarioInjector
           activeScenario={activeScenario}
@@ -1040,8 +1215,8 @@ export const PerformanceDimensionPage: React.FC = () => {
 
       {/* Offline Banner */}
       {errorMsg && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <div className="rounded-[20px] border border-rose-500/30 bg-rose-500/[0.07] px-6 py-4 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
             <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
             <span>
               {errorMsg} Ensure <strong>pscore-anomaly-detection</strong> (:8000) is running.
@@ -1050,184 +1225,219 @@ export const PerformanceDimensionPage: React.FC = () => {
           <button
             type="button"
             onClick={fetchCompositePScore}
-            className="px-2.5 py-1 rounded bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 font-mono text-[11px]"
+            className="rounded-full border border-rose-500/40 bg-rose-500/15 px-4 py-1.5 text-rose-200 hover:bg-rose-500/25 font-mono text-xs transition-colors"
           >
             Retry
           </button>
         </div>
       )}
 
-      {/* Hero P-Score Overview Card */}
-      <div className="rounded-xl border border-brand-perf/25 bg-surface p-5 shadow-sm">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-5">
-            <div className="flex flex-col items-center justify-center rounded-xl border border-brand-perf/30 bg-surface-secondary/30 px-6 py-4 min-w-[136px]">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-text-muted">
-                Composite P-Score
-              </span>
-              <div className="flex items-baseline gap-1 mt-0.5">
-                <span className="text-4xl font-extrabold font-mono text-brand-perf tracking-tight">
-                  {isLoading || !activeData ? '--' : activeData.overallPScore.toFixed(1)}
-                </span>
-                <span className="text-sm font-mono text-text-muted">/100</span>
-              </div>
-              {simulationSummary.isSimulating && (
-                <span className="mt-1 font-mono text-xs font-bold text-emerald-400">
-                  → {simulationSummary.projectedOverallScore.toFixed(1)} (+{simulationSummary.totalClusterGain.toFixed(1)})
-                </span>
-              )}
-            </div>
+      {/* Open Canvas Band: 5 Sub-Engine Health Cards */}
+      <section className="space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1.5">
+            <span className="perf-eyebrow">5 Performance Sub-Components (15% OP Rubric)</span>
+            <h2 className="text-2xl sm:text-3xl font-medium tracking-[-0.02em] text-zinc-100">
+              Five pillars of{' '}
+              <EditorialHighlight accent="blue" underline="oval">
+                performance
+              </EditorialHighlight>
+            </h2>
+          </div>
+          <p className="text-sm text-zinc-400 max-w-md leading-relaxed">
+            Drift (4%), Fan-Out (3%), Throughput Efficiency (3%), Resource Efficiency (2%), and ML Anomaly (3%) combine into the composite P-Score.
+          </p>
+        </div>
 
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-5">
+          {/* Sub-Engine 1: Latency Drift */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-sky-500/25 bg-sky-500/10 text-sky-400">
+                <TrendingUp className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.weights?.drift ?? 4 / 15) * 100)}% Wt
+              </span>
+            </div>
             <div className="space-y-1.5">
-              {activeData?.maturityTier && (
-                <span
-                  className={`inline-block rounded-full border px-3 py-0.5 font-mono text-xs font-semibold ${getTierBadgeColor(
-                    activeData.maturityTier.level
-                  )}`}
-                >
-                  {activeData.maturityTier.tier}
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Latency Drift</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Historical P95 degradation vs baseline (4% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-sky-400">
+                  {activeData?.clusterSubScores?.driftHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
                 </span>
-              )}
-              <p className="text-sm text-text-secondary max-w-xl">{heroVerdict}</p>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterSubScores?.avgDriftPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div className="h-full rounded-full bg-sky-400 transition-all duration-500" style={{ width: `${activeData?.clusterSubScores?.driftHealthScore ?? 100}%` }} />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/drift" className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-400 hover:text-[#F5C451] transition-colors">
+                  Inspect <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
-            <div className="rounded-lg border border-border/70 bg-surface-secondary/20 px-3.5 py-2.5">
-              <div className="text-[10px] uppercase text-text-muted">Avg P95 Latency</div>
-              <div className="text-base font-bold text-text-primary mt-0.5">
-                {activeEvals.length > 0 ? `${avgLatency.toFixed(1)} ms` : '--'}
+          {/* Sub-Engine 2: Call-Tree Fan-Out */}
+          <div className="perf-card perf-card-lift-perf p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-[#FB923C]/25 bg-[#FB923C]/10 text-[#FB923C]">
+                <GitBranch className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.weights?.fanout ?? 3 / 15) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Call-Tree Fan-Out</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Inter-service depth, N+1 calls &amp; gateway attenuation (3% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-[#FB923C]">
+                  {activeData?.clusterSubScores?.fanOutHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterSubScores?.avgFanOutPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div className="h-full rounded-full bg-[#FB923C] transition-all duration-500" style={{ width: `${activeData?.clusterSubScores?.fanOutHealthScore ?? 100}%` }} />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/fanout" className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#FB923C] hover:text-[#F5C451] transition-colors">
+                  Inspect <ArrowUpRight className="h-3 w-3" />
+                </Link>
               </div>
             </div>
-            <div className="rounded-lg border border-border/70 bg-surface-secondary/20 px-3.5 py-2.5">
-              <div className="text-[10px] uppercase text-text-muted">Cluster Apdex</div>
-              <div className="text-base font-bold text-emerald-400 mt-0.5">
-                {avgApdex.toFixed(3)}
+          </div>
+
+          {/* Sub-Engine 3: Throughput Efficiency */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-emerald-500/25 bg-emerald-500/10 text-emerald-400">
+                <Activity className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.weights?.throughput ?? 3 / 15) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Throughput Eff.</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Successful RPS capacity retention under load (3% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-emerald-400">
+                  {activeData?.clusterSubScores?.throughputHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterSubScores?.avgThroughputPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div className="h-full rounded-full bg-emerald-400 transition-all duration-500" style={{ width: `${activeData?.clusterSubScores?.throughputHealthScore ?? 100}%` }} />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
               </div>
             </div>
-            <div className="rounded-lg border border-border/70 bg-surface-secondary/20 px-3.5 py-2.5">
-              <div className="text-[10px] uppercase text-text-muted">Live Services</div>
-              <div className="text-base font-bold text-text-primary mt-0.5">
-                {activeEvals.length}
+          </div>
+
+          {/* Sub-Engine 4: Resource Efficiency */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-violet-500/25 bg-violet-500/10 text-violet-400">
+                <Cpu className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.weights?.resource ?? 2 / 15) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Resource Eff.</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">CPU &amp; RAM utilization normalized per request (2% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-violet-400">
+                  {activeData?.clusterSubScores?.resourceHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterSubScores?.avgResourcePenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div className="h-full rounded-full bg-violet-400 transition-all duration-500" style={{ width: `${activeData?.clusterSubScores?.resourceHealthScore ?? 100}%` }} />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-violet-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
               </div>
             </div>
-            <div className="rounded-lg border border-border/70 bg-surface-secondary/20 px-3.5 py-2.5">
-              <div className="text-[10px] uppercase text-text-muted">Avg Memory</div>
-              <div className="text-base font-bold text-text-primary mt-0.5">
-                {activeEvals.length > 0 ? `${avgMemory.toFixed(0)} MB` : '--'}
+          </div>
+
+          {/* Sub-Engine 5: ML Anomaly */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-[#F5C451]/25 bg-[#F5C451]/10 text-[#F5C451]">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.weights?.anomaly ?? 3 / 15) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">ML Anomaly</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Isolation Forest outliers with 90s warmup filter (3% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-[#F5C451]">
+                  {activeData?.clusterSubScores?.anomalyHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterSubScores?.avgAnomalyPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div className="h-full rounded-full bg-[#F5C451] transition-all duration-500" style={{ width: `${activeData?.clusterSubScores?.anomalyHealthScore ?? 100}%` }} />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/anomaly" className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#F5C451] hover:text-[#60A5FA] transition-colors">
+                  Inspect <ArrowUpRight className="h-3 w-3" />
+                </Link>
               </div>
             </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* 3 Sub-Engine Health Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <Card className="border-border bg-surface-secondary/15">
-          <CardContent className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-text-primary flex items-center gap-1.5">
-                <TrendingUp className="h-4 w-4 text-sky-400" />
-                1A. Latency Drift ({Math.round((activeData?.weights?.drift ?? 0.4) * 100)}%)
-              </span>
-              <span className="font-mono text-sm font-bold text-sky-400">
-                {activeData?.clusterSubScores?.driftHealthScore ?? 100}/100
-              </span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-surface-secondary overflow-hidden">
-              <div
-                className="h-full bg-sky-400 transition-all duration-500"
-                style={{ width: `${activeData?.clusterSubScores?.driftHealthScore ?? 100}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs pt-0.5">
-              <span className="font-mono text-text-muted">
-                Penalty: {(activeData?.clusterSubScores?.avgDriftPenalty ?? 0).toFixed(3)}
-              </span>
-              <Link
-                to="/dimensions/performance/drift"
-                className="inline-flex items-center gap-1 font-medium text-sky-400 hover:underline"
-              >
-                Inspect <ArrowUpRight className="h-3.5 w-3.5" />
-              </Link>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="border-border bg-surface-secondary/15">
-          <CardContent className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-text-primary flex items-center gap-1.5">
-                <GitBranch className="h-4 w-4 text-brand-perf" />
-                1B. Call-Tree Fan-Out ({Math.round((activeData?.weights?.fanout ?? 0.4) * 100)}%)
-              </span>
-              <span className="font-mono text-sm font-bold text-brand-perf">
-                {activeData?.clusterSubScores?.fanOutHealthScore ?? 100}/100
-              </span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-surface-secondary overflow-hidden">
-              <div
-                className="h-full bg-brand-perf transition-all duration-500"
-                style={{ width: `${activeData?.clusterSubScores?.fanOutHealthScore ?? 100}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs pt-0.5">
-              <span className="font-mono text-text-muted">
-                Penalty: {(activeData?.clusterSubScores?.avgFanOutPenalty ?? 0).toFixed(3)}
-              </span>
-              <Link
-                to="/dimensions/performance/fanout"
-                className="inline-flex items-center gap-1 font-medium text-brand-perf hover:underline"
-              >
-                Inspect <ArrowUpRight className="h-3.5 w-3.5" />
-              </Link>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="border-border bg-surface-secondary/15">
-          <CardContent className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-text-primary flex items-center gap-1.5">
-                <Sparkles className="h-4 w-4 text-amber-400" />
-                1C. ML Anomaly ({Math.round((activeData?.weights?.anomaly ?? 0.2) * 100)}%)
-              </span>
-              <span className="font-mono text-sm font-bold text-amber-400">
-                {activeData?.clusterSubScores?.anomalyHealthScore ?? 100}/100
-              </span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-surface-secondary overflow-hidden">
-              <div
-                className="h-full bg-amber-400 transition-all duration-500"
-                style={{ width: `${activeData?.clusterSubScores?.anomalyHealthScore ?? 100}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs pt-0.5">
-              <span className="font-mono text-text-muted">
-                Penalty: {(activeData?.clusterSubScores?.avgAnomalyPenalty ?? 0).toFixed(3)}
-              </span>
-              <Link
-                to="/dimensions/performance/anomaly"
-                className="inline-flex items-center gap-1 font-medium text-amber-400 hover:underline"
-              >
-                Inspect <ArrowUpRight className="h-3.5 w-3.5" />
-              </Link>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Simple 3-Tab Workspace */}
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-2">
-          <div className="flex items-center gap-1.5">
+      {/* Workspace Band: Microservices, Optimizations & Advanced */}
+      <section className="space-y-7">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setActiveTab('services')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold transition-all ${
                 activeTab === 'services'
-                  ? 'bg-brand-perf/15 text-brand-perf border border-brand-perf/40'
-                  : 'text-text-secondary hover:text-text-primary hover:bg-surface-secondary/50'
+                  ? 'bg-[#2563EB] text-white shadow-[0_8px_22px_-8px_rgba(37,99,235,0.65)]'
+                  : 'border border-white/[0.08] bg-white/[0.025] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
               }`}
             >
               <Server className="h-3.5 w-3.5" />
@@ -1236,10 +1446,10 @@ export const PerformanceDimensionPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('recommendations')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold transition-all ${
                 activeTab === 'recommendations'
-                  ? 'bg-brand-perf/15 text-brand-perf border border-brand-perf/40'
-                  : 'text-text-secondary hover:text-text-primary hover:bg-surface-secondary/50'
+                  ? 'bg-[#2563EB] text-white shadow-[0_8px_22px_-8px_rgba(37,99,235,0.65)]'
+                  : 'border border-white/[0.08] bg-white/[0.025] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
@@ -1248,10 +1458,10 @@ export const PerformanceDimensionPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('advanced')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold transition-all ${
                 activeTab === 'advanced'
-                  ? 'bg-brand-perf/15 text-brand-perf border border-brand-perf/40'
-                  : 'text-text-secondary hover:text-text-primary hover:bg-surface-secondary/50'
+                  ? 'bg-[#2563EB] text-white shadow-[0_8px_22px_-8px_rgba(37,99,235,0.65)]'
+                  : 'border border-white/[0.08] bg-white/[0.025] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
               }`}
             >
               <Scale className="h-3.5 w-3.5" />
@@ -1259,16 +1469,16 @@ export const PerformanceDimensionPage: React.FC = () => {
             </button>
           </div>
 
-          {/* Service Filter Pills (for Services & Recommendations tabs) */}
+          {/* Service Filter Pills */}
           {activeTab !== 'advanced' && (activeData?.serviceEvaluations?.length ?? 0) > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => setSelectedServiceFilter('ALL')}
-                className={`rounded-md border px-2.5 py-1 font-mono text-xs transition-colors ${
+                className={`rounded-full border px-3.5 py-1.5 font-mono text-xs transition-colors ${
                   selectedServiceFilter === 'ALL'
-                    ? 'border-brand-perf bg-brand-perf/15 text-brand-perf font-semibold'
-                    : 'border-border bg-surface text-text-secondary hover:text-text-primary'
+                    ? 'border-[#F5C451]/60 bg-[#F5C451]/15 text-[#F5C451] font-semibold'
+                    : 'border-white/[0.09] bg-white/[0.02] text-zinc-400 hover:text-zinc-100'
                 }`}
               >
                 All
@@ -1281,10 +1491,10 @@ export const PerformanceDimensionPage: React.FC = () => {
                     setSelectedServiceFilter(s.serviceId);
                     TelemetryService.setActiveService(s.serviceId);
                   }}
-                  className={`rounded-md border px-2.5 py-1 font-mono text-xs transition-colors ${
+                  className={`rounded-full border px-3.5 py-1.5 font-mono text-xs transition-colors ${
                     selectedServiceFilter === s.serviceId
-                      ? 'border-brand-perf bg-brand-perf/15 text-brand-perf font-semibold'
-                      : 'border-border bg-surface text-text-secondary hover:text-text-primary'
+                      ? 'border-[#F5C451]/60 bg-[#F5C451]/15 text-[#F5C451] font-semibold'
+                      : 'border-white/[0.09] bg-white/[0.02] text-zinc-400 hover:text-zinc-100'
                   }`}
                 >
                   {s.serviceId}
@@ -1296,7 +1506,7 @@ export const PerformanceDimensionPage: React.FC = () => {
 
         {/* TAB 1: MICROSERVICES */}
         {activeTab === 'services' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {(activeData?.serviceEvaluations || [])
               .filter((s) => selectedServiceFilter === 'ALL' || s.serviceId === selectedServiceFilter)
               .map((svc) => {
@@ -1305,106 +1515,114 @@ export const PerformanceDimensionPage: React.FC = () => {
                 const driver = svc.signals.featureAttributions?.dominantDriver;
 
                 return (
-                  <Card key={svc.serviceId} className="border-border bg-surface-secondary/15">
-                    <CardContent className="p-4 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-sm font-bold text-text-primary">
+                  <div key={svc.serviceId} className="perf-card perf-card-lift p-6 sm:p-7 space-y-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="font-mono text-base font-bold text-zinc-100">
                             {svc.serviceId}
                           </span>
                           {svc.hasTelemetry ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
-                              <CheckCircle2 className="h-3.5 w-3.5" /> Live
+                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" /> Live
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-rose-400">
-                              <XCircle className="h-3.5 w-3.5" /> Offline
+                            <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-medium text-rose-300">
+                              <XCircle className="h-3 w-3" /> Offline
                             </span>
                           )}
                           {svc.signals.isApiGateway && (
-                            <span className="rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 font-mono text-[10px] text-sky-400">
+                            <span className="rounded-full bg-sky-500/12 border border-sky-500/30 px-2.5 py-0.5 font-mono text-[10px] text-sky-300">
                               Gateway
                             </span>
                           )}
                         </div>
-
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${getTierBadgeColor(
-                              svc.maturityTier.level
-                            )}`}
-                          >
-                            {svc.maturityTier.shortLabel}
-                          </span>
-                          <span className="font-mono text-lg font-bold text-brand-perf">
-                            {svc.pScore.toFixed(1)}
-                            <span className="text-xs text-text-muted">/100</span>
-                          </span>
-                          {simDelta > 0 && (
-                            <span className="font-mono text-xs font-bold text-emerald-400">
-                              → {projectedSvcScore.toFixed(1)}
-                            </span>
-                          )}
-                        </div>
+                        <span
+                          className={`inline-block rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${getTierBadgeColor(
+                            svc.maturityTier.level
+                          )}`}
+                        >
+                          {svc.maturityTier.shortLabel}
+                        </span>
                       </div>
 
-                      {/* Penalties */}
-                      <div className="grid grid-cols-3 gap-2 rounded-lg border border-border/50 bg-surface/60 px-3 py-2 font-mono text-[11px]">
-                        <div>
-                          <span className="text-text-muted">Drift: </span>
-                          <strong className="text-sky-400">-{svc.penalties.driftPenaltyPts}</strong>
+                      <div className="text-right">
+                        <div className="font-mono text-2xl font-bold text-[#FB923C]">
+                          {svc.pScore.toFixed(1)}
+                          <span className="text-xs font-normal text-zinc-500">/100</span>
                         </div>
-                        <div>
-                          <span className="text-text-muted">Fan-Out: </span>
-                          <strong className="text-brand-perf">-{svc.penalties.fanOutPenaltyPts}</strong>
-                        </div>
-                        <div>
-                          <span className="text-text-muted">ML: </span>
-                          <strong className="text-amber-400">-{svc.penalties.anomalyPenaltyPts}</strong>
-                        </div>
-                      </div>
-
-                      {/* Runtime Metrics & Driver */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-text-secondary">
-                        <div className="flex flex-wrap items-center gap-3">
-                          <span>P95: <strong className="text-text-primary">{svc.rawMetrics.p95LatencyMs}ms</strong></span>
-                          <span>Apdex: <strong className="text-emerald-400">{svc.apdexAndTail?.apdexScore?.toFixed(2) ?? '0.99'}</strong></span>
-                          <span>CPU: {svc.rawMetrics.cpuUsageMillicores}m</span>
-                          <span>RAM: {svc.rawMetrics.memoryUsageMB}MB</span>
-                        </div>
-                        {driver && (
-                          <span className="text-[11px] text-text-muted truncate max-w-[200px]" title={driver}>
-                            Driver: <strong className="text-text-secondary">{driver}</strong>
+                        {simDelta > 0 && (
+                          <span className="font-mono text-xs font-semibold text-emerald-400">
+                            → {projectedSvcScore.toFixed(1)}
                           </span>
                         )}
                       </div>
+                    </div>
 
-                      {/* Compact Actions */}
-                      <div className="flex items-center justify-end gap-1.5 border-t border-border/40 pt-2.5">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedTraceService(svc.serviceId)}
-                          className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-400 hover:bg-sky-500/20"
-                        >
-                          <GitBranch className="h-3 w-3" /> Trace
-                        </button>
-                        <Link
-                          to={`/reports/summary?service=${encodeURIComponent(svc.serviceId)}&autoPrint=true`}
-                          target="_blank"
-                          className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-400 hover:bg-emerald-500/20"
-                        >
-                          <FileText className="h-3 w-3" /> Summary
-                        </Link>
-                        <Link
-                          to={`/reports/technical?service=${encodeURIComponent(svc.serviceId)}&autoPrint=true`}
-                          target="_blank"
-                          className="inline-flex items-center gap-1 rounded border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-[11px] font-medium text-amber-400 hover:bg-amber-400/20"
-                        >
-                          <FileText className="h-3 w-3" /> Technical
-                        </Link>
+                    {/* 5-Component Penalties */}
+                    <div className="grid grid-cols-5 gap-2 perf-inner-tile px-3 py-3 font-mono text-[11px]">
+                      <div>
+                        <span className="text-zinc-500 block text-[10px]">Drift</span>
+                        <strong className="text-sky-400">-{svc.penalties.driftPenaltyPts}</strong>
                       </div>
-                    </CardContent>
-                  </Card>
+                      <div>
+                        <span className="text-zinc-500 block text-[10px]">FanOut</span>
+                        <strong className="text-[#FB923C]">-{svc.penalties.fanOutPenaltyPts}</strong>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500 block text-[10px]">Thru</span>
+                        <strong className="text-emerald-400">-{svc.penalties.throughputPenaltyPts ?? 0}</strong>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500 block text-[10px]">Res</span>
+                        <strong className="text-violet-400">-{svc.penalties.resourcePenaltyPts ?? 0}</strong>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500 block text-[10px]">ML</span>
+                        <strong className="text-[#F5C451]">-{svc.penalties.anomalyPenaltyPts}</strong>
+                      </div>
+                    </div>
+
+                    {/* Runtime Metrics & Driver */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono text-zinc-400">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <span>P95 <strong className="text-zinc-100">{svc.rawMetrics.p95LatencyMs}ms</strong></span>
+                        <span>Apdex <strong className="text-emerald-400">{svc.apdexAndTail?.apdexScore?.toFixed(2) ?? '0.99'}</strong></span>
+                        <span>CPU {svc.rawMetrics.cpuUsageMillicores}m</span>
+                        <span>RAM {svc.rawMetrics.memoryUsageMB}MB</span>
+                      </div>
+                      {driver && (
+                        <span className="text-[11px] text-zinc-500 truncate max-w-[220px]" title={driver}>
+                          Driver: <strong className="text-zinc-300">{driver}</strong>
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Airy Pill Actions */}
+                    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/[0.07] pt-4">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTraceService(svc.serviceId)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3.5 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20 transition-colors"
+                      >
+                        <GitBranch className="h-3.5 w-3.5" /> Trace
+                      </button>
+                      <Link
+                        to={`/reports/summary?service=${encodeURIComponent(svc.serviceId)}&autoPrint=true`}
+                        target="_blank"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                      >
+                        <FileText className="h-3.5 w-3.5" /> Summary
+                      </Link>
+                      <Link
+                        to={`/reports/technical?service=${encodeURIComponent(svc.serviceId)}&autoPrint=true`}
+                        target="_blank"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-400/10 px-3.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-400/20 transition-colors"
+                      >
+                        <FileText className="h-3.5 w-3.5" /> Technical
+                      </Link>
+                    </div>
+                  </div>
                 );
               })}
           </div>
@@ -1412,23 +1630,23 @@ export const PerformanceDimensionPage: React.FC = () => {
 
         {/* TAB 2: OPTIMIZATIONS & SIMULATOR */}
         {activeTab === 'recommendations' && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-text-secondary">
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <p className="text-sm text-zinc-400">
                 Simulate architectural fixes or inspect copy-pasteable patches for detected bottlenecks.
               </p>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   onClick={handleCaptureBaseline}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-400 hover:bg-sky-500/25"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/12 px-4 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/20 transition-colors"
                 >
                   <Camera className="h-3.5 w-3.5" /> Capture Baseline
                 </button>
                 <button
                   type="button"
                   onClick={simulateAllFixes}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-400 hover:bg-emerald-500/25"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-4 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors"
                 >
                   <Play className="h-3.5 w-3.5" /> Simulate All
                 </button>
@@ -1436,7 +1654,7 @@ export const PerformanceDimensionPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={resetSimulations}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs text-text-secondary hover:text-text-primary"
+                    className="perf-pill-secondary px-4 py-2 text-xs"
                   >
                     <RotateCcw className="h-3.5 w-3.5" /> Reset
                   </button>
@@ -1445,9 +1663,9 @@ export const PerformanceDimensionPage: React.FC = () => {
             </div>
 
             {capturedBaseline && activeData && (
-              <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-3.5 flex flex-wrap items-center justify-between gap-4">
-                <div className="text-xs text-text-secondary">
-                  <strong className="text-sky-400">Baseline ({capturedBaseline.capturedAt}):</strong>{' '}
+              <div className="rounded-[20px] border border-sky-500/30 bg-sky-500/[0.07] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="text-xs text-zinc-300 font-mono">
+                  <strong className="text-sky-300">Baseline ({capturedBaseline.capturedAt}):</strong>{' '}
                   {capturedBaseline.overallPScore.toFixed(1)} → Live: {activeData.overallPScore.toFixed(1)} (
                   {activeData.overallPScore - capturedBaseline.overallPScore >= 0 ? '+' : ''}
                   {(activeData.overallPScore - capturedBaseline.overallPScore).toFixed(1)} pts)
@@ -1455,7 +1673,7 @@ export const PerformanceDimensionPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setCapturedBaseline(null)}
-                  className="rounded border border-border bg-surface px-2 py-0.5 text-[11px] text-text-muted hover:text-text-primary"
+                  className="rounded-full border border-white/15 bg-white/5 px-3 py-1 text-[11px] text-zinc-300 hover:text-white"
                 >
                   Clear
                 </button>
@@ -1463,14 +1681,14 @@ export const PerformanceDimensionPage: React.FC = () => {
             )}
 
             {simulationSummary.isSimulating && (
-              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3.5 flex flex-wrap items-center justify-between gap-4 font-mono text-xs">
-                <span className="text-emerald-400 font-semibold">
+              <div className="rounded-[20px] border border-emerald-500/35 bg-emerald-500/[0.08] px-5 py-4 flex flex-wrap items-center justify-between gap-4 font-mono text-xs">
+                <span className="text-emerald-300 font-semibold">
                   Projected P-Score ({simulationSummary.simulatedCount} fixes):{' '}
                   {simulationSummary.baseScore.toFixed(1)} → {simulationSummary.projectedOverallScore.toFixed(1)} (+
                   {simulationSummary.totalClusterGain.toFixed(1)} pts)
                 </span>
                 <span
-                  className={`rounded border px-2 py-0.5 font-semibold ${getTierBadgeColor(
+                  className={`rounded-full border px-3 py-1 font-semibold ${getTierBadgeColor(
                     simulationSummary.projectedTier.level
                   )}`}
                 >
@@ -1480,13 +1698,11 @@ export const PerformanceDimensionPage: React.FC = () => {
             )}
 
             {filteredRecommendations.length === 0 ? (
-              <Card className="border-border">
-                <CardContent className="p-8 text-center text-xs text-text-muted">
-                  No optimization recommendations triggered for the current selection.
-                </CardContent>
-              </Card>
+              <div className="perf-card p-12 text-center text-sm text-zinc-400">
+                No optimization recommendations triggered for the current selection.
+              </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {filteredRecommendations.map((rec, idx) => {
                   const recKey = rec.id || `${rec.serviceId}-${rec.ruleId}`;
                   const isSimulated = simulatedRecIds.includes(recKey);
@@ -1494,53 +1710,55 @@ export const PerformanceDimensionPage: React.FC = () => {
                   return (
                     <div
                       key={`${recKey}-${idx}`}
-                      className={`rounded-xl border p-4 flex flex-col justify-between space-y-3 transition-colors ${
-                        isSimulated
-                          ? 'border-emerald-500/60 bg-emerald-500/10'
-                          : 'border-border bg-surface-secondary/20'
+                      className={`perf-card perf-card-lift p-6 sm:p-7 flex flex-col justify-between gap-5 ${
+                        isSimulated ? 'border-emerald-500/50 bg-emerald-500/[0.06]' : ''
                       }`}
                     >
-                      <div className="space-y-2">
+                      <div className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             {getCategoryBadge(rec.category)}
-                            <span className="rounded bg-surface px-2 py-0.5 font-mono text-[11px] font-semibold text-text-primary border border-border">
+                            <span className="rounded-full bg-white/[0.04] px-3 py-1 font-mono text-[11px] font-medium text-zinc-200 border border-white/[0.09]">
                               {rec.serviceId}
                             </span>
                           </div>
                           <span
-                            className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                            className={`rounded-full px-3 py-0.5 font-mono text-[10px] font-semibold ${
                               rec.impact === 'HIGH'
-                                ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
-                                : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                                ? 'bg-rose-500/12 text-rose-300 border border-rose-500/30'
+                                : 'bg-amber-500/12 text-amber-300 border border-amber-500/30'
                             }`}
                           >
                             {rec.impact} IMPACT
                           </span>
                         </div>
-                        <h4 className="text-sm font-semibold text-text-primary">{rec.title}</h4>
-                        <p className="text-xs leading-relaxed text-text-secondary">{rec.description}</p>
+                        <h4 className="font-serif-editorial text-lg font-semibold text-zinc-100">
+                          {rec.title}
+                        </h4>
+                        <p className="text-xs sm:text-[13px] leading-relaxed text-zinc-400">
+                          {rec.description}
+                        </p>
                       </div>
 
-                      <div className="pt-2 border-t border-border/50 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                        <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-emerald-400 font-semibold">
+                      <div className="pt-4 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-3 font-mono text-xs">
+                        <span className="rounded-full bg-emerald-500/12 border border-emerald-500/30 px-3 py-1 text-emerald-300 font-semibold">
                           {rec.expectedPScoreImprovement}
                         </span>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setSelectedPatchRec(rec)}
-                            className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1 text-xs font-medium text-sky-400"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 px-3.5 py-1.5 text-xs font-medium text-sky-300 transition-colors"
                           >
-                            <Code2 className="h-3 w-3" /> Patch
+                            <Code2 className="h-3.5 w-3.5" /> Patch
                           </button>
                           <button
                             type="button"
                             onClick={() => toggleSimulateRec(recKey)}
-                            className={`rounded px-2.5 py-1 text-xs font-semibold border transition-colors ${
+                            className={`rounded-full px-4 py-1.5 text-xs font-semibold border transition-all ${
                               isSimulated
-                                ? 'border-emerald-400 bg-emerald-500 text-slate-950'
-                                : 'border-brand-perf/50 bg-brand-perf/15 text-brand-perf hover:bg-brand-perf/25'
+                                ? 'border-emerald-400 bg-emerald-500 text-[#090B0F]'
+                                : 'border-[#2563EB] bg-[#2563EB] text-white hover:bg-[#F5C451] hover:border-[#F5C451] hover:text-[#090B0F]'
                             }`}
                           >
                             {isSimulated ? '✓ Simulated' : 'Simulate Fix'}
@@ -1557,206 +1775,221 @@ export const PerformanceDimensionPage: React.FC = () => {
 
         {/* TAB 3: ADVANCED (AHP WEIGHTS, ERROR BUDGET & CROSS-PILLAR) */}
         {activeTab === 'advanced' && (
-          <div className="space-y-5">
+          <div className="space-y-8">
             {/* AHP Weight Profile & Matrix */}
-            <Card className="border-border bg-surface-secondary/15">
-              <CardHeader className="border-b border-border/60 pb-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <CardTitle className="text-sm font-semibold flex items-center gap-2 text-text-primary">
-                    <Scale className="h-4 w-4 text-sky-400" />
-                    AHP Weight Profiles &amp; Consistency Validation
-                  </CardTitle>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold border ${
-                        isAhpConsistent
-                          ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
-                          : 'bg-rose-500/15 border-rose-500/30 text-rose-400'
-                      }`}
-                    >
-                      {isAhpConsistent ? <CheckCircle2 className="h-3 w-3" /> : <AlertTriangle className="h-3 w-3" />}
-                      CR = {crValue.toFixed(4)}
+            <div className="perf-card p-6 sm:p-8 space-y-6">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/[0.07] pb-5">
+                <div className="space-y-1.5">
+                  <span className="perf-eyebrow">Analytic Hierarchy Process</span>
+                  <h3 className="text-xl font-medium tracking-tight text-zinc-100 flex items-center gap-2.5">
+                    <Scale className="h-5 w-5 text-[#60A5FA]" />
+                    <span>
+                      Weight Profiles &amp;{' '}
+                      <span className="font-serif-editorial font-semibold text-[#60A5FA]">Consistency</span> Validation
                     </span>
-                    <Link
-                      to="/dimensions/performance/calculation"
-                      className="rounded border border-brand-perf/40 bg-brand-perf/10 hover:bg-brand-perf/20 px-2.5 py-1 font-mono text-[11px] text-brand-perf font-medium inline-flex items-center gap-1"
-                    >
-                      <Calculator className="h-3 w-3" /> Formulas
-                    </Link>
-                  </div>
+                  </h3>
                 </div>
-              </CardHeader>
-              <CardContent className="p-4 space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {WEIGHT_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedPresetId(preset.id);
-                        setUseCustomPairwise(false);
-                        setPairwiseJudgments({ a12: preset.a12, a13: preset.a13, a23: preset.a23 });
-                      }}
-                      className={`rounded-lg border p-2.5 text-left transition-colors ${
-                        !useCustomPairwise && selectedPresetId === preset.id
-                          ? 'border-brand-perf bg-brand-perf/15 text-text-primary'
-                          : 'border-border bg-surface text-text-secondary hover:text-text-primary'
-                      }`}
-                    >
-                      <div className="font-mono text-xs font-bold text-brand-perf">
-                        {preset.drift * 100}% / {preset.fanout * 100}% / {preset.anomaly * 100}%
-                      </div>
-                      <div className="text-xs font-medium mt-0.5">{preset.label.split(' (')[0]}</div>
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center justify-between text-xs text-text-muted">
-                  <span>{activePreset.description}</span>
-                  <button
-                    type="button"
-                    onClick={() => setUseCustomPairwise((prev) => !prev)}
-                    className="rounded border border-border bg-surface px-2.5 py-1 font-mono text-[11px] text-text-secondary hover:text-text-primary shrink-0"
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 font-mono text-xs font-semibold border ${
+                      isAhpConsistent
+                        ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                        : 'bg-rose-500/12 border-rose-500/30 text-rose-300'
+                    }`}
                   >
-                    {useCustomPairwise ? 'Hide Custom Pairwise' : 'Customize Saaty 1–9'}
-                  </button>
+                    {isAhpConsistent ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+                    CR = {crValue.toFixed(4)}
+                  </span>
+                  <Link
+                    to="/dimensions/performance/calculation"
+                    className="perf-pill-secondary px-4 py-1.5 font-mono text-xs"
+                  >
+                    <Calculator className="h-3.5 w-3.5 text-[#F5C451]" /> Formulas
+                  </Link>
                 </div>
+              </div>
 
-                {useCustomPairwise && (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3 text-xs">
-                    <div>
-                      <label className="block font-mono text-[10px] text-text-secondary mb-1">
-                        a₁₂ (Drift vs. Fan-Out)
-                      </label>
-                      <select
-                        value={pairwiseJudgments.a12}
-                        onChange={(e) =>
-                          setPairwiseJudgments((p) => ({ ...p, a12: parseFloat(e.target.value) }))
-                        }
-                        className="w-full rounded border border-border bg-surface px-2 py-1 font-mono text-[11px] text-text-primary"
-                      >
-                        {SAATY_SCALE_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                {WEIGHT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPresetId(preset.id);
+                      setUseCustomPairwise(false);
+                      setPairwiseJudgments({ a12: preset.a12, a13: preset.a13, a23: preset.a23 });
+                    }}
+                    className={`rounded-2xl border p-4 text-left transition-all ${
+                      !useCustomPairwise && selectedPresetId === preset.id
+                        ? 'border-[#60A5FA]/50 bg-[#2563EB]/12 text-zinc-100 shadow-[0_10px_28px_-14px_rgba(37,99,235,0.5)]'
+                        : 'border-white/[0.08] bg-white/[0.02] text-zinc-400 hover:border-white/[0.18] hover:text-zinc-100'
+                    }`}
+                  >
+                    <div className="font-mono text-xs font-bold text-[#FB923C]">
+                      {Math.round(preset.drift * 100)}% · {Math.round(preset.fanout * 100)}% · {Math.round(preset.throughput * 100)}% · {Math.round(preset.resource * 100)}% · {Math.round(preset.anomaly * 100)}%
                     </div>
-                    <div>
-                      <label className="block font-mono text-[10px] text-text-secondary mb-1">
-                        a₁₃ (Drift vs. ML Anomaly)
-                      </label>
-                      <select
-                        value={pairwiseJudgments.a13}
-                        onChange={(e) =>
-                          setPairwiseJudgments((p) => ({ ...p, a13: parseFloat(e.target.value) }))
-                        }
-                        className="w-full rounded border border-border bg-surface px-2 py-1 font-mono text-[11px] text-text-primary"
-                      >
-                        {SAATY_SCALE_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block font-mono text-[10px] text-text-secondary mb-1">
-                        a₂₃ (Fan-Out vs. ML Anomaly)
-                      </label>
-                      <select
-                        value={pairwiseJudgments.a23}
-                        onChange={(e) =>
-                          setPairwiseJudgments((p) => ({ ...p, a23: parseFloat(e.target.value) }))
-                        }
-                        className="w-full rounded border border-border bg-surface px-2 py-1 font-mono text-[11px] text-text-primary"
-                      >
-                        {SAATY_SCALE_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                      </select>
-                    </div>
+                    <div className="text-xs font-medium mt-1.5 text-zinc-200">{preset.label.split(' (')[0]}</div>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-zinc-400">
+                <span className="leading-relaxed max-w-2xl">{activePreset.description}</span>
+                <button
+                  type="button"
+                  onClick={() => setUseCustomPairwise((prev) => !prev)}
+                  className="perf-pill-secondary px-4 py-1.5 font-mono text-xs shrink-0"
+                >
+                  {useCustomPairwise ? 'Hide Custom Pairwise' : 'Customize Saaty 1–9'}
+                </button>
+              </div>
+
+              {useCustomPairwise && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-2xl border border-sky-500/25 bg-sky-500/[0.05] p-5 text-xs">
+                  <div>
+                    <label className="block font-mono text-[11px] text-zinc-400 mb-2">
+                      a₁₂ (Drift vs. Fan-Out)
+                    </label>
+                    <select
+                      value={pairwiseJudgments.a12}
+                      onChange={(e) =>
+                        setPairwiseJudgments((p) => ({ ...p, a12: parseFloat(e.target.value) }))
+                      }
+                      className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-3 py-2 font-mono text-xs text-zinc-100"
+                    >
+                      {SAATY_SCALE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </select>
                   </div>
-                )}
+                  <div>
+                    <label className="block font-mono text-[11px] text-zinc-400 mb-2">
+                      a₁₃ (Drift vs. Throughput)
+                    </label>
+                    <select
+                      value={pairwiseJudgments.a13}
+                      onChange={(e) =>
+                        setPairwiseJudgments((p) => ({ ...p, a13: parseFloat(e.target.value) }))
+                      }
+                      className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-3 py-2 font-mono text-xs text-zinc-100"
+                    >
+                      {SAATY_SCALE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-mono text-[11px] text-zinc-400 mb-2">
+                      a₂₃ (Fan-Out vs. Throughput)
+                    </label>
+                    <select
+                      value={pairwiseJudgments.a23}
+                      onChange={(e) =>
+                        setPairwiseJudgments((p) => ({ ...p, a23: parseFloat(e.target.value) }))
+                      }
+                      className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-3 py-2 font-mono text-xs text-zinc-100"
+                    >
+                      {SAATY_SCALE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
-                {activeData?.ahpValidation && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono text-[11px]">
-                    <div className="rounded-lg border border-border/70 bg-surface/80 p-3">
-                      <table className="w-full text-right">
-                        <thead>
-                          <tr className="text-text-muted border-b border-border/50">
-                            <th className="text-left py-1">Signal</th>
-                            <th className="py-1">Drift</th>
-                            <th className="py-1">FanOut</th>
-                            <th className="py-1">ML</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border/30">
-                          {activeData.ahpValidation.pairwiseMatrix.map((row, rIdx) => (
+              {activeData?.ahpValidation && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 font-mono text-xs">
+                  <div className="perf-inner-tile p-4 overflow-x-auto">
+                    <table className="w-full text-right">
+                      <thead>
+                        <tr className="text-zinc-500 border-b border-white/[0.07]">
+                          <th className="text-left py-2">Signal</th>
+                          {activeData.ahpValidation.pairwiseMatrix.map((_, cIdx) => {
+                            const colLabels = activeData.ahpValidation!.pairwiseMatrix.length === 5
+                              ? ['Drift', 'FanOut', 'Thru', 'Res', 'ML']
+                              : ['Drift', 'FanOut', 'ML'];
+                            return <th key={cIdx} className="py-2">{colLabels[cIdx] ?? `C${cIdx + 1}`}</th>;
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05]">
+                        {activeData.ahpValidation.pairwiseMatrix.map((row, rIdx) => {
+                          const rowLabels = activeData.ahpValidation!.pairwiseMatrix.length === 5
+                            ? ['Drift', 'FanOut', 'Thru', 'Res', 'ML']
+                            : ['Drift', 'FanOut', 'ML'];
+                          return (
                             <tr key={rIdx}>
-                              <td className="text-left py-1 font-semibold text-text-secondary">
-                                {rIdx === 0 ? 'Drift' : rIdx === 1 ? 'FanOut' : 'ML'}
+                              <td className="text-left py-2 font-semibold text-zinc-300">
+                                {rowLabels[rIdx] ?? `C${rIdx + 1}`}
                               </td>
                               {row.map((val, cIdx) => (
-                                <td key={cIdx} className="py-1 text-text-primary">{val.toFixed(2)}</td>
+                                <td key={cIdx} className="py-2 text-zinc-100">{val.toFixed(2)}</td>
                               ))}
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    <div className="rounded-lg border border-border/70 bg-surface/80 p-3 flex flex-col justify-between space-y-1.5">
-                      <div className="flex justify-between">
-                        <span className="text-text-muted">λ_max:</span>
-                        <span className="text-text-primary font-bold">{activeData.ahpValidation.lambdaMax.toFixed(4)}</span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-text-muted">CI / RI:</span>
-                        <span className="text-text-primary">{ciValue.toFixed(4)} / {riValue}</span>
-                      </div>
-                      <div className="flex justify-between border-t border-border/50 pt-1.5">
-                        <span className="text-text-secondary font-semibold">Consistency Ratio:</span>
-                        <span className={isAhpConsistent ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                          {crValue.toFixed(4)} ({isAhpConsistent ? 'Consistent' : 'Revise'})
-                        </span>
-                      </div>
-                    </div>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
-                )}
-
-                {activeData?.pScoreHistory && activeData.pScoreHistory.length > 0 && (
-                  <div className="rounded-lg border border-border/70 bg-surface/80 p-3 space-y-2">
-                    <div className="flex items-center justify-between text-xs font-medium text-text-secondary">
-                      <span>Recent Evaluation History</span>
-                      <span className="font-mono text-[10px] text-text-muted">
-                        Last {Math.min(20, activeData.pScoreHistory.length)} runs
+                  <div className="perf-inner-tile p-4 flex flex-col justify-between space-y-2.5">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">λ_max</span>
+                      <span className="text-zinc-100 font-bold">{activeData.ahpValidation.lambdaMax.toFixed(4)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">CI / RI</span>
+                      <span className="text-zinc-100">{ciValue.toFixed(4)} / {riValue}</span>
+                    </div>
+                    <div className="flex justify-between border-t border-white/[0.07] pt-2.5">
+                      <span className="text-zinc-300 font-semibold">Consistency Ratio</span>
+                      <span className={isAhpConsistent ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                        {crValue.toFixed(4)} ({isAhpConsistent ? 'Consistent' : 'Revise'})
                       </span>
                     </div>
-                    <div className="h-16 flex items-end gap-1.5 pt-1 border-b border-border/60">
-                      {activeData.pScoreHistory.slice(-20).map((pt, idx) => {
-                        const heightPct = Math.max(12, Math.min(100, pt.overallPScore));
-                        const barColor =
-                          pt.overallPScore >= 85
-                            ? 'bg-emerald-400/80'
-                            : pt.overallPScore >= 70
-                            ? 'bg-sky-400/80'
-                            : pt.overallPScore >= 50
-                            ? 'bg-amber-400/80'
-                            : 'bg-rose-400/80';
-                        return (
-                          <div
-                            key={`${pt.timestamp}-${idx}`}
-                            className="flex-1 flex flex-col items-center"
-                            title={`P-Score: ${pt.overallPScore.toFixed(1)} (Tier L${pt.tierLevel})`}
-                          >
-                            <div
-                              className={`w-full rounded-t ${barColor}`}
-                              style={{ height: `${(heightPct / 100) * 52}px` }}
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
                   </div>
-                )}
-              </CardContent>
-            </Card>
+                </div>
+              )}
+
+              {activeData?.pScoreHistory && activeData.pScoreHistory.length > 0 && (
+                <div className="perf-inner-tile p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-zinc-300">
+                    <span>Recent Evaluation History</span>
+                    <span className="font-mono text-[11px] text-zinc-500">
+                      Last {Math.min(20, activeData.pScoreHistory.length)} runs
+                    </span>
+                  </div>
+                  <div className="h-16 flex items-end gap-2 pt-1 border-b border-white/[0.07]">
+                    {activeData.pScoreHistory.slice(-20).map((pt, idx) => {
+                      const heightPct = Math.max(12, Math.min(100, pt.overallPScore));
+                      const barColor =
+                        pt.overallPScore >= 85
+                          ? 'bg-emerald-400/80'
+                          : pt.overallPScore >= 70
+                          ? 'bg-sky-400/80'
+                          : pt.overallPScore >= 50
+                          ? 'bg-amber-400/80'
+                          : 'bg-rose-400/80';
+                      const derivedTierLevel =
+                        pt.tierLevel ??
+                        (pt.overallPScore >= 85 ? 4 : pt.overallPScore >= 70 ? 3 : pt.overallPScore >= 50 ? 2 : 1);
+                      const timeSuffix = pt.timeSlot ? ` @ ${pt.timeSlot}` : '';
+                      return (
+                        <div
+                          key={`${pt.timestampMs ?? pt.timestamp ?? idx}-${idx}`}
+                          className="flex-1 flex flex-col items-center"
+                          title={`P-Score: ${pt.overallPScore.toFixed(1)} (Tier L${derivedTierLevel})${timeSuffix}`}
+                        >
+                          <div
+                            className={`w-full rounded-t-md ${barColor}`}
+                            style={{ height: `${(heightPct / 100) * 52}px` }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* SRE Error Budget Burn Rate */}
             <ErrorBudgetBurnWidget
@@ -1771,7 +2004,7 @@ export const PerformanceDimensionPage: React.FC = () => {
             <MultiPillarMaturityCard serviceId={focusServiceId} />
           </div>
         )}
-      </div>
+      </section>
 
       {/* Bottom Step Navigation Footer */}
       <PerformanceStepFooter currentStep="pscore" />

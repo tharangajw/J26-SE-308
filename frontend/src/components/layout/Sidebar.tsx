@@ -132,10 +132,10 @@ export const Sidebar: React.FC = () => {
               </NavGroup>
             </NavGroup>
             <NavGroup icon={<Zap />} label="Performance">
-              <NavItem to="/dimensions/performance/drift" icon={<TrendingUp />} label="1A. Latency Drift (40%)" />
-              <NavItem to="/dimensions/performance/fanout" icon={<GitMerge />} label="1B. Call-Tree Fan-Out (40%)" />
-              <NavItem to="/dimensions/performance/anomaly" icon={<ShieldAlert />} label="1C. ML Anomaly (20%)" />
-              <NavItem to="/dimensions/performance" icon={<LayoutDashboard />} label="2. Composite P-Score" end />
+              <NavItem to="/dimensions/performance" icon={<LayoutDashboard />} label="Overview" end />
+              <NavItem to="/dimensions/performance/drift" icon={<TrendingUp />} label="Speed Trends" />
+              <NavItem to="/dimensions/performance/fanout" icon={<GitMerge />} label="Service Connections" />
+              <NavItem to="/dimensions/performance/anomaly" icon={<ShieldAlert />} label="Unusual Activity" />
               <NavItem to="/dimensions/performance/calculation" icon={<Calculator />} label="Calculation Logic" />
             </NavGroup>
             <NavGroup icon={<Shield />} label="Fault Tolerance">
