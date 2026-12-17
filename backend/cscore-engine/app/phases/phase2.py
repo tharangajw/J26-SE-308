@@ -52,42 +52,53 @@ def count_breaking_changes(old_text, new_text):
     return len(messages), messages
 
 
-def auto_discover_dependencies(installation_id, full_name, repo_id, ref="main"):
+def auto_discover_dependencies(installation_id, full_name, repo_id, ref=None):
     """Automatically scans client's repository (e.g. docker-compose.yml)
     to discover inter-service dependencies dynamically (Zero Manual Config)."""
     import yaml
     try:
-        content = fetch_file(installation_id, full_name, "docker-compose.yml", ref)
+        if not ref:
+            try:
+                from app.github.client import gh_get
+                ref = gh_get(installation_id, f"/repos/{full_name}").get("default_branch", "main")
+            except Exception:
+                ref = "main"
+
+        content = None
+        for filename in ("docker-compose.yml", "docker-compose.yaml", "compose.yml"):
+            content = fetch_file(installation_id, full_name, filename, ref)
+            if content:
+                break
         if not content:
             return 0
-        
+
         data = yaml.safe_load(content)
         if not data or not isinstance(data, dict):
             return 0
-            
+
         services = data.get("services", {})
         discovered = 0
-        
+
         for consumer, cfg in services.items():
             if not isinstance(cfg, dict):
                 continue
-            # 1. Parse depends_on list
+            # 1. Parse depends_on (list OR dict with healthcheck conditions)
             deps = cfg.get("depends_on", [])
-            if isinstance(deps, list):
-                for provider in deps:
-                    if provider in services and not provider.endswith("-mongo") and not provider.endswith("-db"):
+            dep_names = list(deps.keys()) if isinstance(deps, dict) else (deps if isinstance(deps, list) else [])
+            for provider in dep_names:
+                if provider in services and not provider.endswith("-mongo") and not provider.endswith("-db"):
+                    db.add_dependency(repo_id, consumer, provider)
+                    discovered += 1
+            # 2. Parse environment variables (dict OR list of KEY=VAL strings)
+            env = cfg.get("environment", {})
+            env_vals = list(env.values()) if isinstance(env, dict) else (env if isinstance(env, list) else [])
+            for val in env_vals:
+                val_str = str(val)
+                for provider in services:
+                    if provider != consumer and provider in val_str and ("http://" in val_str or "https://" in val_str):
                         db.add_dependency(repo_id, consumer, provider)
                         discovered += 1
-            # 2. Parse environment variables for service URLs
-            env = cfg.get("environment", {})
-            if isinstance(env, dict):
-                for val in env.values():
-                    val_str = str(val)
-                    for provider in services:
-                        if provider != consumer and provider in val_str and ("http://" in val_str or "https://" in val_str):
-                            db.add_dependency(repo_id, consumer, provider)
-                            discovered += 1
-                            
+
         if discovered > 0:
             print(f"[discovery] Auto-discovered {discovered} inter-service dependencies from repository!")
             from app.services.live_logs import add_log

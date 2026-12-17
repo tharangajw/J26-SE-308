@@ -44,6 +44,7 @@ export const Phase2Dashboard = () => {
   const [history, setHistory] = useState<any[]>([]);
   const [serviceExposure, setServiceExposure] = useState<any[]>([]);
   const [graph, setGraph] = useState({ nodes: [], edges: [] });
+  const [activeRepos, setActiveRepos] = useState<string[]>([]);
   const [liveLogs, setLiveLogs] = useState<{
     sessionId: number;
     prNumber: number | null;
@@ -63,6 +64,7 @@ export const Phase2Dashboard = () => {
       if (response.ok) {
         const data = await response.json();
         setBackendConnected(true);
+        setActiveRepos(data.activeRepos || []);
         setAvgBlast(data.averages.blastRadius);
         setAvgApiChanges(data.averages.apiChanges);
         setAllPrs(data.allPRs || data.recentPRs || []);
@@ -185,7 +187,7 @@ export const Phase2Dashboard = () => {
           <div className="flex gap-2 items-center">
             <span className="text-text-muted">Target:</span>
             <span className="flex items-center gap-1.5 font-mono text-text-primary">
-              <Box className="w-3.5 h-3.5 text-purple-400" /> rp-core-product
+              <Box className="w-3.5 h-3.5 text-purple-400" /> {activeRepos.length > 0 ? activeRepos.join(', ') : 'No Repo Connected'}
             </span>
           </div>
           <div className="flex gap-2 items-center">
@@ -522,7 +524,7 @@ export const Phase2Dashboard = () => {
                 
                 {displayedPRs.length === 0 && (
                   <div className="p-8 text-center text-text-muted text-xs">
-                    No matching PR assessments found in the backend database. Open a Pull Request on <code>rp-core-product</code> with OpenAPI changes!
+                    No matching PR assessments found in the backend database. Open a Pull Request on <code>{activeRepos[0] || 'your connected repository'}</code> with OpenAPI changes!
                   </div>
                 )}
               </div>

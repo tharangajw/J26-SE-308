@@ -14,142 +14,204 @@ interface Props {
   edges: GraphEdge[];
 }
 
-const W = 380;
-const H = 300;
-const CX = W / 2;
-const CY = H / 2 - 4;
-const R_LAYOUT = 105;
-const R_NODE = 26;
-
-/** Color by how many services depend on this node (blast risk). */
 const riskColor = (consumers: number) =>
   consumers > 1 ? '#f43f5e' : consumers === 1 ? '#a855f7' : '#10b981';
 
+/**
+ * Simple, clutter-free layered dependency diagram.
+ * Top row: edge/consumer services (0 callers).
+ * Bottom rows: shared providers sorted by caller count.
+ * Hover or click any service to highlight only its direct links.
+ */
 export const ServiceDependencyGraph: React.FC<Props> = ({ nodes, edges }) => {
-  const [hovered, setHovered] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
 
-  const layout = useMemo(() => {
+  const { layers, incoming, outgoing, pos, width, height, boxW, boxH } = useMemo(() => {
     const ids = nodes.map(n => n.id);
-    const pos: Record<string, { x: number; y: number }> = {};
-    ids.forEach((id, i) => {
-      const angle = (2 * Math.PI * i) / ids.length - Math.PI / 2;
-      pos[id] = ids.length === 1
-        ? { x: CX, y: CY }
-        : { x: CX + R_LAYOUT * Math.cos(angle), y: CY + R_LAYOUT * Math.sin(angle) };
+    const inc: Record<string, number> = {};
+    const out: Record<string, number> = {};
+    ids.forEach(id => {
+      inc[id] = 0;
+      out[id] = 0;
     });
-    const incoming: Record<string, number> = {};
-    const outgoing: Record<string, number> = {};
-    ids.forEach(id => { incoming[id] = 0; outgoing[id] = 0; });
     edges.forEach(e => {
-      if (e.target in incoming) incoming[e.target]++;
-      if (e.source in outgoing) outgoing[e.source]++;
+      if (e.target in inc) inc[e.target]++;
+      if (e.source in out) out[e.source]++;
     });
-    return { pos, incoming, outgoing };
+
+    // Group into clean layers:
+    // Layer 0: Leaf callers (0 incoming callers)
+    // Layer 1: Mid-tier services (1 incoming caller)
+    // Layer 2: Core shared providers (2+ incoming callers)
+    const layer0 = ids.filter(id => inc[id] === 0).sort();
+    const layer1 = ids.filter(id => inc[id] === 1).sort((a, b) => inc[b] - inc[a]);
+    const layer2 = ids.filter(id => inc[id] >= 2).sort((a, b) => inc[b] - inc[a]);
+
+    const grouped = [layer0, layer1, layer2].filter(l => l.length > 0);
+    // Split any wide row (> 3 items) into chunks of 3 so cards never crowd
+    const rows: string[][] = [];
+    grouped.forEach(group => {
+      for (let i = 0; i < group.length; i += 3) {
+        rows.push(group.slice(i, i + 3));
+      }
+    });
+
+    const bw = 114;
+    const bh = 38;
+    const gapX = 16;
+    const gapY = 42;
+    const padX = 18;
+    const padY = 18;
+
+    const maxCols = Math.max(1, ...rows.map(r => r.length));
+    const w = Math.max(360, padX * 2 + maxCols * bw + (maxCols - 1) * gapX);
+    const h = Math.max(180, padY * 2 + rows.length * bh + Math.max(0, rows.length - 1) * gapY);
+
+    const positions: Record<string, { x: number; y: number }> = {};
+    rows.forEach((row, rIdx) => {
+      const rowWidth = row.length * bw + (row.length - 1) * gapX;
+      const startX = (w - rowWidth) / 2;
+      const y = padY + rIdx * (bh + gapY);
+      row.forEach((id, cIdx) => {
+        positions[id] = { x: startX + cIdx * (bw + gapX), y };
+      });
+    });
+
+    return {
+      layers: rows,
+      incoming: inc,
+      outgoing: out,
+      pos: positions,
+      width: w,
+      height: h,
+      boxW: bw,
+      boxH: bh,
+    };
   }, [nodes, edges]);
 
-  const edgePath = (a: { x: number; y: number }, b: { x: number; y: number }) => {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const ux = dx / dist;
-    const uy = dy / dist;
-    const sx = a.x + ux * (R_NODE + 2);
-    const sy = a.y + uy * (R_NODE + 2);
-    const ex = b.x - ux * (R_NODE + 7);
-    const ey = b.y - uy * (R_NODE + 7);
-    // bend the line so opposite-direction edges don't overlap
-    const mx = (sx + ex) / 2 - uy * dist * 0.16;
-    const my = (sy + ey) / 2 + ux * dist * 0.16;
-    return `M ${sx} ${sy} Q ${mx} ${my} ${ex} ${ey}`;
+  const isRelatedEdge = (e: GraphEdge) =>
+    selected === null || e.source === selected || e.target === selected;
+
+  const isRelatedNode = (id: string) =>
+    selected === null ||
+    id === selected ||
+    edges.some(e => (e.source === selected && e.target === id) || (e.target === selected && e.source === id));
+
+  const edgePath = (srcId: string, tgtId: string) => {
+    const a = pos[srcId];
+    const b = pos[tgtId];
+    if (!a || !b) return '';
+    const sx = a.x + boxW / 2;
+    const sy = a.y + boxH;
+    const ex = b.x + boxW / 2;
+    const ey = b.y;
+
+    // Same row or upward edge: curve cleanly from side/top
+    if (a.y >= b.y) {
+      const syAlt = a.y + boxH / 2;
+      const eyAlt = b.y + boxH / 2;
+      const dir = a.x < b.x ? 1 : -1;
+      const startX = a.x + (dir > 0 ? boxW : 0);
+      const endX = b.x + (dir > 0 ? 0 : boxW);
+      const midX = (startX + endX) / 2;
+      return `M ${startX} ${syAlt} Q ${midX} ${Math.min(syAlt, eyAlt) - 22} ${endX} ${eyAlt}`;
+    }
+
+    const midY = (sy + ey) / 2;
+    return `M ${sx} ${sy} C ${sx} ${midY}, ${ex} ${midY}, ${ex} ${ey}`;
   };
 
-  const isActiveEdge = (e: GraphEdge) => hovered === null || e.source === hovered || e.target === hovered;
-  const isActiveNode = (id: string) =>
-    hovered === null ||
-    id === hovered ||
-    edges.some(e => (e.source === hovered && e.target === id) || (e.target === hovered && e.source === id));
+  if (layers.length === 0) return null;
 
   return (
     <div className="relative rounded-lg bg-background/60 border border-border/50 overflow-hidden">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none">
+      <div className="px-3 pt-2.5 flex items-center justify-between text-[10px] font-mono text-text-muted">
+        <span>{selected ? `Focused: ${selected}` : 'Hover or click a service to trace links'}</span>
+        {selected && (
+          <button
+            onClick={() => setSelected(null)}
+            className="text-purple-400 hover:underline"
+          >
+            Reset
+          </button>
+        )}
+      </div>
+
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-auto select-none">
         <defs>
-          <radialGradient id="graphBg" cx="50%" cy="50%" r="60%">
-            <stop offset="0%" stopColor="#a855f7" stopOpacity="0.10" />
-            <stop offset="100%" stopColor="#a855f7" stopOpacity="0" />
-          </radialGradient>
-          <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa" />
+          <marker id="arrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#a855f7" />
           </marker>
-          <marker id="arrowDim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="arrowSoft" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto">
             <path d="M 0 0 L 10 5 L 0 10 z" fill="#52525b" />
           </marker>
-          <filter id="nodeGlow" x="-50%" y="-50%" width="200%" height="200%">
-            <feGaussianBlur stdDeviation="4" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
         </defs>
 
-        <circle cx={CX} cy={CY} r={R_LAYOUT + 40} fill="url(#graphBg)" />
-        <circle cx={CX} cy={CY} r={R_LAYOUT} fill="none" stroke="#3f3f46" strokeWidth="0.6" strokeDasharray="2 5" opacity="0.6" />
-
-        {/* Edges (consumer -> provider) with flowing "request" animation */}
+        {/* Edges */}
         {edges.map((e, i) => {
-          const a = layout.pos[e.source];
-          const b = layout.pos[e.target];
-          if (!a || !b) return null;
-          const active = isActiveEdge(e);
+          const active = isRelatedEdge(e);
+          const highlighted = selected !== null && active;
           return (
             <path
               key={`${e.source}-${e.target}-${i}`}
-              d={edgePath(a, b)}
+              d={edgePath(e.source, e.target)}
               fill="none"
-              stroke={active ? '#a78bfa' : '#3f3f46'}
-              strokeWidth={active ? 1.8 : 1}
-              strokeDasharray="5 4"
-              markerEnd={active ? 'url(#arrow)' : 'url(#arrowDim)'}
-              opacity={active ? 0.95 : 0.35}
+              stroke={highlighted ? '#a855f7' : '#52525b'}
+              strokeWidth={highlighted ? 2 : 1.1}
+              strokeDasharray={highlighted ? '5 3' : undefined}
+              markerEnd={highlighted ? 'url(#arrowActive)' : 'url(#arrowSoft)'}
+              opacity={selected === null ? 0.32 : highlighted ? 0.95 : 0.08}
               style={{ transition: 'opacity 0.2s, stroke 0.2s' }}
-            >
-              <animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite" />
-            </path>
+            />
           );
         })}
 
-        {/* Nodes */}
+        {/* Service Cards */}
         {nodes.map(n => {
-          const p = layout.pos[n.id];
+          const p = pos[n.id];
           if (!p) return null;
-          const consumers = layout.incoming[n.id] ?? 0;
-          const color = riskColor(consumers);
-          const active = isActiveNode(n.id);
+          const callers = incoming[n.id] ?? 0;
+          const deps = outgoing[n.id] ?? 0;
+          const color = riskColor(callers);
+          const active = isRelatedNode(n.id);
+          const shortName = n.label.length > 16 ? `${n.label.slice(0, 14)}..` : n.label;
+
           return (
             <g
               key={n.id}
               transform={`translate(${p.x}, ${p.y})`}
-              onMouseEnter={() => setHovered(n.id)}
-              onMouseLeave={() => setHovered(null)}
-              style={{ cursor: 'pointer', opacity: active ? 1 : 0.3, transition: 'opacity 0.2s' }}
+              onMouseEnter={() => setSelected(n.id)}
+              onMouseLeave={() => setSelected(null)}
+              onClick={() => setSelected(prev => (prev === n.id ? null : n.id))}
+              style={{ cursor: 'pointer', opacity: active ? 1 : 0.25, transition: 'opacity 0.2s' }}
             >
-              {/* pulse ring for services many others depend on */}
-              {consumers > 1 && (
-                <circle r={R_NODE} fill="none" stroke={color} strokeWidth="1.5">
-                  <animate attributeName="r" from={R_NODE} to={R_NODE + 14} dur="2s" repeatCount="indefinite" />
-                  <animate attributeName="opacity" from="0.6" to="0" dur="2s" repeatCount="indefinite" />
-                </circle>
-              )}
-              <circle r={R_NODE} fill="#0f0f12" stroke={color} strokeWidth={hovered === n.id ? 3 : 2} filter="url(#nodeGlow)" />
-              <circle r={R_NODE - 7} fill={color} opacity="0.18" />
-              <text textAnchor="middle" dy="-1" fontSize="13" fontWeight="700" fill={color} fontFamily="ui-monospace, monospace">
-                {consumers}
+              <rect
+                width={boxW}
+                height={boxH}
+                rx={8}
+                fill="#111116"
+                stroke={selected === n.id ? '#e4e4e7' : color}
+                strokeWidth={selected === n.id ? 2 : 1.4}
+              />
+              <circle cx={12} cy={boxH / 2} r={3.5} fill={color} />
+              <text
+                x={21}
+                y={16}
+                fontSize="10"
+                fontWeight="600"
+                fill="#e4e4e7"
+                fontFamily="ui-monospace, monospace"
+              >
+                {shortName}
               </text>
-              <text textAnchor="middle" dy="9" fontSize="6" fill="#a1a1aa" fontFamily="ui-monospace, monospace">
-                callers
-              </text>
-              <text textAnchor="middle" y={R_NODE + 14} fontSize="10" fontWeight="600" fill="#e4e4e7" fontFamily="ui-monospace, monospace">
-                {n.label}
+              <text
+                x={21}
+                y={29}
+                fontSize="8.5"
+                fill="#a1a1aa"
+                fontFamily="ui-monospace, monospace"
+              >
+                {callers} {callers === 1 ? 'caller' : 'callers'} • {deps} deps
               </text>
             </g>
           );
