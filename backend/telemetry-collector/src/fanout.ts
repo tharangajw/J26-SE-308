@@ -35,6 +35,8 @@ export interface FanOutAnalysisResult {
   summary: string;
 }
 
+const TOPOLOGY_CACHE_TTL_MS = 15 * 60 * 1000;
+
 export class FanOutEngine {
   private readonly dockerCollector: DockerCollector;
   private readonly jaegerCollector: JaegerCollector;
@@ -82,21 +84,24 @@ export class FanOutEngine {
    */
   public async analyzeTopology(
     serviceId: string,
-    livePrometheusLatencyMs: number = 0
+    livePrometheusLatencyMs: number = 0,
+    forceRefresh: boolean = false
   ): Promise<FanOutAnalysisResult> {
     const cleanId = serviceId.trim();
 
-    // 0. Check fast MongoDB cache first (< 45s TTL) for instantaneous UX
-    try {
-      const cached = await telemetryMongo.getLatestTopology(cleanId);
-      if (cached && cached.hasTelemetry && cached.callTreeTopology?.length > 0) {
-        const age = Date.now() - ((cached as any).evaluatedAt || 0);
-        if (age < 45000) {
-          return cached;
+    // Reuse the expensive topology analysis for 15 minutes unless a deployment changed it.
+    if (!forceRefresh) {
+      try {
+        const cached = await telemetryMongo.getLatestTopology(cleanId);
+        if (cached && cached.hasTelemetry && cached.callTreeTopology?.length > 0) {
+          const age = Date.now() - ((cached as any).evaluatedAt || 0);
+          if (age < TOPOLOGY_CACHE_TTL_MS) {
+            return cached;
+          }
         }
+      } catch {
+        // Continue to live discovery
       }
-    } catch {
-      // Continue to live discovery
     }
 
     // 1. Check live Jaeger Distributed Traces first
