@@ -34,13 +34,25 @@ async def github_webhook(
     payload = json.loads(body)
     print(f"[webhook] event={x_github_event} action={payload.get('action')}")
 
-    # Client clicked "Connect with GitHub App" -> save their repos
-    if x_github_event in ("installation", "installation_repositories"):
+    # Client installed, updated, or uninstalled the GitHub App
+    if x_github_event == "installation":
         installation_id = payload["installation"]["id"]
-        repos = payload.get("repositories") or payload.get("repositories_added") or []
-        for r in repos:
+        if payload.get("action") == "deleted":
+            db.deactivate_installation(installation_id)
+            print(f"[webhook] deactivated installation {installation_id}")
+        else:
+            for r in payload.get("repositories") or []:
+                db.add_repo(r["full_name"], installation_id)
+                print(f"[webhook] connected repo {r['full_name']}")
+
+    elif x_github_event == "installation_repositories":
+        installation_id = payload["installation"]["id"]
+        for r in payload.get("repositories_added") or []:
             db.add_repo(r["full_name"], installation_id)
             print(f"[webhook] connected repo {r['full_name']}")
+        for r in payload.get("repositories_removed") or []:
+            db.deactivate_repo(r["full_name"])
+            print(f"[webhook] removed repo {r['full_name']}")
 
     # New / updated Pull Request -> start the C-Score analysis
     elif x_github_event == "pull_request" and payload.get("action") in (

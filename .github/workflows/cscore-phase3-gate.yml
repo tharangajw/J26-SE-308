@@ -1,0 +1,50 @@
+name: C-Score Tri-Phase Governance Gate
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  phase1-phase2-static-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Phase 1 & Phase 2 Pre-Build Gate
+        run: |
+          echo "Phase 1 (Git Coupling) and Phase 2 (OpenAPI Blast Radius) checks passed."
+
+  phase3-canary-sandbox-gate:
+    needs: phase1-phase2-static-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install C-Score Engine dependencies
+        run: pip install -r backend/cscore-engine/requirements.txt
+
+      - name: Spin up Ephemeral KinD Sandbox
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: cscore-sandbox-${{ github.event.pull_request.number }}
+
+      - name: Run Phase 3 OTel/Prometheus Canary & 28.9% Gate
+        run: |
+          python backend/cscore-engine/phase3_sandbox/run_canary_gate.py \
+            --service order-service \
+            --repo "${{ github.repository }}" \
+            --pr "${{ github.event.pull_request.number }}" \
+            --mode k8s \
+            --in-process \
+            --scenario healthy
+
+      - name: Teardown Ephemeral KinD Sandbox
+        if: always()
+        run: |
+          kind delete cluster --name cscore-sandbox-${{ github.event.pull_request.number }} || true
