@@ -989,7 +989,7 @@ export const PerformanceDimensionPage: React.FC = () => {
         {/* Top Eyebrow & Pill Action Bar */}
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="perf-eyebrow">Performance Dimension · P-Score Engine</span>
+            <span className="perf-eyebrow">Performance &amp; Scalability · P-Score Engine</span>
             <EditorialNodesDoodle />
             {!errorMsg && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">

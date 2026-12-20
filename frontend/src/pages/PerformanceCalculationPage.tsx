@@ -13,7 +13,12 @@ import {
   Gauge,
   Activity,
   Cpu,
-  Layers
+  Layers,
+  Maximize2,
+  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
+  X
 } from 'lucide-react';
 import { PageContainer } from '../components/layout/PageContainer';
 import { PerformanceFlowHeader, PerformanceStepFooter } from '../components/performace/PerformanceFlowNav';
@@ -33,8 +38,18 @@ const W_THROUGHPUT = 3 / 15;
 const W_RESOURCE = 2 / 15;
 const W_ANOMALY = 3 / 15;
 
+// 20% Scalability rubric weights normalized to 1.0 (sum = 20%):
+// Scaling Responsiveness 7% (0.35), Resource Elasticity 6% (0.30), Scaling Stability 7% (0.35)
+const W_SCALE_RESP = 7 / 20;
+const W_SCALE_ELAST = 6 / 20;
+const W_SCALE_STAB = 7 / 20;
+const GATE_THRESHOLD = 0.80;
+const GATE_CAP = 50.0;
+
 export const PerformanceCalculationPage: React.FC = () => {
-  // Interactive Simulation Controls (defaults match Worked Examples below)
+  const [showSandbox, setShowSandbox] = useState<boolean>(false);
+
+  // Interactive Performance Controls (15% OP — defaults match Worked Examples below)
   const [baselineP95, setBaselineP95] = useState<number>(20.0);
   const [liveP95, setLiveP95] = useState<number>(26.6);
   const [fanOutCount, setFanOutCount] = useState<number>(2);
@@ -49,6 +64,11 @@ export const PerformanceCalculationPage: React.FC = () => {
   const [resourceRps, setResourceRps] = useState<number>(200);
   const [containerUptimeSec, setContainerUptimeSec] = useState<number>(320);
   const [decisionScore, setDecisionScore] = useState<number>(-0.05);
+
+  // Interactive Scalability Controls (20% OP — matches backend/performance/scoring-engine/src/scalability.ts)
+  const [scalingRespPenalty, setScalingRespPenalty] = useState<number>(0.18);
+  const [resourceElastPenalty, setResourceElastPenalty] = useState<number>(0.25);
+  const [scalingStabPenalty, setScalingStabPenalty] = useState<number>(0.20);
 
   // Sub-Engine 1: Historical Latency Drift (4% of OP -> 26.67% of P-Score)
   const driftCalc = useMemo(() => {
@@ -114,7 +134,7 @@ export const PerformanceCalculationPage: React.FC = () => {
     return { isWarmedUp, isOutlier, penalty, deductionPts };
   }, [containerUptimeSec, decisionScore]);
 
-  // Composite Synthesis (matches pscore_engine.py)
+  // Composite Performance P-Score (15% of OP)
   const totalDeductions =
     driftCalc.deductionPts +
     fanOutCalc.deductionPts +
@@ -122,7 +142,34 @@ export const PerformanceCalculationPage: React.FC = () => {
     resourceCalc.deductionPts +
     anomalyCalc.deductionPts;
   const compositePScore = Math.round(Math.max(0, Math.min(100, 100.0 - totalDeductions)) * 10) / 10;
-  const opContributionPts = Math.round(((compositePScore / 100) * 15.0) * 100) / 100;
+  const performanceOpPts = Math.round(((compositePScore / 100) * 15.0) * 100) / 100;
+
+  // Composite Scalability S-Score (20% of OP — matches scalability.ts + evaluateGatedPenaltyScore)
+  const scalabilityCalc = useMemo(() => {
+    const respDeduction = 100.0 * W_SCALE_RESP * scalingRespPenalty;
+    const elastDeduction = 100.0 * W_SCALE_ELAST * resourceElastPenalty;
+    const stabDeduction = 100.0 * W_SCALE_STAB * scalingStabPenalty;
+    const totalScaleDeduction = respDeduction + elastDeduction + stabDeduction;
+    const rawSScore = Math.max(0, Math.min(100, 100.0 - totalScaleDeduction));
+    const gateApplied = Math.max(scalingRespPenalty, resourceElastPenalty, scalingStabPenalty) >= GATE_THRESHOLD;
+    const gatedSScore = gateApplied ? Math.min(rawSScore, GATE_CAP) : rawSScore;
+    const sScore = Math.round(gatedSScore * 10) / 10;
+    const scalabilityOpPts = Math.round(((sScore / 100) * 20.0) * 100) / 100;
+    return {
+      respDeduction,
+      elastDeduction,
+      stabDeduction,
+      totalScaleDeduction,
+      rawSScore,
+      gateApplied,
+      sScore,
+      scalabilityOpPts
+    };
+  }, [scalingRespPenalty, resourceElastPenalty, scalingStabPenalty]);
+
+  // Combined 35% Operational Performance (OP) Rollup (matches rollupPerfScale in scalability.ts)
+  const combinedOpPts = Math.round((performanceOpPts + scalabilityCalc.scalabilityOpPts) * 100) / 100;
+  const combinedOpPct = Math.round(((combinedOpPts / 35.0) * 100) * 10) / 10;
 
   const maturityTier = useMemo(() => {
     if (compositePScore >= 85) {
@@ -172,6 +219,9 @@ export const PerformanceCalculationPage: React.FC = () => {
     setResourceRps(200);
     setContainerUptimeSec(320);
     setDecisionScore(-0.05);
+    setScalingRespPenalty(0.18);
+    setResourceElastPenalty(0.25);
+    setScalingStabPenalty(0.20);
   };
 
   return (
@@ -189,11 +239,11 @@ export const PerformanceCalculationPage: React.FC = () => {
 
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="perf-eyebrow">5-Component Performance &amp; OP Assessment Model</span>
+            <span className="perf-eyebrow">Performance &amp; Scalability · Calculation Logic (35% OP)</span>
             <EditorialNodesDoodle />
             <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3 py-1 text-[11px] font-medium text-sky-300">
               <Scale className="h-3 w-3" />
-              5×5 Saaty AHP Validated (CR = 0.0000 &lt; 0.10)
+              AHP Validated (P: 5×5 · S: 3×3 · CR = 0.0000)
             </span>
           </div>
 
@@ -206,34 +256,43 @@ export const PerformanceCalculationPage: React.FC = () => {
             </Link>
             <button
               type="button"
-              onClick={resetToStandardExample}
+              onClick={() => setShowSandbox((v) => !v)}
+              aria-expanded={showSandbox}
+              aria-controls="interactive-what-if-sandbox"
               className="perf-pill-primary px-5 py-2 text-xs"
             >
-              <RotateCcw className="h-3.5 w-3.5" /> Reset Standard Example
+              <Sliders className="h-3.5 w-3.5" />
+              {showSandbox ? 'Hide What-If Sandbox' : 'Open What-If Sandbox'}
+              {showSandbox ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
             </button>
           </div>
         </div>
 
         <div className="relative z-10 space-y-3 max-w-3xl">
           <h1 className="text-3xl sm:text-4xl lg:text-[42px] font-medium tracking-[-0.03em] leading-[1.15] text-zinc-100">
-            5-Pillar{' '}
+            Performance &amp;{' '}
             <EditorialHighlight accent="blue" underline="wave">
-              P-Score
+              Scalability
             </EditorialHighlight>{' '}
-            calculation &amp;{' '}
+            calculation{' '}
             <EditorialHighlight accent="perf" underline="none">
-              OP logic
+              logic
             </EditorialHighlight>
             .
           </h1>
           <p className="text-[15px] leading-[1.7] text-zinc-400">
-            Comprehensive evaluation combining Latency Drift (4%), Call-Tree Fan-Out (3%), Throughput Efficiency (3%), Resource Efficiency (2%), and Isolation Forest ML Anomaly Detection (3%) — forming the 15% Performance pillar alongside 20% Scalability in the 35% Operational Performance (OP) model.
+            Complete mathematical foundation for the 35% Operational Performance (OP) dimension: 5-component Performance P-Score (15%) — Latency Drift, Fan-Out, Throughput Efficiency, Resource Efficiency, ML Anomaly — paired with 3-component Scalability S-Score (20%) — Scaling Responsiveness, Resource Elasticity, and Scaling Stability.
           </p>
         </div>
       </section>
 
-      {/* Interactive 5-Pillar What-If Sandbox */}
-      <section className="perf-shell p-6 sm:p-8 lg:p-10 space-y-7">
+      {/* Interactive 5-Pillar What-If Sandbox (toggled via Hero button) */}
+      {showSandbox && (
+      <section id="interactive-what-if-sandbox" className="perf-shell p-6 sm:p-8 lg:p-10 space-y-7">
         <ShellBackdropArc />
 
         <div className="relative z-10 flex flex-wrap items-start justify-between gap-4 border-b border-white/[0.07] pb-5">
@@ -246,10 +305,27 @@ export const PerformanceCalculationPage: React.FC = () => {
                 <span className="font-serif-editorial font-semibold text-[#60A5FA]">What-If</span> Sandbox
               </span>
             </h2>
+            <p className="text-xs text-zinc-400 max-w-xl pt-1">
+              Adjust all 5 telemetry dimensions and 3 scalability signals below to inspect live weighted deductions, P-Score (0–100), S-Score (0–100), and combined 35% OP dimension points.
+            </p>
           </div>
-          <span className="text-xs text-zinc-400 max-w-md">
-            Adjust all 5 telemetry dimensions below to inspect live weighted deductions, P-Score (0–100), and 15% OP dimension points.
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={resetToStandardExample}
+              className="perf-pill-secondary px-4 py-2 text-xs"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Reset Standard Example
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSandbox(false)}
+              className="perf-pill-secondary px-3.5 py-2 text-xs"
+              aria-label="Hide What-If Sandbox"
+            >
+              <X className="h-3.5 w-3.5" /> Hide
+            </button>
+          </div>
         </div>
 
         {/* 5-Component Controls Grid */}
@@ -427,59 +503,185 @@ export const PerformanceCalculationPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Live Outcome Banner */}
-        <div className="relative z-10 perf-card p-6 flex flex-col xl:flex-row items-start xl:items-center justify-between gap-6">
-          <div className="flex flex-wrap items-center gap-5">
-            <div className="perf-inner-tile px-6 py-4 text-center min-w-[152px]">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Calculated P-Score</span>
-              <div className="flex items-baseline justify-center gap-1 mt-1">
-                <span className="text-4xl font-bold font-mono text-[#FB923C]">
-                  {compositePScore.toFixed(1)}
+        {/* Scalability (20% OP) Interactive Controls */}
+        <div className="relative z-10 space-y-3 pt-2 border-t border-white/[0.07]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="perf-eyebrow text-sky-400 flex items-center gap-2">
+              <Maximize2 className="h-3.5 w-3.5" /> Scalability Dimension · S-Score Controls (20% of OP · Gate Rule ≥ 0.80 → Cap 50)
+            </span>
+            <span className="font-mono text-xs text-zinc-400">
+              S-Score: <strong className="text-sky-400">{scalabilityCalc.sScore.toFixed(1)}/100</strong>
+              {scalabilityCalc.gateApplied && (
+                <span className="ml-2 rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] text-rose-300">
+                  Gate Cap Active (≤50)
                 </span>
-                <span className="text-xs font-mono text-zinc-500">/100</span>
+              )}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            {/* S1: Scaling Responsiveness */}
+            <div className="perf-card p-5 space-y-3">
+              <div className="flex items-center justify-between text-xs font-semibold text-sky-400 uppercase tracking-wider">
+                <span>S1. Responsiveness (7% / 35%)</span>
+                <span className="font-mono">-{scalabilityCalc.respDeduction.toFixed(2)} pts</span>
               </div>
-              <div className="text-[11px] font-mono text-sky-300 mt-1">
-                OP Weight: {opContributionPts.toFixed(2)} / 15.0%
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs font-mono text-zinc-400">
+                  <span>HPA Reaction &amp; Spin-Up Penalty</span>
+                  <strong className={scalingRespPenalty >= GATE_THRESHOLD ? 'text-rose-400' : 'text-zinc-100'}>
+                    {scalingRespPenalty.toFixed(2)}
+                  </strong>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={scalingRespPenalty}
+                  onChange={(e) => setScalingRespPenalty(parseFloat(e.target.value))}
+                  className="w-full accent-sky-400 cursor-pointer"
+                />
+              </div>
+              <p className="text-[11px] text-zinc-500">HPA trigger latency, replica cold spin-up lag &amp; independent scaling.</p>
+            </div>
+
+            {/* S2: Resource Elasticity */}
+            <div className="perf-card p-5 space-y-3">
+              <div className="flex items-center justify-between text-xs font-semibold text-cyan-400 uppercase tracking-wider">
+                <span>S2. Elasticity (6% / 30%)</span>
+                <span className="font-mono">-{scalabilityCalc.elastDeduction.toFixed(2)} pts</span>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs font-mono text-zinc-400">
+                  <span>Statefulness / Elasticity Penalty</span>
+                  <strong className={resourceElastPenalty >= GATE_THRESHOLD ? 'text-rose-400' : 'text-zinc-100'}>
+                    {resourceElastPenalty.toFixed(2)}
+                  </strong>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={resourceElastPenalty}
+                  onChange={(e) => setResourceElastPenalty(parseFloat(e.target.value))}
+                  className="w-full accent-cyan-400 cursor-pointer"
+                />
+              </div>
+              <p className="text-[11px] text-zinc-500">Stateless adaptation, DB-per-service isolation &amp; elastic resource scaling.</p>
+            </div>
+
+            {/* S3: Scaling Stability */}
+            <div className="perf-card p-5 space-y-3">
+              <div className="flex items-center justify-between text-xs font-semibold text-indigo-400 uppercase tracking-wider">
+                <span>S3. Stability (7% / 35%)</span>
+                <span className="font-mono">-{scalabilityCalc.stabDeduction.toFixed(2)} pts</span>
+              </div>
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs font-mono text-zinc-400">
+                  <span>Peak Load / Thrashing Penalty</span>
+                  <strong className={scalingStabPenalty >= GATE_THRESHOLD ? 'text-rose-400' : 'text-zinc-100'}>
+                    {scalingStabPenalty.toFixed(2)}
+                  </strong>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  value={scalingStabPenalty}
+                  onChange={(e) => setScalingStabPenalty(parseFloat(e.target.value))}
+                  className="w-full accent-indigo-400 cursor-pointer"
+                />
+              </div>
+              <p className="text-[11px] text-zinc-500">Peak load saturation shortfall, oscillation &amp; scaling stability under surge.</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Live Outcome Banner (Performance + Scalability = 35% OP Rollup) */}
+        <div className="relative z-10 perf-card p-6 space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="perf-inner-tile px-5 py-4 flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Performance (P-Score · 15%)</span>
+                <div className="flex items-baseline gap-1 mt-1">
+                  <span className="text-3xl font-bold font-mono text-[#FB923C]">{compositePScore.toFixed(1)}</span>
+                  <span className="text-xs font-mono text-zinc-500">/100</span>
+                </div>
+              </div>
+              <div className="text-right font-mono">
+                <div className="text-xs font-bold text-[#FB923C]">{performanceOpPts.toFixed(2)} / 15.0%</div>
+                <div className="text-[10px] text-rose-400 mt-0.5">-{totalDeductions.toFixed(2)} pts</div>
               </div>
             </div>
 
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className={`rounded-full border px-3.5 py-1 font-mono text-xs font-semibold ${maturityTier.color}`}>
-                  {maturityTier.label}
-                </span>
-                <span className="font-mono text-xs text-zinc-400">
-                  Total Deducted: <strong className="text-rose-400">-{totalDeductions.toFixed(2)} pts</strong>
-                </span>
+            <div className="perf-inner-tile px-5 py-4 flex items-center justify-between border-sky-500/20">
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Scalability (S-Score · 20%)</span>
+                <div className="flex items-baseline gap-1 mt-1">
+                  <span className="text-3xl font-bold font-mono text-sky-400">{scalabilityCalc.sScore.toFixed(1)}</span>
+                  <span className="text-xs font-mono text-zinc-500">/100</span>
+                </div>
               </div>
-              <p className="text-sm text-zinc-400 max-w-xl leading-relaxed">{maturityTier.summary}</p>
+              <div className="text-right font-mono">
+                <div className="text-xs font-bold text-sky-400">{scalabilityCalc.scalabilityOpPts.toFixed(2)} / 20.0%</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">
+                  {scalabilityCalc.gateApplied ? 'Gate ≤ 50' : `-${scalabilityCalc.totalScaleDeduction.toFixed(2)} pts`}
+                </div>
+              </div>
+            </div>
+
+            <div className="perf-inner-tile px-5 py-4 flex items-center justify-between border-emerald-500/25 bg-emerald-500/[0.04]">
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-emerald-300">Combined OP Score (35%)</span>
+                <div className="flex items-baseline gap-1 mt-1">
+                  <span className="text-3xl font-bold font-mono text-emerald-400">{combinedOpPts.toFixed(2)}</span>
+                  <span className="text-xs font-mono text-zinc-500">/35.0%</span>
+                </div>
+              </div>
+              <div className="text-right font-mono">
+                <div className="text-xs font-bold text-emerald-300">{combinedOpPct.toFixed(1)}% OP</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">P + S Rollup</div>
+              </div>
             </div>
           </div>
 
-          <div className="grid grid-cols-5 gap-3 font-mono text-xs border-t xl:border-t-0 xl:border-l border-white/[0.08] pt-4 xl:pt-0 xl:pl-6 w-full xl:w-auto">
-            <div className="text-center">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Drift</div>
-              <div className="text-sm font-bold text-[#60A5FA] mt-1">-{driftCalc.deductionPts.toFixed(1)}</div>
+          <div className="flex flex-col xl:flex-row items-start xl:items-center justify-between gap-4 border-t border-white/[0.07] pt-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className={`rounded-full border px-3.5 py-1 font-mono text-xs font-semibold ${maturityTier.color}`}>
+                P-Score Tier: {maturityTier.label}
+              </span>
+              <span className="text-xs text-zinc-400">{maturityTier.summary}</span>
             </div>
-            <div className="text-center">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">FanOut</div>
-              <div className="text-sm font-bold text-[#FB923C] mt-1">-{fanOutCalc.deductionPts.toFixed(1)}</div>
-            </div>
-            <div className="text-center">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Thru</div>
-              <div className="text-sm font-bold text-emerald-400 mt-1">-{throughputCalc.deductionPts.toFixed(1)}</div>
-            </div>
-            <div className="text-center">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Res</div>
-              <div className="text-sm font-bold text-violet-400 mt-1">-{resourceCalc.deductionPts.toFixed(1)}</div>
-            </div>
-            <div className="text-center">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">ML</div>
-              <div className="text-sm font-bold text-[#F5C451] mt-1">-{anomalyCalc.deductionPts.toFixed(1)}</div>
+
+            <div className="grid grid-cols-5 gap-3 font-mono text-xs w-full xl:w-auto">
+              <div className="text-center">
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Drift</div>
+                <div className="text-sm font-bold text-[#60A5FA] mt-0.5">-{driftCalc.deductionPts.toFixed(1)}</div>
+              </div>
+              <div className="text-center">
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">FanOut</div>
+                <div className="text-sm font-bold text-[#FB923C] mt-0.5">-{fanOutCalc.deductionPts.toFixed(1)}</div>
+              </div>
+              <div className="text-center">
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Thru</div>
+                <div className="text-sm font-bold text-emerald-400 mt-0.5">-{throughputCalc.deductionPts.toFixed(1)}</div>
+              </div>
+              <div className="text-center">
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Res</div>
+                <div className="text-sm font-bold text-violet-400 mt-0.5">-{resourceCalc.deductionPts.toFixed(1)}</div>
+              </div>
+              <div className="text-center">
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">ML</div>
+                <div className="text-sm font-bold text-[#F5C451] mt-0.5">-{anomalyCalc.deductionPts.toFixed(1)}</div>
+              </div>
             </div>
           </div>
         </div>
       </section>
+      )}
 
       {/* Phase 1: Master 5-Component Formula & Complete OP Assessment Structure (35%) */}
       <div className="perf-card p-6 sm:p-8 space-y-6">
@@ -809,15 +1011,88 @@ export const PerformanceCalculationPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Phase 7: 5x5 Saaty AHP Mathematical Proof */}
+      {/* Phase 7: Scalability Dimension (S-Score · 20% OP) & Combined 35% Rollup */}
+      <div className="perf-card p-6 sm:p-8 space-y-6">
+        <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
+          <div className="flex items-center gap-3">
+            <span className="w-7 h-7 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 flex items-center justify-center text-xs font-bold font-mono">
+              7
+            </span>
+            <h2 className="font-serif-editorial text-xl font-semibold text-zinc-100">
+              Scalability Dimension (S-Score · 20% OP) &amp; Combined 35% OP Rollup
+            </h2>
+          </div>
+          <p className="text-sm text-zinc-400">
+            Evaluates load-growth readiness independently of steady-state performance using three gated penalty signals (7% + 6% + 7% = 20%), then rolls up with P-Score (15%) into the 35% OP dimension.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="perf-inner-tile p-6 space-y-4">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-sky-400 font-mono flex items-center gap-2">
+              <Maximize2 className="h-4 w-4" /> 1. Scalability S-Score &amp; Critical Gate Formula
+            </h4>
+            <div className="rounded-xl bg-[#0B0F17] p-3.5 font-mono text-xs text-zinc-100 border border-white/[0.08] space-y-1.5">
+              <div>S-Score_raw = 100 × (1 − [ 0.35·P_resp + 0.30·P_elast + 0.35·P_stab ])</div>
+              <div>If max(P_resp, P_elast, P_stab) ≥ 0.80  ⇒  S-Score = min(S-Score_raw, 50.0)</div>
+            </div>
+            <div className="space-y-2 text-xs text-zinc-400 leading-relaxed">
+              <div>• <strong className="text-sky-300 font-mono">Scaling Responsiveness (7% OP → 35%):</strong> HPA reaction speed, replica spin-up delay &amp; independent scaling.</div>
+              <div>• <strong className="text-cyan-300 font-mono">Resource Elasticity (6% OP → 30%):</strong> Statelessness, DB-per-service isolation &amp; elastic resource adaptation.</div>
+              <div>• <strong className="text-indigo-300 font-mono">Scaling Stability (7% OP → 35%):</strong> Peak load saturation headroom, surge handling &amp; zero HPA thrashing.</div>
+              <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-3 text-amber-200/90 mt-2">
+                <ShieldCheck className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Critical-Component Gate Rule:</strong> Prevents additive masking — if any single scalability signal hits ≥ 0.80 (severe failure), S-Score is capped at <strong>50.0</strong> (Developing max).
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-sky-500/25 bg-sky-500/[0.05] p-6 space-y-4">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-sky-300 font-mono">
+              2. Scalability Worked Example &amp; 35% OP Rollup
+            </h4>
+            <div className="space-y-2 font-mono text-xs">
+              <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400">
+                <span>S1. Scaling Responsiveness (P = 0.18)</span>
+                <strong className="text-rose-400">35 × 0.18 = −6.30 pts</strong>
+              </div>
+              <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400">
+                <span>S2. Resource Elasticity (P = 0.25)</span>
+                <strong className="text-rose-400">30 × 0.25 = −7.50 pts</strong>
+              </div>
+              <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400">
+                <span>S3. Scaling Stability (P = 0.20)</span>
+                <strong className="text-rose-400">35 × 0.20 = −7.00 pts</strong>
+              </div>
+              <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400">
+                <span>Gate Check (max = 0.25 &lt; 0.80)</span>
+                <strong className="text-emerald-400">Not Triggered (Gate = False)</strong>
+              </div>
+              <div className="flex justify-between border-b border-white/[0.07] pb-2 font-bold text-sky-300">
+                <span>Final S-Score = 100.0 − 20.80</span>
+                <span>79.2 / 100 (→ 15.84 / 20.0%)</span>
+              </div>
+              <div className="rounded-xl bg-[#0B0F17] p-3 border border-white/[0.08] space-y-1 text-[11px]">
+                <div className="text-zinc-400">Combined 35% OP Rollup Formula:</div>
+                <div className="text-zinc-100">OP_Pts = (P-Score÷100)×15 + (S-Score÷100)×20</div>
+                <div className="text-emerald-400 font-bold">8.72 (Perf) + 15.84 (Scale) = 24.56 / 35.0% (70.2% OP)</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 8: 5x5 Saaty AHP Mathematical Proof */}
       <div className="perf-card p-6 sm:p-8 space-y-6">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 flex items-center justify-center text-xs font-bold font-mono">
-              7
+              8
             </span>
             <h2 className="font-serif-editorial text-xl font-semibold text-zinc-100">
-              5×5 Saaty Analytic Hierarchy Process (AHP) Validation
+              Saaty Analytic Hierarchy Process (AHP) Validation (P: 5×5 · S: 3×3)
             </h2>
           </div>
           <p className="text-sm text-zinc-400">
@@ -867,12 +1142,12 @@ export const PerformanceCalculationPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Phase 8: Apdex & Tail Latency */}
+      {/* Phase 9: Apdex & Tail Latency */}
       <div className="perf-card p-6 sm:p-8 space-y-6">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 flex items-center justify-center text-xs font-bold font-mono">
-              8
+              9
             </span>
             <h2 className="font-serif-editorial text-xl font-semibold text-zinc-100">
               Companion UX Metrics: Apdex SLA &amp; Tail Latency Amplification
@@ -906,19 +1181,19 @@ export const PerformanceCalculationPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Phase 9: Complete 5-Component Synthesis Table */}
+      {/* Phase 10: Complete Performance & Scalability (35% OP) Synthesis Table */}
       <div className="perf-card overflow-hidden">
         <div className="border-b border-white/[0.07] px-6 py-6 sm:px-8 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-[#FB923C]/15 border border-[#FB923C]/35 text-[#FB923C] flex items-center justify-center text-xs font-bold font-mono">
-              9
+              10
             </span>
             <h2 className="font-serif-editorial text-xl font-semibold text-zinc-100">
-              Complete 5-Component Synthesis: Sample Service Evaluation Summary
+              Complete OP Synthesis: Performance (15%) + Scalability (20%) = 35%
             </h2>
           </div>
           <p className="text-sm text-zinc-400">
-            End-to-end breakdown of how all 5 performance sub-engines synthesize into the final P-Score and 15% OP contribution for order-service-1.
+            End-to-end breakdown showing how all 5 Performance sub-engines and 3 Scalability sub-components roll up into the 35% Operational Performance score for order-service-1.
           </p>
         </div>
 
@@ -978,9 +1253,42 @@ export const PerformanceCalculationPage: React.FC = () => {
                 </tr>
                 <tr className="bg-[#FB923C]/[0.08] font-bold border-t border-[#FB923C]/25">
                   <td colSpan={4} className="py-4 px-3 text-zinc-100 text-sm">
-                    Final Composite P-Score = round(100.00 − 41.86, 1)  (→ 8.72 / 15.0% OP)
+                    Performance P-Score = round(100.00 − 41.86, 1)  (→ 8.72 / 15.0% OP)
                   </td>
                   <td className="py-4 px-3 text-right text-[#FB923C] font-mono text-base">58.1 / 100</td>
+                </tr>
+                <tr className="border-t border-white/[0.12]">
+                  <td className="py-4 pr-4 font-semibold text-sky-400">S1. Scaling Responsiveness</td>
+                  <td className="py-4 pr-4 text-zinc-400">HPA reaction &amp; replica spin-up lag</td>
+                  <td className="py-4 pr-4 text-zinc-200">P_resp = 0.180</td>
+                  <td className="py-4 pr-4 text-zinc-500">7% / 20% (35.0%)</td>
+                  <td className="py-4 text-right font-bold text-rose-400">−6.30 pts</td>
+                </tr>
+                <tr>
+                  <td className="py-4 pr-4 font-semibold text-cyan-400">S2. Resource Elasticity</td>
+                  <td className="py-4 pr-4 text-zinc-400">Statelessness &amp; elastic resource adaptation</td>
+                  <td className="py-4 pr-4 text-zinc-200">P_elast = 0.250</td>
+                  <td className="py-4 pr-4 text-zinc-500">6% / 20% (30.0%)</td>
+                  <td className="py-4 text-right font-bold text-rose-400">−7.50 pts</td>
+                </tr>
+                <tr>
+                  <td className="py-4 pr-4 font-semibold text-indigo-400">S3. Scaling Stability</td>
+                  <td className="py-4 pr-4 text-zinc-400">Peak load surge capacity &amp; anti-thrashing</td>
+                  <td className="py-4 pr-4 text-zinc-200">P_stab = 0.200</td>
+                  <td className="py-4 pr-4 text-zinc-500">7% / 20% (35.0%)</td>
+                  <td className="py-4 text-right font-bold text-rose-400">−7.00 pts</td>
+                </tr>
+                <tr className="bg-sky-500/[0.08] font-bold border-t border-sky-500/25">
+                  <td colSpan={4} className="py-4 px-3 text-zinc-100 text-sm">
+                    Scalability S-Score = round(100.00 − 20.80, 1)  (Gate = False · → 15.84 / 20.0% OP)
+                  </td>
+                  <td className="py-4 px-3 text-right text-sky-400 font-mono text-base">79.2 / 100</td>
+                </tr>
+                <tr className="bg-emerald-500/[0.1] font-bold border-t border-emerald-500/30">
+                  <td colSpan={4} className="py-4 px-3 text-emerald-200 text-sm">
+                    Combined Operational Performance (OP) Rollup = 8.72 + 15.84
+                  </td>
+                  <td className="py-4 px-3 text-right text-emerald-400 font-mono text-base">24.56 / 35.0% (70.2%)</td>
                 </tr>
               </tbody>
             </table>

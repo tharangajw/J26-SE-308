@@ -38,21 +38,21 @@ export const PERFORMANCE_PIPELINE_STEPS: StepDefinition[] = [
     id: 'drift',
     shortTitle: 'Speed Trends',
     path: '/dimensions/performance/drift',
-    weightBadge: '40%',
+    weightBadge: '4% OP',
     icon: <TrendingUp className="h-3.5 w-3.5" />,
   },
   {
     id: 'fanout',
     shortTitle: 'Service Connections',
     path: '/dimensions/performance/fanout',
-    weightBadge: '40%',
+    weightBadge: '3% OP',
     icon: <GitMerge className="h-3.5 w-3.5" />,
   },
   {
     id: 'anomaly',
     shortTitle: 'Unusual Activity',
     path: '/dimensions/performance/anomaly',
-    weightBadge: '20%',
+    weightBadge: '3% OP',
     icon: <ShieldAlert className="h-3.5 w-3.5" />,
   },
 ];
@@ -248,7 +248,7 @@ export const PerformanceStepFooter: React.FC<PerformanceStepFooterProps> = ({ cu
         ) : (
           <div className="flex items-center gap-2.5 text-xs text-zinc-500">
             <span className="h-2 w-2 rounded-full bg-[#F5C451]" />
-            <span className="font-medium tracking-wide">Performance Dimension · Step 1 of 4</span>
+            <span className="font-medium tracking-wide">Performance &amp; Scalability · Step 1 of 4</span>
           </div>
         )}
       </div>
