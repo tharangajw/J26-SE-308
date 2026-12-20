@@ -7,6 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 
 from app.core import db
 from app.core.config import GITHUB_WEBHOOK_SECRET
+from app.github.checks import ensure_branch_protection
 from app.services.pipeline import run_pipeline
 
 router = APIRouter()
@@ -44,12 +45,14 @@ async def github_webhook(
             for r in payload.get("repositories") or []:
                 db.add_repo(r["full_name"], installation_id)
                 print(f"[webhook] connected repo {r['full_name']}")
+                background_tasks.add_task(ensure_branch_protection, installation_id, r["full_name"])
 
     elif x_github_event == "installation_repositories":
         installation_id = payload["installation"]["id"]
         for r in payload.get("repositories_added") or []:
             db.add_repo(r["full_name"], installation_id)
             print(f"[webhook] connected repo {r['full_name']}")
+            background_tasks.add_task(ensure_branch_protection, installation_id, r["full_name"])
         for r in payload.get("repositories_removed") or []:
             db.deactivate_repo(r["full_name"])
             print(f"[webhook] removed repo {r['full_name']}")
@@ -64,6 +67,11 @@ async def github_webhook(
         from app.services.live_logs import start_webhook_session
         start_webhook_session(pr["number"], full_name, pr["head"]["sha"], payload.get("action", "opened"))
         
+        # Auto-ensure branch protection requires C-Score check (blocks Merge until check passes)
+        background_tasks.add_task(
+            ensure_branch_protection, payload["installation"]["id"], full_name, pr["base"]["ref"]
+        )
+
         # Auto-discover architecture dependencies from repo in background
         from app.phases.phase2 import auto_discover_dependencies
         background_tasks.add_task(

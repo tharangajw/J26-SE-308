@@ -260,7 +260,8 @@ def _extract_routes(service_dir: str) -> list[tuple[str, str]]:
     flask_re = re.compile(r"@\w+\.route\(\s*['\"](/[^'\"]*)['\"](?:[^)]*methods\s*=\s*\[([^\]]+)\])?", re.IGNORECASE)
 
     for root, _, files in os.walk(service_dir):
-        if "node_modules" in root or ".venv" in root:
+        norm_root = root.replace("\\", "/")
+        if any(skip in norm_root for skip in ("node_modules", ".venv", "/test/", "/tests/", "/__tests__/")):
             continue
         for fname in files:
             if fname.endswith((".js", ".ts", ".py")):
@@ -307,7 +308,8 @@ def _probe_extracted_service(service_dir: str, service: str, downstream_services
     )
 
     for root, _, files in os.walk(service_dir):
-        if "node_modules" in root or ".venv" in root:
+        norm_root = root.replace("\\", "/")
+        if any(skip in norm_root for skip in ("node_modules", ".venv", "/test/", "/tests/", "/__tests__/")):
             continue
         for fname in files:
             if fname.endswith((".js", ".ts", ".py", ".go", ".java")):

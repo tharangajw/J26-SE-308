@@ -46,6 +46,82 @@ def post_pr_comment(installation_id, full_name, pr_number, body):
     r.raise_for_status()
 
 
+def ensure_branch_protection(installation_id, full_name, branch=None, check_name="C-Score") -> bool:
+    """Automatically require the C-Score check on the repo's default branch so GitHub
+    disables the Merge button while checks are in_progress or failed.
+    Requires the GitHub App to have 'Administration: Read & Write' permission.
+    """
+    try:
+        headers = _headers(installation_id)
+        if not branch:
+            repo_resp = requests.get(f"{API}/repos/{full_name}", headers=headers, timeout=20)
+            if repo_resp.status_code != 200:
+                print(f"[protection] Could not fetch default branch for {full_name} ({repo_resp.status_code})")
+                return False
+            branch = repo_resp.json().get("default_branch", "main")
+
+        prot_url = f"{API}/repos/{full_name}/branches/{branch}/protection"
+        existing = requests.get(prot_url, headers=headers, timeout=20)
+
+        if existing.status_code == 200:
+            data = existing.json()
+            rsc = data.get("required_status_checks") or {}
+            contexts = list(rsc.get("contexts") or [])
+            for chk in rsc.get("checks") or []:
+                ctx = chk.get("context")
+                if ctx and ctx not in contexts:
+                    contexts.append(ctx)
+
+            admins_enforced = (data.get("enforce_admins") or {}).get("enabled", False)
+            if check_name in contexts and admins_enforced:
+                return True
+
+            if check_name not in contexts:
+                contexts.append(check_name)
+
+            patch_resp = requests.patch(
+                f"{prot_url}/required_status_checks",
+                headers=headers,
+                json={"strict": rsc.get("strict", False), "contexts": contexts},
+                timeout=20,
+            )
+            if not admins_enforced:
+                requests.post(f"{prot_url}/enforce_admins", headers=headers, timeout=20)
+            if patch_resp.status_code in (200, 201):
+                print(f"[protection] Updated branch protection on {full_name}:{branch} to require '{check_name}'")
+                return True
+            print(f"[protection] Failed updating branch protection on {full_name}:{branch} ({patch_resp.status_code})")
+            return False
+
+        if existing.status_code == 404:
+            put_resp = requests.put(
+                prot_url,
+                headers=headers,
+                json={
+                    "required_status_checks": {"strict": False, "contexts": [check_name]},
+                    "enforce_admins": True,
+                    "required_pull_request_reviews": None,
+                    "restrictions": None,
+                },
+                timeout=20,
+            )
+            if put_resp.status_code in (200, 201):
+                print(f"[protection] Enabled branch protection on {full_name}:{branch} requiring '{check_name}'")
+                return True
+            print(f"[protection] Could not enable branch protection on {full_name}:{branch} ({put_resp.status_code}): {put_resp.text}")
+            return False
+
+        if existing.status_code == 403:
+            print(f"[protection] 403 Forbidden on {full_name}:{branch} — grant 'Administration: Read & Write' to the GitHub App.")
+            return False
+
+        print(f"[protection] Unexpected status {existing.status_code} checking protection on {full_name}:{branch}")
+        return False
+    except Exception as e:
+        print(f"[protection] Error ensuring branch protection on {full_name}: {e}")
+        return False
+
+
 def build_report(service, result, p1, p2):
     """Markdown text for the check summary / PR comment."""
     icon = "🔴 HIGH RISK" if result["decision"] == "HIGH_RISK" else "🟢 LOW RISK"

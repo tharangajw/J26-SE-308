@@ -29,12 +29,10 @@ def predict_cscore(features: dict) -> dict:
     model_row = [f[name] for name in MODEL_FEATURES]
     probability = float(_model.predict_proba(_scale(model_row))[0][1])  # prob. of high risk
     
-    # --- Hybrid Governance: Phase 1 Soft Advisory vs Phase 2 Hard Guardrail ---
-    # Phase 1 Coupling Index (> 0.50) acts as an architectural advisory warning;
-    # the XGBoost model evaluates coupling in context with all 10 features without forced abort.
-    c_freq = features.get("commit_freq", 0)
-    c_deploy = features.get("co_deploy_rate", 0)
-    coupling_index = round(0.5 * min(c_freq / 24, 1.0) + 0.5 * c_deploy, 3)
+    # --- Phase 1 Soft Advisory ---
+    c_freq = features.get("commit_freq", 0) or 0
+    c_deploy = features.get("co_deploy_rate", 0) or 0
+    coupling_index = round(c_deploy, 3) if c_freq >= 5 else 0.0
     coupling_warning = coupling_index > 0.5
         
     # --- Hard Guardrail: Phase 2 Blast Radius Constraint ---

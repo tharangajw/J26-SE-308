@@ -5,7 +5,7 @@ import traceback
 from app.core import db
 from app.github.checks import build_report, complete_check, create_check, post_pr_comment
 from app.services.live_logs import add_log, finish_webhook_session, set_result
-from app.phases.phase1 import get_phase1_features, get_pr_services
+from app.phases.phase1 import get_phase1_features, get_pr_service_changes, get_pr_services
 from app.phases.phase2 import get_phase2_features
 from app.phases.phase3 import run_ephemeral_pr_sandbox
 from app.ml.scorer import predict_cscore
@@ -14,7 +14,7 @@ PHASE3_KEYS = ["max_call_depth", "sync_call_count", "cpu_spike_pct",
                "mem_spike_pct", "error_rate_pct", "pod_restarts"]
 
 
-def analyze_service(repo, full_name, installation_id, pr_number, service, base_branch, head_sha):
+def analyze_service(repo, full_name, installation_id, pr_number, service, base_branch, head_sha, is_functional=True):
     p1 = get_phase1_features(installation_id, full_name, service)
     add_log(
         "phase1",
@@ -30,8 +30,16 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
     )
 
     # Phase 3: Only spin up ephemeral canary sandbox when Phase 2 Hard Guardrail passes
+    # and the PR actually modifies executable code (not comment/docs-only edits).
     canary_meta = None
-    if p2["blast_radius"] == 0:
+    if not is_functional and p2["blast_radius"] == 0:
+        add_log(
+            "phase3",
+            f"[phase3] {service}: comment/docs-only change detected — skipping runtime code probe",
+            level="info",
+        )
+        p3 = {}
+    elif p2["blast_radius"] == 0:
         canary_meta = run_ephemeral_pr_sandbox(
             installation_id=installation_id,
             full_name=full_name,
@@ -83,7 +91,8 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
     check_id = create_check(inst, full_name, head_sha)
 
     try:
-        services = get_pr_services(inst, full_name, pr_number)
+        service_changes = get_pr_service_changes(inst, full_name, pr_number)
+        services = list(service_changes.keys())
         if not services:
             add_log("phase1", "[phase1] No microservice folder changes detected in PR.", level="info")
             add_log("phase2", "[phase2] No microservice folder changes detected in PR.", level="info")
@@ -98,7 +107,10 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
         # Analyse each changed service, report the riskiest one
         analysed = []
         for service in services:
-            result, p1, p2 = analyze_service(repo, full_name, inst, pr_number, service, base_branch, head_sha)
+            result, p1, p2 = analyze_service(
+                repo, full_name, inst, pr_number, service, base_branch, head_sha,
+                is_functional=service_changes[service],
+            )
             db.save_run(repo["id"], pr_number, head_sha, service, result)
             analysed.append((service, result, p1, p2))
             verdict_msg = f"[pipeline] {service}: C-Score={result['cscore']} -> {result['decision']}"

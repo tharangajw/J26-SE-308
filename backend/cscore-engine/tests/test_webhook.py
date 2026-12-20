@@ -38,3 +38,35 @@ def test_accepts_installation_event():
     assert r.status_code == 200
     from app.core import db
     assert db.get_repo("tharangajw/demo")["installation_id"] == 99
+
+
+def test_ensure_branch_protection_creates_rule_on_404(monkeypatch):
+    from app.github import checks
+
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = ""
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, headers=None, timeout=20):
+        calls.append(("GET", url))
+        return FakeResp(404)
+
+    def fake_put(url, headers=None, json=None, timeout=20):
+        calls.append(("PUT", url, json))
+        return FakeResp(200, json)
+
+    monkeypatch.setattr(checks, "_headers", lambda inst: {"Authorization": "token x"})
+    monkeypatch.setattr(checks.requests, "get", fake_get)
+    monkeypatch.setattr(checks.requests, "put", fake_put)
+
+    assert checks.ensure_branch_protection(1, "owner/repo", branch="main") is True
+    assert calls[1][0] == "PUT"
+    assert calls[1][2]["required_status_checks"]["contexts"] == ["C-Score"]
+    assert calls[1][2]["enforce_admins"] is True
