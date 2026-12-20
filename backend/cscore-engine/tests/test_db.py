@@ -27,3 +27,15 @@ def test_db_flow():
     result = {"features": {"commit_freq": 1}, "blast_radius": 6, "cscore": 72.5, "decision": "HIGH_RISK"}
     db.save_run(repo["id"], 7, "abc", "book-service", result)
     assert db.get_runs(repo["id"])[0]["decision"] == "HIGH_RISK"
+
+    # Repo switching: deactivating old repo hides its runs from active dashboards
+    repo_b = db.add_repo("client/new-shop", installation_id=456)
+    db.save_run(repo_b["id"], 1, "def", "payment-service", {"features": {"commit_freq": 2}, "blast_radius": 0, "cscore": 8.0, "decision": "LOW_RISK"})
+    db.deactivate_repo("client/shop")
+    active_runs = db.get_runs()
+    assert len(active_runs) == 1
+    assert active_runs[0]["service_name"] == "payment-service"
+
+    # Reconnecting old repo starts completely fresh (no stale data)
+    reconnected = db.add_repo("client/shop", installation_id=123)
+    assert db.get_runs(reconnected["id"]) == []

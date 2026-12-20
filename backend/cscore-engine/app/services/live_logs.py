@@ -12,6 +12,7 @@ _STATE = {
     "status": "idle",  # "running" | "completed" | "idle"
     "phase1": [],
     "phase2": [],
+    "phase3": [],
     "result": None,
 }
 
@@ -37,8 +38,8 @@ def start_webhook_session(pr_number: int, repo: str, sha: str, action: str = "op
 
 
 def add_log(phase: str, message: str, level: str = "info"):
-    """Add an essential log line to 'phase1' or 'phase2' in memory."""
-    if phase not in ("phase1", "phase2"):
+    """Add an essential log line to 'phase1', 'phase2', or 'phase3' in memory."""
+    if phase not in ("phase1", "phase2", "phase3"):
         return
     entry = {
         "time": _now(),
@@ -81,9 +82,10 @@ def get_live_logs(phase: str) -> dict:
 
 
 def clear_live_logs(phase: str = None):
-    if phase in ("phase1", "phase2"):
+    if phase in ("phase1", "phase2", "phase3"):
         _STATE[phase] = []
     else:
         _STATE["phase1"] = []
         _STATE["phase2"] = []
+        _STATE["phase3"] = []
         _STATE["status"] = "idle"

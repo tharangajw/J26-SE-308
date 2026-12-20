@@ -106,11 +106,12 @@ export const Sidebar: React.FC = () => {
   return (
     <aside className="w-64 h-screen border-r border-border bg-background flex flex-col fixed left-0 top-0">
       <div className="p-4 border-b border-border/50">
-        <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded bg-text-primary flex items-center justify-center">
-            <Network className="w-4 h-4 text-background" />
-          </div>
-          <span className="font-semibold text-sm tracking-wide">ArchMaturity</span>
+        <div className="flex items-center">
+          <img
+            src="/logo.png"
+            alt="Meshora"
+            className="h-12 w-auto max-w-full object-contain"
+          />
         </div>
       </div>
       

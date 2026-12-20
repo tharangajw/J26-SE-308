@@ -42,3 +42,20 @@ def gh_get(installation_id, path, params=None):
     r = requests.get(f"{API}{path}", headers=headers, params=params, timeout=30)
     r.raise_for_status()
     return r.json()
+
+
+def get_all_installed_repos() -> list[dict]:
+    """Query GitHub API for the exact set of repositories currently accessible to this GitHub App."""
+    headers = {"Authorization": f"Bearer {_app_jwt()}", "Accept": "application/vnd.github+json"}
+    r = requests.get(f"{API}/app/installations", headers=headers, timeout=20)
+    r.raise_for_status()
+    installed = []
+    for inst in r.json():
+        inst_id = inst["id"]
+        token = get_installation_token(inst_id)
+        inst_headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
+        rr = requests.get(f"{API}/installation/repositories", headers=inst_headers, params={"per_page": 100}, timeout=20)
+        rr.raise_for_status()
+        for repo in rr.json().get("repositories", []):
+            installed.append({"full_name": repo["full_name"], "installation_id": inst_id})
+    return installed
