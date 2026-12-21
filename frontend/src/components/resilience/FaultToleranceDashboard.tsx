@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
+import * as XLSX from 'xlsx';
 import { 
   Shield, Zap, Activity, RotateCcw, Server,
   Database, TrendingUp, RefreshCw,
-  Sparkles, X, Brain, Trash2, History,
+  Sparkles, X, Brain, Trash2, History, Download,
   Radio
 } from 'lucide-react';
 import {
@@ -655,6 +656,108 @@ export const FaultToleranceDashboard: React.FC<FaultToleranceDashboardProps> = (
     }
   };
 
+  const downloadRScoreSummary = () => {
+    const sortedHistory = [...history].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    const latestRecord = sortedHistory[0] ?? null;
+    const exportedHistory = sortedHistory.slice(0, 500);
+    const summaryRows: Array<Array<string | number>> = [
+      ['R-SCORE  |  RESILIENCE SUMMARY REPORT'],
+      ['Generated', new Date().toLocaleString()],
+      [],
+      ['CURRENT RESILIENCE SCORE', metrics.score, 'OUT OF 100'],
+      ['Maturity level', metrics.maturity],
+      ['History records included', `${exportedHistory.length} out of ${history.length} records`],
+      [],
+      ['CURRENT METRICS', 'MEASURED VALUE', 'TARGET'],
+      ['Availability', metrics.availability, '≥ 99%'],
+      ['CPU usage', metrics.cpu, '< 70%'],
+      ['Memory usage', metrics.memory, '< 75%'],
+      ['Error rate', metrics.errorRate, '< 1%'],
+      ['Restarts', metrics.restarts, '< 2'],
+      ['Mean time to recovery', metrics.mttr, '≤ 15 seconds'],
+      ['Latency', metrics.latency, '< 50 ms'],
+      ['Failover success', metrics.failoverSuccess, '100%'],
+      [],
+      ['LATEST SAVED R-SCORE RECORD'],
+      ...(latestRecord ? [
+        ['Recorded at', new Date(latestRecord.timestamp).toLocaleString()],
+        ['R-Score', latestRecord.score],
+        ['Availability (%)', latestRecord.availability],
+        ['CPU (%)', latestRecord.cpu],
+        ['Memory (%)', latestRecord.memory],
+        ['Error rate (%)', latestRecord.errorRate],
+        ['Latency (ms)', latestRecord.latency]
+      ] : [['No saved history record available']]),
+      [],
+      ['Report note', `History sheet contains the ${exportedHistory.length} latest records, sorted newest first, out of ${history.length} total records.`]
+    ];
+    const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
+    summarySheet['!cols'] = [{ wch: 38 }, { wch: 24 }, { wch: 20 }];
+    summarySheet['!rows'] = [{ hpt: 30 }];
+    summarySheet['!merges'] = [
+      XLSX.utils.decode_range('A1:C1'),
+      XLSX.utils.decode_range('A4:C4'),
+      XLSX.utils.decode_range('A7:C7'),
+      XLSX.utils.decode_range('A17:C17'),
+      XLSX.utils.decode_range(`A${summaryRows.length}:C${summaryRows.length}`)
+    ];
+    summarySheet['!autofilter'] = { ref: 'A7:C15' };
+
+    const historyRows: Array<Array<string | number>> = [
+      ['R-SCORE HISTORY  |  NEWEST RECORDS FIRST'],
+      [`Showing ${exportedHistory.length} out of ${history.length} records`],
+      [],
+      ['Timestamp', 'R-Score', 'Availability (%)', 'CPU (%)', 'Memory (%)', 'Error rate (%)', 'Latency (ms)'],
+      ...exportedHistory.map(point => [point.timestamp, point.score, point.availability, point.cpu, point.memory, point.errorRate, point.latency])
+    ];
+    const historySheet = XLSX.utils.aoa_to_sheet(historyRows);
+    historySheet['!cols'] = [
+      { wch: 28 }, { wch: 12 }, { wch: 19 }, { wch: 12 }, { wch: 14 }, { wch: 16 }, { wch: 14 }
+    ];
+    historySheet['!merges'] = [
+      XLSX.utils.decode_range('A1:G1'),
+      XLSX.utils.decode_range('A2:G2')
+    ];
+    if (exportedHistory.length > 0) {
+      historySheet['!autofilter'] = { ref: `A4:G${4 + exportedHistory.length}` };
+    }
+
+    const styleCell = (sheet: XLSX.WorkSheet, address: string, style: Record<string, unknown>) => {
+      if (sheet[address]) sheet[address].s = style;
+    };
+    const titleStyle = { font: { bold: true, color: { rgb: 'FFFFFF' }, sz: 16 }, fill: { fgColor: { rgb: '14243A' } }, alignment: { vertical: 'center' } };
+    const sectionStyle = { font: { bold: true, color: { rgb: 'FFFFFF' } }, fill: { fgColor: { rgb: '2563EB' } } };
+    const headerStyle = { font: { bold: true, color: { rgb: 'FFFFFF' } }, fill: { fgColor: { rgb: '334155' } }, alignment: { vertical: 'center', wrapText: true } };
+    const labelStyle = { font: { bold: true, color: { rgb: '1E293B' } } };
+    styleCell(summarySheet, 'A1', titleStyle);
+    styleCell(summarySheet, 'A4', { ...titleStyle, font: { ...titleStyle.font, sz: 14 } });
+    for (const address of ['A8', 'A18']) styleCell(summarySheet, address, sectionStyle);
+    for (const address of ['A8', 'B8', 'C8']) styleCell(summarySheet, address, headerStyle);
+    for (let row = 9; row <= 16; row += 1) styleCell(summarySheet, `A${row}`, labelStyle);
+    for (let row = 19; row <= summaryRows.length; row += 1) styleCell(summarySheet, `A${row}`, labelStyle);
+    if (latestRecord) {
+      const latestScoreColor = latestRecord.score >= 87.5 ? '16A34A' : latestRecord.score >= 50 ? 'D97706' : 'DC2626';
+      styleCell(summarySheet, 'B20', { font: { bold: true, color: { rgb: 'FFFFFF' }, sz: 14 }, fill: { fgColor: { rgb: latestScoreColor } }, alignment: { horizontal: 'center' } });
+    }
+    styleCell(historySheet, 'A1', titleStyle);
+    styleCell(historySheet, 'A2', { font: { bold: true, color: { rgb: '1D4ED8' } } });
+    for (const address of ['A4', 'B4', 'C4', 'D4', 'E4', 'F4', 'G4']) styleCell(historySheet, address, headerStyle);
+    exportedHistory.forEach((point, index) => {
+      const row = index + 5;
+      const scoreColor = point.score >= 87.5 ? '16A34A' : point.score >= 50 ? 'D97706' : 'DC2626';
+      styleCell(historySheet, `B${row}`, {
+        font: { bold: true, color: { rgb: 'FFFFFF' } },
+        fill: { fgColor: { rgb: scoreColor } },
+        alignment: { horizontal: 'center' }
+      });
+    });
+
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, summarySheet, 'Summary');
+    XLSX.utils.book_append_sheet(workbook, historySheet, 'R-Score History');
+    XLSX.writeFile(workbook, `r-score-summary-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  };
+
   const getScoreColor = (score: number) => {
     if (score >= 87.5) return 'color-success';
     if (score >= 50) return 'color-warning';
@@ -711,6 +814,15 @@ export const FaultToleranceDashboard: React.FC<FaultToleranceDashboardProps> = (
             title={autoRefresh ? "Pause stream" : "Resume stream"}
           >
             <RefreshCw size={16} className={autoRefresh ? 'spinning' : ''} />
+          </button>
+
+          <button
+            className="btn-ai-recommend"
+            onClick={downloadRScoreSummary}
+            title="Download the current R-Score and history as a CSV summary report"
+          >
+            <Download size={16} />
+            <span>R-Score Report</span>
           </button>
 
           <button
