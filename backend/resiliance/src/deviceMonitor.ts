@@ -129,6 +129,7 @@ export class DeviceMonitor {
       this.isCpuSamplingInProgress = true;
       try {
         const cmd = 'typeperf "\\Processor Information(_Total)\\% Processor Utility" -sc 1';
+        //Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 5 this should be the correct task manager command 
         const { stdout } = await execAsync(cmd, { timeout: 2500 });
         if (stdout) {
           const lines = stdout.trim().split(/\r?\n/).filter(l => l.trim().length > 0);

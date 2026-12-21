@@ -8,6 +8,8 @@ export const ScoreBreakdown: React.FC = () => {
   const { oScore, telemetry } = useTelemetry();
   const [livePerfScore, setLivePerfScore] = useState<number | null>(null);
   const [livePerfLevel, setLivePerfLevel] = useState<string | null>(null);
+  const [liveFaultScore, setLiveFaultScore] = useState<number | null>(null);
+  const [liveFaultLevel, setLiveFaultLevel] = useState<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -37,6 +39,35 @@ export const ScoreBreakdown: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    let mounted = true;
+    let requestInFlight = false;
+    const fetchLiveFaultTolerance = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const res = await fetch('http://localhost:3010/api/resilience/score');
+        if (!res.ok) return;
+        const data = await res.json();
+        const score = data?.metrics?.score;
+        if (mounted && typeof score === 'number' && Number.isFinite(score)) {
+          setLiveFaultScore(Number(score.toFixed(1)));
+          setLiveFaultLevel(data.metrics.maturity || (score >= 87.5 ? 'Optimized' : score >= 75 ? 'Mature' : score >= 50 ? 'Developing' : 'Initial'));
+        }
+      } catch {
+        // Keep the assessment score visible if the resilience service is unavailable.
+      } finally {
+        requestInFlight = false;
+      }
+    };
+    fetchLiveFaultTolerance();
+    const timer = setInterval(fetchLiveFaultTolerance, 5000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, []);
+
   const dims = Object.values(mockAssessmentData.dimensions).map((d) => {
     if (d.id === 'observability' && telemetry) {
       return { ...d, score: Number(oScore.toFixed(1)), level: oScore >= 80 ? 'Proactive' : oScore >= 50 ? 'Intermediate' : 'Reactive' };
@@ -47,6 +78,9 @@ export const ScoreBreakdown: React.FC = () => {
         score: livePerfScore,
         level: livePerfLevel || d.level
       };
+    }
+    if (d.id === 'faultTolerance' && liveFaultScore !== null) {
+      return { ...d, score: liveFaultScore, level: liveFaultLevel || d.level };
     }
     return d;
   });
@@ -86,6 +120,9 @@ export const ScoreBreakdown: React.FC = () => {
                   )}
                   {dim.id === 'observability' && telemetry && (
                     <span className="rounded bg-brand-obs/15 border border-brand-obs/30 px-1.5 py-0.2 font-mono text-[9px] text-brand-obs">REALTIME</span>
+                  )}
+                  {dim.id === 'faultTolerance' && liveFaultScore !== null && (
+                    <span className="rounded bg-brand-fault/15 border border-brand-fault/30 px-1.5 py-0.2 font-mono text-[9px] text-brand-fault">LIVE R-SCORE</span>
                   )}
                 </div>
                 <div className="flex items-center gap-3">
