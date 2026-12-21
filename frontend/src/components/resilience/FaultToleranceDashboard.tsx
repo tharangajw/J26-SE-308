@@ -178,7 +178,7 @@ export const FaultToleranceDashboard: React.FC<FaultToleranceDashboardProps> = (
       }
     };
     checkBackend();
-    const interval = setInterval(checkBackend, 5000);
+    const interval = setInterval(checkBackend, 5 * 60 * 1000);
     return () => clearInterval(interval);
   }, []);
 
