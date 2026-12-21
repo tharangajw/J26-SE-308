@@ -7,13 +7,14 @@ from app.github.checks import build_report, complete_check, create_check, post_p
 from app.services.live_logs import add_log, finish_webhook_session, set_result
 from app.phases.phase1 import get_phase1_features, get_pr_services
 from app.phases.phase2 import get_phase2_features
+from app.phases.phase3 import run_ephemeral_pr_sandbox
 from app.ml.scorer import predict_cscore
 
 PHASE3_KEYS = ["max_call_depth", "sync_call_count", "cpu_spike_pct",
                "mem_spike_pct", "error_rate_pct", "pod_restarts"]
 
 
-def analyze_service(repo, full_name, installation_id, service, base_branch, head_sha):
+def analyze_service(repo, full_name, installation_id, pr_number, service, base_branch, head_sha):
     p1 = get_phase1_features(installation_id, full_name, service)
     add_log(
         "phase1",
@@ -28,7 +29,21 @@ def analyze_service(repo, full_name, installation_id, service, base_branch, head
         level="warn" if p2["blast_radius"] > 0 else "info",
     )
 
-    p3 = db.get_latest_telemetry(repo["id"], service)  # {} if no telemetry yet -> 0
+    # Phase 3: Only spin up ephemeral canary sandbox when Phase 2 Hard Guardrail passes
+    canary_meta = None
+    if p2["blast_radius"] == 0:
+        canary_meta = run_ephemeral_pr_sandbox(
+            installation_id=installation_id,
+            full_name=full_name,
+            repo_id=repo["id"],
+            pr_number=pr_number,
+            head_sha=head_sha,
+            service=service,
+            downstream_services=p2.get("downstream_services", []),
+        )
+        p3 = canary_meta["features"]
+    else:
+        p3 = db.get_latest_telemetry(repo["id"], service)
 
     features = {
         "commit_freq": p1["commit_freq"],
@@ -41,6 +56,20 @@ def analyze_service(repo, full_name, installation_id, service, base_branch, head
 
     result = predict_cscore(features)
     result["blast_radius"] = p2["blast_radius"]
+
+    if canary_meta:
+        db.save_canary_run(
+            repo_id=repo["id"],
+            service_name=service,
+            features=canary_meta["features"],
+            pr_number=pr_number,
+            sandbox_id=canary_meta["sandbox_id"],
+            trace_spans=canary_meta["normalized_spans"],
+            prometheus_metrics=canary_meta["prometheus_metrics"],
+            cscore=result["cscore"],
+            decision=result["decision"],
+        )
+
     return result, p1, p2
 
 
@@ -69,7 +98,7 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
         # Analyse each changed service, report the riskiest one
         analysed = []
         for service in services:
-            result, p1, p2 = analyze_service(repo, full_name, inst, service, base_branch, head_sha)
+            result, p1, p2 = analyze_service(repo, full_name, inst, pr_number, service, base_branch, head_sha)
             db.save_run(repo["id"], pr_number, head_sha, service, result)
             analysed.append((service, result, p1, p2))
             verdict_msg = f"[pipeline] {service}: C-Score={result['cscore']} -> {result['decision']}"
