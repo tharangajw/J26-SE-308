@@ -37,6 +37,8 @@ def _get_json(
     headers: dict[str, str] | None = None,
     verify: str | bool | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
+    # Keep HTTP and JSON failures separate so callers can report a useful
+    # source-health error without leaking request details.
     try:
         options = backend_request_options(base_url)
         if headers is not None:
@@ -85,10 +87,14 @@ def _add_service(
     namespace: str | None = None,
     details: dict[str, Any] | None = None,
 ) -> None:
+    # The same service may be reported by several sources, so merge metadata
+    # under a namespace-aware key and retain each source's identity.
     normalized_name = name.strip()
     if not normalized_name:
         return
     key = (namespace, normalized_name)
+    # Discovery runs in parallel, so all mutation of the shared service map
+    # must happen inside this lock.
     with _service_lock:
         service = services.setdefault(
             key,
@@ -107,6 +113,8 @@ def _add_service(
                     for p in service["ports"]
                 }
                 merged = list(service["ports"])
+                # Port signatures prevent duplicate entries when sources report
+                # the same port with different metadata.
                 for p in details["ports"]:
                     sig = (p.get("port"), p.get("protocol"), p.get("name"))
                     if sig not in existing:
@@ -129,6 +137,8 @@ def _discover_prometheus(
     targets = payload.get("data", {}).get("activeTargets", [])
     discovered: set[str] = set()
     for target in targets if isinstance(targets, list) else []:
+        # Prefer explicit service labels, then fall back to conventional
+        # application/job labels used by common Prometheus configurations.
         labels = target.get("labels") or target.get("discoveredLabels") or {}
         name = next(
             (
@@ -172,6 +182,8 @@ def _discover_prometheus(
                 except ValueError:
                     port_num = None
             if port_num is None:
+                # Some exporters omit scrapeUrl; instance labels commonly carry
+                # the target port as host:port.
                 instance = str(labels.get("instance") or "").strip()
                 if ":" in instance:
                     port_part = instance.rsplit(":", 1)[1]
@@ -217,6 +229,8 @@ def _discover_loki() -> dict[str, Any]:
 
 
 def _kubernetes_config() -> tuple[str | None, dict[str, str], str | bool, str | None]:
+    # In-cluster environment variables are the fallback for an explicit URL,
+    # which makes the engine usable without a Kubernetes-specific config file.
     url = os.getenv("KUBERNETES_URL", "").strip()
     if not url and os.getenv("KUBERNETES_SERVICE_HOST"):
         host = os.environ["KUBERNETES_SERVICE_HOST"]
@@ -247,6 +261,8 @@ def _kubernetes_list(
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     items: list[dict[str, Any]] = []
     continuation: str | None = None
+    # Kubernetes APIs paginate large resource lists via metadata.continue.
+    # Bound the loop to avoid an unbounded discovery request sequence.
     for _ in range(20):
         params = {"limit": "500"}
         if continuation:
@@ -295,6 +311,8 @@ def _discover_kubernetes(
         base_url, deployment_path, headers, verify
     )
     workloads = []
+    # Deployment replicas are returned separately from Services because the
+    # API exposes workload health under a different resource endpoint.
     for deployment in deployments or []:
         metadata = deployment.get("metadata") or {}
         spec = deployment.get("spec") or {}
@@ -348,6 +366,8 @@ def _discover_kubernetes(
 def discover_services() -> dict[str, Any]:
     """Return discovered services and source health without exposing credentials."""
     services: dict[tuple[str | None, str], dict[str, Any]] = {}
+    # Each telemetry source has independent availability; query all sources
+    # concurrently so one slow endpoint does not block the others.
     with ThreadPoolExecutor(max_workers=4) as executor:
         prometheus_future = executor.submit(_discover_prometheus, services)
         loki_future = executor.submit(_discover_loki)
@@ -360,6 +380,8 @@ def discover_services() -> dict[str, Any]:
             "kubernetes": kubernetes_future.result(),
         }
     workloads = sources["kubernetes"].pop("workloads", [])
+    # Move Kubernetes-only workload fields out of source health so the
+    # response has separate services, workloads, and sources sections.
     sources["kubernetes"]["workloadsError"] = sources["kubernetes"].pop(
         "workloadsError", None
     )
