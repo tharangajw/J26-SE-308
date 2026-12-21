@@ -25,6 +25,7 @@ def init_db():
             full_name TEXT UNIQUE NOT NULL,      -- e.g. "client/order-service"
             installation_id INTEGER,             -- GitHub App installation
             api_key TEXT,                        -- for telemetry ingestion
+            is_active INTEGER DEFAULT 1,         -- 1 = currently installed/active, 0 = removed
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -70,9 +71,29 @@ def init_db():
             decision TEXT,                       -- LOW_RISK / HIGH_RISK
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+
+        -- Phase 3: Ephemeral Canary Sandbox runs & aggregated OTel/Prometheus snapshots
+        CREATE TABLE IF NOT EXISTS canary_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id INTEGER NOT NULL,
+            pr_number INTEGER,
+            service_name TEXT NOT NULL,
+            sandbox_id TEXT,
+            trace_spans TEXT,                    -- JSON list of trace spans
+            prometheus_metrics TEXT,             -- JSON dict of Prometheus/K8s metrics
+            features TEXT,                       -- JSON of 6 Phase 3 numeric features
+            cscore REAL,
+            decision TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         """
     )
     conn.commit()
+    # Safe migration for existing databases missing is_active column
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(repos)").fetchall()]
+    if "is_active" not in cols:
+        conn.execute("ALTER TABLE repos ADD COLUMN is_active INTEGER DEFAULT 1")
+        conn.commit()
     conn.close()
 
 
@@ -80,13 +101,74 @@ def init_db():
 def add_repo(full_name, installation_id=None):
     conn = get_conn()
     conn.execute(
-        "INSERT OR IGNORE INTO repos (full_name, installation_id) VALUES (?, ?)",
+        """INSERT INTO repos (full_name, installation_id, is_active) VALUES (?, ?, 1)
+           ON CONFLICT(full_name) DO UPDATE SET
+             installation_id = COALESCE(excluded.installation_id, repos.installation_id),
+             is_active = 1""",
         (full_name, installation_id),
     )
     conn.commit()
     row = conn.execute("SELECT * FROM repos WHERE full_name=?", (full_name,)).fetchone()
     conn.close()
     return dict(row)
+
+
+def _purge_repo_records(conn, repo_ids: list[int]):
+    """Delete historical runs, telemetry, deploy events, and dependencies for removed repos."""
+    if not repo_ids:
+        return
+    placeholders = ",".join("?" for _ in repo_ids)
+    for table in ("feature_runs", "canary_runs", "telemetry", "deploy_events", "service_registry"):
+        conn.execute(f"DELETE FROM {table} WHERE repo_id IN ({placeholders})", repo_ids)
+
+
+def deactivate_repo(full_name):
+    """Mark a repository inactive and purge its historical data when removed from GitHub App."""
+    conn = get_conn()
+    rows = conn.execute("SELECT id FROM repos WHERE full_name=?", (full_name,)).fetchall()
+    _purge_repo_records(conn, [r["id"] for r in rows])
+    conn.execute("UPDATE repos SET is_active=0 WHERE full_name=?", (full_name,))
+    conn.commit()
+    conn.close()
+
+
+def deactivate_installation(installation_id):
+    """Mark all repositories for an uninstalled GitHub App installation inactive and purge their data."""
+    conn = get_conn()
+    rows = conn.execute("SELECT id FROM repos WHERE installation_id=?", (installation_id,)).fetchall()
+    _purge_repo_records(conn, [r["id"] for r in rows])
+    conn.execute("UPDATE repos SET is_active=0 WHERE installation_id=?", (installation_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_active_repos():
+    """Return currently connected/active repositories (newest first)."""
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM repos WHERE is_active=1 ORDER BY id DESC").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def sync_active_repos(installed_repos: list[dict]):
+    """Reconcile local DB active flags with GitHub's live installed repositories list."""
+    active_names = {r["full_name"] for r in installed_repos}
+    conn = get_conn()
+    all_rows = conn.execute("SELECT id, full_name FROM repos").fetchall()
+    removed_ids = [r["id"] for r in all_rows if r["full_name"] not in active_names]
+    _purge_repo_records(conn, removed_ids)
+    conn.execute("UPDATE repos SET is_active=0")
+    for r in installed_repos:
+        conn.execute(
+            """INSERT INTO repos (full_name, installation_id, is_active) VALUES (?, ?, 1)
+               ON CONFLICT(full_name) DO UPDATE SET
+                 installation_id = COALESCE(excluded.installation_id, repos.installation_id),
+                 is_active = 1""",
+            (r["full_name"], r["installation_id"]),
+        )
+    conn.commit()
+    conn.close()
+    return active_names
 
 
 def get_repo(full_name):
@@ -187,6 +269,59 @@ def get_latest_telemetry(repo_id, service_name):
     return {r["metric"]: r["value"] for r in rows}  # later rows overwrite earlier
 
 
+def save_canary_run(
+    repo_id,
+    service_name,
+    features,
+    pr_number=None,
+    sandbox_id=None,
+    trace_spans=None,
+    prometheus_metrics=None,
+    cscore=None,
+    decision=None,
+):
+    """Persist an aggregated Phase 3 canary telemetry snapshot and optional C-Score."""
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO canary_runs
+           (repo_id, pr_number, service_name, sandbox_id, trace_spans, prometheus_metrics, features, cscore, decision)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (
+            repo_id,
+            pr_number,
+            service_name,
+            sandbox_id or "ephemeral-sandbox",
+            json.dumps(trace_spans or []),
+            json.dumps(prometheus_metrics or {}),
+            json.dumps(features or {}),
+            cscore,
+            decision,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_canary_runs(repo_id=None, limit=20):
+    """Fetch recent Phase 3 canary runs ordered newest first (active repos only unless repo_id given)."""
+    conn = get_conn()
+    if repo_id:
+        rows = conn.execute(
+            "SELECT * FROM canary_runs WHERE repo_id=? ORDER BY id DESC LIMIT ?",
+            (repo_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT c.* FROM canary_runs c
+               JOIN repos r ON c.repo_id = r.id
+               WHERE r.is_active = 1
+               ORDER BY c.id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 # ---------- results ----------
 def save_run(repo_id, pr_number, commit_sha, service_name, result):
     conn = get_conn()
@@ -211,6 +346,12 @@ def get_runs(repo_id=None, limit=50):
             "SELECT * FROM feature_runs WHERE repo_id=? ORDER BY id DESC LIMIT ?", (repo_id, limit)
         ).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM feature_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = conn.execute(
+            """SELECT f.* FROM feature_runs f
+               JOIN repos r ON f.repo_id = r.id
+               WHERE r.is_active = 1
+               ORDER BY f.id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
     conn.close()
     return [dict(r) for r in rows]

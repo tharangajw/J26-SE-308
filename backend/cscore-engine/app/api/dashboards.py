@@ -1,5 +1,6 @@
 """Dashboard endpoints: Phase 1 coupling, Phase 2 blast radius, live webhook logs."""
 import json
+import time
 
 from fastapi import APIRouter
 
@@ -7,10 +8,27 @@ from app.core import db
 from app.services.live_logs import clear_live_logs, get_live_logs
 
 router = APIRouter()
+_LAST_REPO_SYNC = 0.0
+
+
+def _maybe_sync_github_repos():
+    """Periodically reconcile active repos with GitHub API (at most once per 30s)."""
+    global _LAST_REPO_SYNC
+    now = time.time()
+    if now - _LAST_REPO_SYNC < 30.0:
+        return
+    _LAST_REPO_SYNC = now
+    try:
+        from app.github.client import get_all_installed_repos
+        installed = get_all_installed_repos()
+        db.sync_active_repos(installed)
+    except Exception:
+        pass
 
 
 @router.get("/api/phase1/dashboard")
 def get_dashboard_data():
+    _maybe_sync_github_repos()
     runs = db.get_runs(limit=20)
     
     prs = []
@@ -83,6 +101,7 @@ def get_dashboard_data():
     avg_coupling = round(total_coupling / count, 3) if count > 0 else 0
 
     return {
+        "activeRepos": [r["full_name"] for r in db.get_active_repos()],
         "averages": {
             "couplingIndex": avg_coupling,
             "commitFreq": avg_c_freq,
@@ -97,6 +116,7 @@ def get_dashboard_data():
 
 @router.get("/api/phase2/dashboard")
 def get_phase2_dashboard():
+    _maybe_sync_github_repos()
     # Get recent PR runs for blast radius data
     runs = db.get_runs(limit=20)
     
@@ -149,8 +169,10 @@ def get_phase2_dashboard():
             "downstreamCount": p["downstreamCount"]
         })
 
-    # Get dependencies for the graph
-    deps = db.get_all_dependencies(repo_id=1)
+    # Get dependencies across currently active repos
+    deps = []
+    for active_repo in db.get_active_repos():
+        deps.extend(db.get_all_dependencies(repo_id=active_repo["id"]))
     
     # Compute downstream exposure count per service (provider)
     service_exposure_map = {}
@@ -170,6 +192,7 @@ def get_phase2_dashboard():
     nodes = [{"id": n, "label": n} for n in nodes_set]
 
     return {
+        "activeRepos": [r["full_name"] for r in db.get_active_repos()],
         "averages": {
             "blastRadius": avg_blast,
             "apiChanges": avg_api_changes
@@ -193,16 +216,18 @@ def api_clear_live_logs(phase: str = None):
     return {"status": "cleared"}
 
 
+@router.get("/api/repos")
+def list_active_repos():
+    _maybe_sync_github_repos()
+    return {"activeRepos": db.get_active_repos()}
+
+
 @router.post("/api/phase2/sync-architecture")
 def sync_architecture():
-    # Fetch first active repo
-    repo = db.get_repo("tharangajw/rp-core-product")
-    if not repo:
-        conn = db.get_conn()
-        row = conn.execute("SELECT * FROM repos ORDER BY id ASC LIMIT 1").fetchone()
-        conn.close()
-        repo = dict(row) if row else {"id": 1, "installation_id": 5239950, "full_name": "tharangajw/rp-core-product"}
-        
+    active = db.get_active_repos()
+    if not active:
+        return {"status": "no_active_repo", "dependencies_discovered": 0, "repo": None}
+    repo = active[0]
     from app.phases.phase2 import auto_discover_dependencies
     count = auto_discover_dependencies(repo["installation_id"], repo["full_name"], repo["id"])
     return {"status": "ok", "dependencies_discovered": count, "repo": repo["full_name"]}
@@ -212,10 +237,13 @@ def sync_architecture():
 
 @router.get("/api/cicd/overview")
 def get_cicd_overview():
+    _maybe_sync_github_repos()
+    active_repos = [r["full_name"] for r in db.get_active_repos()]
     runs = db.get_runs(limit=50)
     total_evals = len(runs)
     if total_evals == 0:
         return {
+            "activeRepos": active_repos,
             "summary": {
                 "totalEvaluations": 0,
                 "passRate": 0,
@@ -310,6 +338,7 @@ def get_cicd_overview():
     runtime_status = "CRITICAL" if any(r["status"] == "Blocked" for r in formatted_runs[:3]) else "NOMINAL"
 
     return {
+        "activeRepos": active_repos,
         "summary": {
             "totalEvaluations": total_evals,
             "passRate": pass_rate,

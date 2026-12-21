@@ -66,6 +66,10 @@ def build_report(service, result, p1, p2):
         f"| Commit Frequency (30d) | {f['commit_freq']} |",
         f"| Co-Deploy Rate | {f['co_deploy_rate']} |",
         f"| Downstream Services | {', '.join(p2['downstream_services']) or 'none'} |",
+        f"| Max Call Depth (Phase 3) | {int(f.get('max_call_depth', 0))} hops |",
+        f"| Sync Call Count (Phase 3) | {int(f.get('sync_call_count', 0))} |",
+        f"| Error Rate % (Phase 3) | {f.get('error_rate_pct', 0)}% |",
+        f"| Pod Restarts (Phase 3) | {int(f.get('pod_restarts', 0))} |",
     ]
     if p2["breaking_messages"]:
         lines += ["", "**Breaking API changes:**"] + [f"- {m}" for m in p2["breaking_messages"]]

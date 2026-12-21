@@ -59,6 +59,7 @@ export const Phase1Dashboard = () => {
   const [filterMode, setFilterMode] = useState<'coupledOnly' | 'all'>('coupledOnly');
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [services, setServices] = useState<ServiceDistItem[]>([]);
+  const [activeRepos, setActiveRepos] = useState<string[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [backendConnected, setBackendConnected] = useState<boolean | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -95,6 +96,7 @@ export const Phase1Dashboard = () => {
       }
       const data = await response.json();
       setBackendConnected(true);
+      setActiveRepos(data.activeRepos || []);
       setCurrentCoupling(data.averages?.couplingIndex ?? 0);
       setCurrentCommitFreq(data.averages?.commitFreq ?? 0);
       setCurrentCoDeploy(data.averages?.coDeployRate ?? 0);
@@ -174,7 +176,7 @@ export const Phase1Dashboard = () => {
         <div className="flex flex-wrap items-center gap-x-8 gap-y-2 text-sm bg-surface-secondary/50 px-6 py-2 rounded-lg border border-border/50">
           <div className="flex gap-2 items-center">
             <span className="text-text-muted">Target:</span>
-            <span className="flex items-center gap-1.5 font-mono text-text-primary"><Box className="w-3.5 h-3.5 text-brand-cicd" /> rp-core-product</span>
+            <span className="flex items-center gap-1.5 font-mono text-text-primary"><Box className="w-3.5 h-3.5 text-brand-cicd" /> {activeRepos.length > 0 ? activeRepos.join(', ') : 'No Repo Connected'}</span>
           </div>
           <div className="flex gap-2 items-center">
             <span className="text-text-muted">Window:</span>

@@ -32,7 +32,6 @@ import {
   Legend,
   ReferenceLine
 } from 'recharts';
-import { PHASE3_SCENARIOS } from './Phase3Dashboard';
 
 interface Phase1Data {
   commitFreq: number;
@@ -103,6 +102,7 @@ export const CiCdOverview: React.FC = () => {
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [timeline, setTimeline] = useState<TimelinePoint[]>([]);
+  const [activeRepos, setActiveRepos] = useState<string[]>([]);
 
   // Filters & Pagination
   const [statusFilter, setStatusFilter] = useState<'all' | 'Passed' | 'Blocked'>('all');
@@ -117,6 +117,7 @@ export const CiCdOverview: React.FC = () => {
       if (res.ok) {
         const data = await res.json();
         setBackendConnected(true);
+        setActiveRepos(data.activeRepos || []);
         setRuns(data.runs || []);
         if (data.summary) {
           setSummary(data.summary);
@@ -286,13 +287,15 @@ export const CiCdOverview: React.FC = () => {
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-surface-secondary border border-border/60 text-xs">
             <Box className="w-4 h-4 text-brand-primary" />
             <span className="text-text-muted">Target:</span>
-            <span className="font-mono font-medium text-text-primary">rp-core-product</span>
+            <span className="font-mono font-medium text-text-primary">
+              {activeRepos.length > 0 ? activeRepos.join(', ') : 'No Repo Connected'}
+            </span>
           </div>
 
           <div className="flex items-center gap-3 border-l border-border pl-4">
             <button
               className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border/50 bg-surface-secondary/50 hover:bg-surface-secondary transition-colors text-xs font-semibold text-text-primary"
-              onClick={() => window.open('https://github.com/settings/apps', '_blank')}
+              onClick={() => window.open('https://github.com/apps/cscore-engine/installations/new', '_blank')}
             >
               <GitBranch className="w-3.5 h-3.5" />
               Connect Repo

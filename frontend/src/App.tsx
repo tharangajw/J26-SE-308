@@ -2,6 +2,7 @@ import { Routes, Route, BrowserRouter, Navigate } from 'react-router-dom';
 import { ChaosProvider } from './context/ChaosContext';
 import { TelemetryProvider } from './context/TelemetryContext';
 import { Layout } from './components/layout/Layout';
+import { AppLoader } from './components/layout/AppLoader';
 import { Overview } from './pages/Overview';
 import { DimensionPage } from './pages/DimensionPage';
 import { Assessment } from './pages/Assessment';
@@ -30,6 +31,7 @@ function App() {
   return (
     <ChaosProvider>
       <TelemetryProvider>
+        <AppLoader />
         <BrowserRouter>
         <Routes>
           {/* Standalone Clean Printable Report Routes (No Sidebar, No App UI Frame) */}
