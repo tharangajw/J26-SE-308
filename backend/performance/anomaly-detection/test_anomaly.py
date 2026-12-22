@@ -352,5 +352,200 @@ def test_five_component_pscore_ahp_throughput_and_resource_efficiency():
     assert svc_b["cpuPerRequestMillicores"] == 4.0
 
 
+def test_scalability_score_components_and_ahp():
+    # 1. Verify 3x3 Scalability AHP validation for default 20% rubric (7/6/7 -> 0.35/0.30/0.35)
+    s_ahp = PScoreAndRecommendationEngine.compute_scalability_ahp_validation()
+    assert len(s_ahp["pairwiseMatrix"]) == 3
+    assert s_ahp["randomIndexRI"] == 0.58
+    assert s_ahp["isConsistent"] is True
+    assert s_ahp["consistencyRatioCR"] < 0.10
+    assert s_ahp["normalizedWeights"] == {
+        "scalingResponsiveness": 0.35,
+        "resourceElasticity": 0.30,
+        "scalingStability": 0.35,
+    }
+
+    # 2. Scaling Responsiveness (7/20 = 35%): fast spin-up vs slow spin-up vs stalled single-pod saturation
+    fast_resp = PScoreAndRecommendationEngine.compute_scaling_responsiveness(
+        pod_spin_up_lag_sec=10.0, cpu_millicores=350.0, pod_replica_count=2, hpa_trigger_events=1
+    )
+    assert fast_resp["responsivenessScore"] == 0.0
+    assert fast_resp["responsivenessLevel"] == "RESPONSIVE"
+
+    slow_resp = PScoreAndRecommendationEngine.compute_scaling_responsiveness(
+        pod_spin_up_lag_sec=52.5, cpu_millicores=500.0, pod_replica_count=2, hpa_trigger_events=1
+    )
+    assert slow_resp["responsivenessScore"] == 0.5
+    assert slow_resp["responsivenessLevel"] == "SLOW_SCALING"
+
+    stalled_resp = PScoreAndRecommendationEngine.compute_scaling_responsiveness(
+        pod_spin_up_lag_sec=0.0, cpu_millicores=920.0, pod_replica_count=1, hpa_trigger_events=0
+    )
+    assert stalled_resp["responsivenessScore"] > 0.7
+    assert stalled_resp["responsivenessLevel"] == "CRITICAL_LAG"
+
+    # 3. Resource Elasticity (6/20 = 30%): proportional scale-out vs under-provisioned vs over-provisioned
+    elastic = PScoreAndRecommendationEngine.compute_resource_elasticity(
+        observed_rps=200.0, baseline_rps=100.0, pod_replica_count=2, baseline_replicas=1, cpu_millicores=450.0
+    )
+    assert elastic["elasticityScore"] == 0.0
+    assert elastic["elasticityLevel"] == "ELASTIC"
+    assert elastic["expectedReplicas"] == 2.0
+
+    under_scaled = PScoreAndRecommendationEngine.compute_resource_elasticity(
+        observed_rps=300.0, baseline_rps=100.0, pod_replica_count=1, baseline_replicas=1, cpu_millicores=950.0
+    )
+    assert under_scaled["elasticityScore"] >= 0.7
+    assert under_scaled["elasticityLevel"] == "RIGID"
+
+    over_scaled = PScoreAndRecommendationEngine.compute_resource_elasticity(
+        observed_rps=50.0, baseline_rps=100.0, pod_replica_count=4, baseline_replicas=1, cpu_millicores=60.0
+    )
+    assert over_scaled["elasticityScore"] > 0.4
+    assert over_scaled["elasticityLevel"] == "UNDER_ELASTIC"
+
+    # 4. Scaling Stability (7/20 = 35%): smooth monotonic scale-up vs flapping/thrashing
+    smooth = PScoreAndRecommendationEngine.compute_scaling_stability(
+        hpa_trigger_events=2, replica_history=[1, 2, 3]
+    )
+    assert smooth["stabilityScore"] == 0.0
+    assert smooth["stabilityLevel"] == "STABLE"
+    assert smooth["oscillationCount"] == 0
+
+    thrashing = PScoreAndRecommendationEngine.compute_scaling_stability(
+        hpa_trigger_events=5, replica_history=[1, 4, 1, 4, 1]
+    )
+    assert thrashing["stabilityScore"] == 1.0
+    assert thrashing["stabilityLevel"] == "THRASHING"
+    assert thrashing["oscillationCount"] == 3
+
+    # 5. Composite S-Score exact weighted check & OP 35% rollup
+    optimal_s = PScoreAndRecommendationEngine.compute_scalability_score(
+        pod_spin_up_lag_sec=12.0,
+        observed_rps=200.0,
+        baseline_rps=100.0,
+        pod_replica_count=2,
+        baseline_replicas=1,
+        hpa_trigger_events=1,
+        replica_history=[1, 2],
+        cpu_millicores=450.0,
+        memory_mb=200.0,
+    )
+    assert optimal_s["sScore"] == 100.0
+    assert optimal_s["weights"] == {
+        "scalingResponsiveness": 0.35,
+        "resourceElasticity": 0.30,
+        "scalingStability": 0.35,
+    }
+
+    degraded_s = PScoreAndRecommendationEngine.compute_scalability_score(
+        pod_spin_up_lag_sec=52.5,          # 0.500 * 0.35 = 17.5 pts
+        observed_rps=300.0,
+        baseline_rps=100.0,
+        pod_replica_count=1,
+        baseline_replicas=1,
+        hpa_trigger_events=6,              # churn=1.0 -> 1.000 * 0.35 = 35.0 pts
+        replica_history=[1, 3, 1, 3, 1],   # 3 oscillations -> 1.000
+        cpu_millicores=950.0,
+        memory_mb=250.0,
+    )
+    expected_total_penalty = (
+        degraded_s["signals"]["scalingResponsivenessScore"] * 0.35
+        + degraded_s["signals"]["resourceElasticityScore"] * 0.30
+        + degraded_s["signals"]["scalingStabilityScore"] * 0.35
+    )
+    assert degraded_s["sScore"] == round(100.0 * (1.0 - expected_total_penalty), 1)
+    assert degraded_s["sScore"] < 40.0
+
+    rollup = PScoreAndRecommendationEngine.compute_operational_performance_rollup(80.0, 90.0)
+    assert rollup["performancePts"] == 12.0
+    assert rollup["scalabilityPts"] == 18.0
+    assert rollup["totalOpPts"] == 30.0
+    assert rollup["maxOpPts"] == 35.0
+    assert rollup["overallOpScore"] == 85.7
+
+
+def test_cluster_evaluation_integrates_sscore_and_recommendations():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        engine = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+        )
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["order-service"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {
+                    "snapshots": [
+                        {
+                            "serviceId": "order-service",
+                            "prometheus": {
+                                "cpuUsageMillicores": 880.0,
+                                "memoryUsageMB": 240.0,
+                                "avgResponseTimeMs": 35.0,
+                                "p95LatencyMs": 48.0,
+                                "p99LatencyMs": 70.0,
+                                "rps": 300.0,
+                            },
+                            "loki": {"errorCount": 0, "totalCount": 100},
+                            "k8s": {
+                                "podReplicaCount": 1,
+                                "hpaTriggerEvents": 6,
+                                "podSpinUpLagSec": 65.0,
+                                "uptimeSeconds": 300.0,
+                            },
+                            "sources": {"kubernetes": True},
+                        }
+                    ]
+                }
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "order-service", "driftScore": 0.1, "hasTelemetry": True}
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "order-service", "attenuatedFanOutScore": 0.1, "hasTelemetry": True}
+                    ],
+                }
+            return {}
+
+        engine.throughput_baselines["order-service"] = 100.0
+        engine.replica_baselines["order-service"] = 1
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            result = engine.evaluate_cluster_pscore(
+                requested_services=["order-service"],
+                latest_overrides={
+                    "order-service": {
+                        "scalability": {
+                            "replicaHistory": [1, 3, 1, 3, 1],
+                        }
+                    }
+                },
+            )
+
+        assert "overallSScore" in result
+        assert "overallOpScore" in result
+        assert "clusterScalabilitySubScores" in result
+        assert result["scalabilityWeights"] == {
+            "scalingResponsiveness": 0.35,
+            "resourceElasticity": 0.30,
+            "scalingStability": 0.35,
+        }
+        assert result["scalabilityAhpValidation"]["isConsistent"] is True
+
+        svc_eval = result["serviceEvaluations"][0]
+        assert svc_eval["sScore"] == result["overallSScore"]
+        assert svc_eval["sScore"] < 50.0
+        assert svc_eval["opRubricRollup"]["maxOpPts"] == 35.0
+
+        rec_rules = {r["ruleId"] for r in result["recommendations"]}
+        assert "REC-SCALE-RESP-06" in rec_rules
+        assert "REC-SCALE-ELAS-07" in rec_rules
+        assert "REC-SCALE-STAB-08" in rec_rules
+
+
 if __name__ == "__main__":
     test_anomaly_detection()

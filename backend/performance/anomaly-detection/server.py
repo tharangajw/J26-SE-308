@@ -349,7 +349,7 @@ def run_python_telemetry_pipeline(
     return pipeline_engine.process_service_pipeline(service_id, imputation)
 
 
-# Computes cluster-wide 5-component P-Scores, validates 5x5 AHP consistency, and generates optimization recommendations.
+# Computes cluster-wide 5-component P-Scores, 3-component S-Scores, AHP consistency, and optimization recommendations.
 @app.get("/pscore/evaluate")
 def evaluate_composite_pscore(
     services: Optional[str] = Query(
@@ -360,6 +360,9 @@ def evaluate_composite_pscore(
     w_throughput: float = Query(3.0 / 15.0, description="AHP weight for Throughput Efficiency (3% / 15%)"),
     w_resource: float = Query(2.0 / 15.0, description="AHP weight for Resource Efficiency (2% / 15%)"),
     w_anomaly: float = Query(3.0 / 15.0, description="AHP weight for ML Anomaly Detection (3% / 15%)"),
+    w_responsiveness: float = Query(7.0 / 20.0, description="S-Score weight for Scaling Responsiveness (7% / 20% = 35%)"),
+    w_elasticity: float = Query(6.0 / 20.0, description="S-Score weight for Resource Elasticity (6% / 20% = 30%)"),
+    w_stability: float = Query(7.0 / 20.0, description="S-Score weight for Scaling Stability (7% / 20% = 35%)"),
     a12: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs FanOut"),
     a13: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs Throughput"),
     a14: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs Resource"),
@@ -372,9 +375,9 @@ def evaluate_composite_pscore(
     a45: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Resource vs Anomaly"),
 ):
     """
-    Phase 4 & 5 Python 5-Component Composite P-Score, 5x5 AHP Validator, Apdex & Recommendation Engine:
-    Computes P-Score = 100 * (1 - [w_drift*Drift + w_fanout*FanOut + w_throughput*Throughput + w_resource*Resource + w_anomaly*Anomaly]),
-    validates 5x5 AHP Consistency Ratio (CR < 0.10, RI = 1.12), computes Apdex & Tail-Latency ratio,
+    Phase 4 & 5 Python 5-Component P-Score, 3-Component S-Score, AHP Validator, Apdex & Recommendation Engine:
+    Computes P-Score (15% OP rubric) + S-Score (20% OP rubric) = 35% Operational Performance rollup,
+    validates AHP Consistency Ratios (CR < 0.10), computes Apdex & Tail-Latency ratio,
     and generates closed-loop remediation projections.
     """
     req_list = (
@@ -388,6 +391,11 @@ def evaluate_composite_pscore(
         "throughput": w_throughput,
         "resource": w_resource,
         "anomaly": w_anomaly,
+    }
+    scalability_weights = {
+        "scalingResponsiveness": w_responsiveness,
+        "resourceElasticity": w_elasticity,
+        "scalingStability": w_stability,
     }
     raw_pairs = {
         "a12": a12,
@@ -403,8 +411,85 @@ def evaluate_composite_pscore(
     }
     pairwise_judgments = raw_pairs if any(v is not None for v in raw_pairs.values()) else None
     return pscore_engine.evaluate_cluster_pscore(
-        req_list, latest_telemetry, custom_weights, pairwise_judgments
+        req_list,
+        latest_telemetry,
+        custom_weights,
+        pairwise_judgments,
+        scalability_weights=scalability_weights,
     )
+
+
+# Dedicated S-Score (Scalability - 20% OP Rubric) evaluation endpoint
+@app.get("/sscore/evaluate")
+def evaluate_composite_sscore(
+    services: Optional[str] = Query(
+        None, description="Comma-separated list of services to evaluate"
+    ),
+    w_responsiveness: float = Query(7.0 / 20.0, description="Scaling Responsiveness weight (7/20 = 35%)"),
+    w_elasticity: float = Query(6.0 / 20.0, description="Resource Elasticity weight (6/20 = 30%)"),
+    w_stability: float = Query(7.0 / 20.0, description="Scaling Stability weight (7/20 = 35%)"),
+    a12: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Responsiveness vs Elasticity"),
+    a13: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Responsiveness vs Stability"),
+    a23: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Elasticity vs Stability"),
+):
+    """
+    Computes 3-component Scalability Score (S-Score) using the 20% Scalability Rubric:
+      - Scaling Responsiveness (7.0 / 20.0 = 35%)
+      - Resource Elasticity (6.0 / 20.0 = 30%)
+      - Scaling Stability (7.0 / 20.0 = 35%)
+    """
+    req_list = (
+        [s.strip() for s in services.split(",") if s.strip()]
+        if services
+        else discover_live_cluster_services()
+    )
+    scalability_weights = {
+        "scalingResponsiveness": w_responsiveness,
+        "resourceElasticity": w_elasticity,
+        "scalingStability": w_stability,
+    }
+    raw_pairs = {"a12": a12, "a13": a13, "a23": a23}
+    scalability_pairs = raw_pairs if any(v is not None for v in raw_pairs.values()) else None
+    full_eval = pscore_engine.evaluate_cluster_pscore(
+        req_list,
+        latest_telemetry,
+        scalability_weights=scalability_weights,
+        scalability_pairwise_judgments=scalability_pairs,
+    )
+    scalability_recs = [
+        rec
+        for rec in (full_eval.get("recommendations") or [])
+        if str(rec.get("category", "")).startswith("SCALING_")
+        or rec.get("category") == "RESOURCE_ELASTICITY"
+    ]
+    return {
+        "engine": "Python 3.11 FastAPI 3-Component Scalability (S-Score) Engine",
+        "evaluatedAt": full_eval.get("evaluatedAt"),
+        "evaluationLatencyMs": full_eval.get("evaluationLatencyMs"),
+        "overallSScore": full_eval.get("overallSScore", 0.0),
+        "overallPScore": full_eval.get("overallPScore", 0.0),
+        "overallOpScore": full_eval.get("overallOpScore", 0.0),
+        "scalabilityMaturityTier": full_eval.get("scalabilityMaturityTier"),
+        "opRubricRollup": full_eval.get("opRubricRollup"),
+        "scalabilityWeights": full_eval.get("scalabilityWeights"),
+        "scalabilityAhpValidation": full_eval.get("scalabilityAhpValidation"),
+        "clusterScalabilitySubScores": full_eval.get("clusterScalabilitySubScores"),
+        "serviceEvaluations": [
+            {
+                "serviceId": svc.get("serviceId"),
+                "hasTelemetry": svc.get("hasTelemetry"),
+                "sScore": svc.get("sScore"),
+                "pScore": svc.get("pScore"),
+                "opScore": svc.get("opScore"),
+                "scalabilityTier": svc.get("scalabilityTier"),
+                "scalability": svc.get("scalability"),
+                "opRubricRollup": svc.get("opRubricRollup"),
+                "rawMetrics": svc.get("rawMetrics"),
+            }
+            for svc in (full_eval.get("serviceEvaluations") or [])
+        ],
+        "recommendations": scalability_recs,
+    }
 
 
 def discover_live_cluster_services() -> List[str]:
@@ -676,6 +761,13 @@ def get_multi_pillar_maturity(
             "anomalyScore": signals.get("anomalyScore", 0.0),
             "recommendationsCount": len(cluster_eval.get("recommendations", [])),
         },
+        "sScoreBreakdown": {
+            "sScore": (target_eval or {}).get("sScore", cluster_eval.get("overallSScore", 0.0)),
+            "opScore": (target_eval or {}).get("opScore", cluster_eval.get("overallOpScore", 0.0)),
+            "scalingResponsivenessScore": signals.get("scalingResponsivenessScore", 0.0),
+            "resourceElasticityScore": signals.get("resourceElasticityScore", 0.0),
+            "scalingStabilityScore": signals.get("scalingStabilityScore", 0.0),
+        },
     }
 
 
@@ -724,6 +816,8 @@ def export_research_benchmarks(
             "Service_ID",
             "Evaluated_At",
             "P_Score",
+            "S_Score",
+            "OP_Score",
             "Maturity_Tier",
             "Drift_Score",
             "Live_P95_Latency_ms",
@@ -741,6 +835,12 @@ def export_research_benchmarks(
             "Is_Anomaly",
             "Prefiltered",
             "Dominant_Driver",
+            "Scaling_Responsiveness_Score",
+            "Resource_Elasticity_Score",
+            "Scaling_Stability_Score",
+            "Pod_Replica_Count",
+            "Pod_SpinUp_Lag_Sec",
+            "HPA_Trigger_Events",
             "Tail_Latency_Ratio",
             "Apdex_Score",
             "AHP_Consistency_Ratio",
@@ -765,6 +865,8 @@ def export_research_benchmarks(
                 svc.get("serviceId", ""),
                 eval_time,
                 svc.get("pScore", 0.0),
+                svc.get("sScore", 0.0),
+                svc.get("opScore", 0.0),
                 svc.get("maturityTier", {}).get("shortLabel", ""),
                 sig.get("driftScore", 0.0),
                 sig.get("liveP95LatencyMs", raw.get("p95LatencyMs", 0.0)),
@@ -782,6 +884,12 @@ def export_research_benchmarks(
                 sig.get("isAnomaly", False),
                 sig.get("prefiltered", False),
                 attr.get("dominantDriver", "Normal"),
+                sig.get("scalingResponsivenessScore", 0.0),
+                sig.get("resourceElasticityScore", 0.0),
+                sig.get("scalingStabilityScore", 0.0),
+                raw.get("podReplicaCount", 1),
+                raw.get("podSpinUpLagSec", 0.0),
+                raw.get("hpaTriggerEvents", 0),
                 apdex.get("tailLatencyRatio", 1.0),
                 apdex.get("apdexScore", 1.0),
                 cr,
@@ -818,9 +926,14 @@ def export_research_benchmarks(
             "empiricalBenchmarkReport": saved_report,
         },
         "ahpConsistencyAnalysis": eval_result.get("ahpValidation", {}),
+        "scalabilityAhpConsistencyAnalysis": eval_result.get("scalabilityAhpValidation", {}),
         "clusterApdexAndTail": eval_result.get("clusterApdex", {}),
         "overallClusterPScore": eval_result.get("overallPScore", 0.0),
+        "overallClusterSScore": eval_result.get("overallSScore", 0.0),
+        "overallClusterOpScore": eval_result.get("overallOpScore", 0.0),
+        "opRubricRollup": eval_result.get("opRubricRollup", {}),
         "clusterMaturityTier": eval_result.get("maturityTier", {}),
+        "clusterScalabilityMaturityTier": eval_result.get("scalabilityMaturityTier", {}),
         "pScoreHistory": eval_result.get("pScoreHistory", []),
         "serviceEvaluations": eval_result.get("serviceEvaluations", []),
         "recommendations": eval_result.get("recommendations", []),

@@ -36,6 +36,7 @@ PSCORE_HISTORY_INTERVAL_SECONDS = 60
 MATURITY_TIER_WINDOW_MS = 60 * 60 * 1000
 MATURITY_TIER_MAX_POINTS = 60
 ANOMALY_WINDOW_MS = 5 * 60 * 1000
+SCALING_WINDOW_MS = 15 * 60 * 1000
 logger = logging.getLogger(__name__)
 
 
@@ -57,18 +58,19 @@ PERF_RUBRIC_WEIGHTS = {
     "anomaly": 3.0,     # 3% of overall maturity -> 3/15 (20.0%) of P-Score
 }
 SCALABILITY_RUBRIC_WEIGHTS = {
-    "scalingResponsiveness": 7.0,
-    "resourceElasticity": 6.0,
-    "scalingStability": 7.0,
+    "scalingResponsiveness": 7.0,  # 7% of overall maturity -> 7/20 (35.0%) of S-Score
+    "resourceElasticity": 6.0,     # 6% of overall maturity -> 6/20 (30.0%) of S-Score
+    "scalingStability": 7.0,       # 7% of overall maturity -> 7/20 (35.0%) of S-Score
 }
 
 
-# Core evaluation engine that calculates 5-component composite P-Scores, validates 5x5 AHP consistency,
-# evaluates throughput & resource efficiency, Apdex & tail-latency ratios, and remediation projections.
+# Core evaluation engine that calculates 5-component composite P-Scores, 3-component S-Scores,
+# combined 35% Operational Performance (OP) rollups, AHP consistency validation,
+# throughput & resource efficiency, Apdex & tail-latency ratios, and remediation projections.
 class PScoreAndRecommendationEngine:
-    # Initializes 5-component scoring weights derived from the 15% Performance rubric
-    # (Drift 4%, Fan-Out 3%, Throughput Efficiency 3%, Resource Efficiency 2%, ML Anomaly 3%),
-    # links the ML anomaly detector, and loads historical P-Score evaluations.
+    # Initializes 5-component P-Score weights (15% Performance rubric) and 3-component S-Score weights
+    # (20% Scalability rubric: Scaling Responsiveness 7%, Resource Elasticity 6%, Scaling Stability 7%),
+    # links the ML anomaly detector, and loads historical evaluation snapshots.
     def __init__(
         self,
         detector: AnomalyDetectionService,
@@ -81,6 +83,11 @@ class PScoreAndRecommendationEngine:
         total_rubric = sum(PERF_RUBRIC_WEIGHTS.values())
         self.default_weights = {
             k: round(v / total_rubric, 4) for k, v in PERF_RUBRIC_WEIGHTS.items()
+        }
+        total_scalability_rubric = sum(SCALABILITY_RUBRIC_WEIGHTS.values())
+        self.default_scalability_weights = {
+            k: round(v / total_scalability_rubric, 4)
+            for k, v in SCALABILITY_RUBRIC_WEIGHTS.items()
         }
         self.sync_to_collector = (
             bool(sync_to_collector)
@@ -98,6 +105,9 @@ class PScoreAndRecommendationEngine:
         self._last_recorded_ts = 0.0
         self.anomaly_sample_windows: Dict[str, List[Dict[str, Any]]] = {}
         self.throughput_baselines: Dict[str, float] = {}
+        self.scaling_sample_windows: Dict[str, List[Dict[str, Any]]] = {}
+        self.replica_baselines: Dict[str, int] = {}
+        self.scalability_rps_baselines: Dict[str, float] = {}
         self._load_pscore_history()
 
     # Loads the recent sliding history of cluster P-Score snapshots from MongoDB (with JSON fallback).
@@ -157,6 +167,11 @@ class PScoreAndRecommendationEngine:
         cluster_apdex: float,
         throughput_health: float = 100.0,
         resource_health: float = 100.0,
+        overall_sscore: Optional[float] = None,
+        overall_op_score: Optional[float] = None,
+        responsiveness_health: Optional[float] = None,
+        elasticity_health: Optional[float] = None,
+        stability_health: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if overall_pscore <= 0:
             return self.pscore_history
@@ -166,7 +181,7 @@ class PScoreAndRecommendationEngine:
             not self.pscore_history
             or now - self._last_recorded_ts >= PSCORE_HISTORY_INTERVAL_SECONDS
         ):
-            entry = {
+            entry: Dict[str, Any] = {
                 "timestampMs": int(now * 1000),
                 "timeSlot": time.strftime("%H:%M:%S", time.localtime(now)),
                 "overallPScore": round(overall_pscore, 1),
@@ -177,6 +192,16 @@ class PScoreAndRecommendationEngine:
                 "anomalyHealthScore": round(anomaly_health, 1),
                 "apdexScore": round(cluster_apdex * 100.0, 1),
             }
+            if overall_sscore is not None:
+                entry["overallSScore"] = round(overall_sscore, 1)
+            if overall_op_score is not None:
+                entry["overallOpScore"] = round(overall_op_score, 1)
+            if responsiveness_health is not None:
+                entry["scalingResponsivenessHealthScore"] = round(responsiveness_health, 1)
+            if elasticity_health is not None:
+                entry["resourceElasticityHealthScore"] = round(elasticity_health, 1)
+            if stability_health is not None:
+                entry["scalingStabilityHealthScore"] = round(stability_health, 1)
             self.pscore_history.append(entry)
             if len(self.pscore_history) > self.max_history_points:
                 del self.pscore_history[
@@ -255,6 +280,51 @@ class PScoreAndRecommendationEngine:
             axis=0,
         )
         return [float(value) for value in rolling_mean]
+
+    def _record_scaling_sample(
+        self,
+        service_id: str,
+        pod_replica_count: int,
+        hpa_trigger_events: int,
+        observed_rps: float,
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        window = self.scaling_sample_windows.setdefault(service_id, [])
+        cutoff_ms = now_ms - SCALING_WINDOW_MS
+        prev_len = len(window)
+        window[:] = [sample for sample in window if sample["timestampMs"] >= cutoff_ms]
+        had_pruned_samples = len(window) < prev_len
+
+        safe_replicas = max(1, int(pod_replica_count)) if pod_replica_count > 0 else 1
+        safe_events = max(0, int(hpa_trigger_events))
+
+        window.append({
+            "timestampMs": now_ms,
+            "replicaCount": safe_replicas,
+            "hpaTriggerEvents": safe_events,
+            "observedRps": max(0.0, float(observed_rps)),
+        })
+
+        if service_id not in self.replica_baselines:
+            self.replica_baselines[service_id] = safe_replicas
+        elif safe_replicas < self.replica_baselines[service_id] and observed_rps <= self.throughput_baselines.get(service_id, observed_rps):
+            self.replica_baselines[service_id] = safe_replicas
+
+        replica_history = [int(sample["replicaCount"]) for sample in window]
+        event_deltas = sum(
+            max(0, int(window[i]["hpaTriggerEvents"]) - int(window[i - 1]["hpaTriggerEvents"]))
+            for i in range(1, len(window))
+        )
+        if had_pruned_samples:
+            hpa_events_in_window = event_deltas
+        else:
+            hpa_events_in_window = max(safe_events, event_deltas)
+
+        return {
+            "replicaHistory": replica_history,
+            "hpaEventsInWindow": hpa_events_in_window,
+            "baselineReplicas": self.replica_baselines.get(service_id, 1),
+        }
 
     @staticmethod
     def _maturity_score_from_history(
@@ -494,6 +564,459 @@ class PScoreAndRecommendationEngine:
             "perRequestCostPenalty": round(cost_penalty, 3),
         }
 
+    # Validates 3-component Scalability (S-Score) weighting matrix via Saaty's AHP (n = 3, RI = 0.58),
+    # verifying Consistency Ratio (CR < 0.10) across Scaling Responsiveness (7%), Resource Elasticity (6%),
+    # and Scaling Stability (7%) of the 20% Scalability rubric.
+    @staticmethod
+    def compute_scalability_ahp_validation(
+        w_responsiveness: float = 7.0 / 20.0,
+        w_elasticity: float = 6.0 / 20.0,
+        w_stability: float = 7.0 / 20.0,
+        a12: Optional[float] = None,
+        a13: Optional[float] = None,
+        a23: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        raw_w = np.array(
+            [w_responsiveness, w_elasticity, w_stability], dtype=float
+        )
+        raw_w = np.maximum(0.0, raw_w)
+        total = max(1e-6, float(np.sum(raw_w)))
+        target_w = raw_w / total
+
+        explicit_pairs = {
+            (0, 1): a12,
+            (0, 2): a13,
+            (1, 2): a23,
+        }
+        has_explicit = any(val is not None for val in explicit_pairs.values())
+
+        n = 3
+        matrix = np.ones((n, n), dtype=float)
+        judgments_out: Dict[str, float] = {}
+        for i in range(n):
+            for j in range(i + 1, n):
+                override_val = explicit_pairs.get((i, j))
+                if override_val is not None:
+                    val = float(np.clip(override_val, 1.0 / 9.0, 9.0))
+                else:
+                    val = _snap_to_saaty_scale(target_w[i] / max(1e-4, target_w[j]))
+                matrix[i, j] = round(val, 3)
+                matrix[j, i] = round(1.0 / val, 3)
+                judgments_out[f"a{i + 1}{j + 1}"] = round(val, 3)
+
+        eigvals, eigvecs = np.linalg.eig(matrix)
+        max_idx = int(np.argmax(np.real(eigvals)))
+        lambda_max = float(np.real(eigvals[max_idx]))
+
+        if has_explicit:
+            principal_vec = np.abs(np.real(eigvecs[:, max_idx]))
+            vec_sum = float(np.sum(principal_vec))
+            w = principal_vec / vec_sum if vec_sum > 0 else target_w
+        else:
+            w = target_w
+
+        ci = max(0.0, (lambda_max - n) / (n - 1))
+        ri_3 = 0.58  # Saaty Random Index for n=3
+        cr = ci / ri_3
+
+        rounded = [round(float(val), 4) for val in w]
+        resp_w, elas_w, stab_w = rounded
+        diff = round(1.0 - sum(rounded), 4)
+        resp_w = round(resp_w + diff, 4)
+
+        norm_weights = {
+            "scalingResponsiveness": resp_w,
+            "resourceElasticity": elas_w,
+            "scalingStability": stab_w,
+        }
+        criteria_labels = [
+            "Scaling Responsiveness (S1 · 7%)",
+            "Resource Elasticity (S2 · 6%)",
+            "Scaling Stability (S3 · 7%)",
+        ]
+
+        return {
+            "criteria": criteria_labels,
+            "labels": criteria_labels,
+            "normalizedWeights": norm_weights,
+            "weights": norm_weights,
+            "rubricPercentOfOverall": {
+                k: round(v * 20.0, 2) for k, v in norm_weights.items()
+            },
+            "pairwiseJudgments": judgments_out,
+            "pairwiseMatrix": matrix.tolist(),
+            "lambdaMax": round(lambda_max, 4),
+            "consistencyIndexCI": round(ci, 4),
+            "consistencyIndex": round(ci, 4),
+            "randomIndexRI": ri_3,
+            "randomIndex": ri_3,
+            "consistencyRatioCR": round(cr, 4),
+            "consistencyRatio": round(cr, 4),
+            "isConsistent": bool(cr < 0.10),
+            "threshold": 0.10,
+        }
+
+    # Scalability Sub-Component 1: Scaling Responsiveness (7.0 / 20.0 = 35% of S-Score)
+    # Evaluates HPA reaction speed / pod spin-up lag under load increases, plus detection of
+    # stalled scale-up reactions when a single replica is saturated without HPA scaling.
+    @staticmethod
+    def compute_scaling_responsiveness(
+        pod_spin_up_lag_sec: float = 0.0,
+        cpu_millicores: float = 0.0,
+        memory_mb: float = 0.0,
+        pod_replica_count: int = 1,
+        hpa_trigger_events: int = 0,
+        cpu_limit_millicores: float = 1000.0,
+        memory_limit_mb: float = 512.0,
+        target_spin_up_lag_sec: float = 15.0,
+        max_acceptable_lag_sec: float = 90.0,
+    ) -> Dict[str, Any]:
+        safe_lag = max(0.0, float(pod_spin_up_lag_sec))
+        safe_replicas = max(1, int(pod_replica_count)) if pod_replica_count > 0 else 1
+        safe_events = max(0, int(hpa_trigger_events))
+
+        if safe_lag <= target_spin_up_lag_sec:
+            lag_penalty = 0.0
+        else:
+            span = max(1.0, float(max_acceptable_lag_sec) - float(target_spin_up_lag_sec))
+            lag_penalty = min(1.0, (safe_lag - float(target_spin_up_lag_sec)) / span)
+
+        cpu_util = min(1.0, max(0.0, float(cpu_millicores)) / max(1.0, float(cpu_limit_millicores)))
+        mem_util = min(1.0, max(0.0, float(memory_mb)) / max(1.0, float(memory_limit_mb)))
+
+        # Detect stalled HPA scale-up: saturated single replica with zero HPA trigger reaction
+        if (cpu_util >= 0.75 or mem_util >= 0.80) and safe_replicas <= 1 and safe_events == 0:
+            reaction_stall_penalty = min(
+                1.0,
+                max(0.0, max(cpu_util - 0.65, mem_util - 0.70) / 0.35),
+            )
+        else:
+            reaction_stall_penalty = 0.0
+
+        penalty = round(min(1.0, max(0.0, max(lag_penalty, reaction_stall_penalty))), 3)
+        if penalty >= 0.70:
+            level = "CRITICAL_LAG"
+        elif penalty >= 0.40:
+            level = "SLOW_SCALING"
+        elif penalty >= 0.15:
+            level = "MODERATE_LAG"
+        else:
+            level = "RESPONSIVE"
+
+        return {
+            "responsivenessScore": penalty,
+            "responsivenessLevel": level,
+            "podSpinUpLagSec": round(safe_lag, 2),
+            "targetSpinUpLagSec": float(target_spin_up_lag_sec),
+            "lagPenalty": round(lag_penalty, 3),
+            "reactionStallPenalty": round(reaction_stall_penalty, 3),
+        }
+
+    # Scalability Sub-Component 2: Resource Elasticity (6.0 / 20.0 = 30% of S-Score)
+    # Evaluates how proportionally replica counts and resource capacity scale up/down with traffic
+    # (penalizing both under-provisioning during load surges and stranded over-provisioning at low load).
+    @staticmethod
+    def compute_resource_elasticity(
+        observed_rps: float = 0.0,
+        baseline_rps: float = 0.0,
+        pod_replica_count: int = 1,
+        baseline_replicas: int = 1,
+        cpu_millicores: float = 0.0,
+        memory_mb: float = 0.0,
+        cpu_limit_millicores: float = 1000.0,
+        memory_limit_mb: float = 512.0,
+    ) -> Dict[str, Any]:
+        safe_rps = max(0.0, float(observed_rps))
+        safe_base_rps = max(0.0, float(baseline_rps))
+        actual_replicas = max(1, int(pod_replica_count)) if pod_replica_count > 0 else 1
+        base_replicas = max(1, int(baseline_replicas)) if baseline_replicas > 0 else 1
+
+        if safe_base_rps > 0.0 and safe_rps > 0.0:
+            rps_per_replica = safe_base_rps / base_replicas
+            expected_replicas = max(1.0, safe_rps / max(1e-6, rps_per_replica))
+            if actual_replicas < expected_replicas:
+                # Under-provisioned during traffic growth
+                proportionality_gap = min(
+                    1.0, (expected_replicas - actual_replicas) / expected_replicas
+                )
+            elif actual_replicas > expected_replicas:
+                # Over-provisioned / slow scale-in after traffic drops
+                proportionality_gap = min(
+                    1.0, 0.75 * (actual_replicas - expected_replicas) / actual_replicas
+                )
+            else:
+                proportionality_gap = 0.0
+            elasticity_ratio = round(actual_replicas / expected_replicas, 3)
+        elif safe_rps <= 0.0 and actual_replicas > base_replicas:
+            expected_replicas = float(base_replicas)
+            proportionality_gap = min(
+                1.0, 0.75 * (actual_replicas - base_replicas) / actual_replicas
+            )
+            elasticity_ratio = round(actual_replicas / expected_replicas, 3)
+        else:
+            expected_replicas = float(actual_replicas)
+            proportionality_gap = 0.0
+            elasticity_ratio = 1.0
+
+        cpu_util = min(1.0, max(0.0, float(cpu_millicores)) / max(1.0, float(cpu_limit_millicores)))
+        mem_util = min(1.0, max(0.0, float(memory_mb)) / max(1.0, float(memory_limit_mb)))
+        peak_util = max(cpu_util, mem_util)
+
+        # Ideal elastic operating headroom band: <= 70% utilization; avoid idle multi-replica waste (< 15%)
+        saturation_gap = (
+            min(1.0, (peak_util - 0.70) / 0.30) if peak_util > 0.70 else 0.0
+        )
+        waste_gap = (
+            min(1.0, (0.15 - peak_util) / 0.15) * 0.5
+            if (actual_replicas > 1 and peak_util < 0.15)
+            else 0.0
+        )
+        headroom_penalty = max(saturation_gap, waste_gap)
+
+        if safe_base_rps > 0.0 and safe_rps > 0.0:
+            penalty = min(1.0, max(0.0, 0.65 * proportionality_gap + 0.35 * headroom_penalty))
+        else:
+            penalty = min(1.0, max(0.0, max(proportionality_gap, headroom_penalty)))
+
+        penalty = round(penalty, 3)
+        if penalty >= 0.70:
+            level = "RIGID"
+        elif penalty >= 0.40:
+            level = "UNDER_ELASTIC"
+        elif penalty >= 0.15:
+            level = "MODERATE_ELASTICITY"
+        else:
+            level = "ELASTIC"
+
+        return {
+            "elasticityScore": penalty,
+            "elasticityLevel": level,
+            "podReplicaCount": actual_replicas,
+            "baselineReplicas": base_replicas,
+            "expectedReplicas": round(expected_replicas, 2),
+            "elasticityRatio": elasticity_ratio,
+            "proportionalityGap": round(proportionality_gap, 3),
+            "headroomPenalty": round(headroom_penalty, 3),
+        }
+
+    # Scalability Sub-Component 3: Scaling Stability (7.0 / 20.0 = 35% of S-Score)
+    # Evaluates whether scaling occurs smoothly without pod thrashing/flapping (rapid up/down reversals)
+    # or excessive HPA trigger churn within the evaluation window.
+    @staticmethod
+    def compute_scaling_stability(
+        hpa_trigger_events: int = 0,
+        replica_history: Optional[List[int]] = None,
+        oscillation_threshold: int = 3,
+        event_churn_threshold: int = 6,
+    ) -> Dict[str, Any]:
+        safe_events = max(0, int(hpa_trigger_events))
+        history = [int(r) for r in (replica_history or []) if r is not None]
+
+        deltas = [
+            history[i] - history[i - 1]
+            for i in range(1, len(history))
+            if history[i] != history[i - 1]
+        ]
+        oscillation_count = sum(
+            1
+            for i in range(1, len(deltas))
+            if (deltas[i] > 0) != (deltas[i - 1] > 0)
+        )
+        flapping_penalty = min(
+            1.0, oscillation_count / max(1, int(oscillation_threshold))
+        )
+
+        # Up to 2 HPA triggers (e.g., 1 scale-up + 1 scale-down) is healthy; higher frequency indicates churn
+        if safe_events <= 2:
+            churn_penalty = 0.0
+        else:
+            churn_span = max(1.0, float(event_churn_threshold) - 2.0)
+            churn_penalty = min(1.0, (safe_events - 2.0) / churn_span)
+
+        if len(deltas) >= 2:
+            penalty = min(
+                1.0,
+                max(flapping_penalty, 0.65 * flapping_penalty + 0.35 * churn_penalty),
+            )
+        else:
+            penalty = max(flapping_penalty, churn_penalty)
+
+        penalty = round(min(1.0, max(0.0, penalty)), 3)
+        if penalty >= 0.70:
+            level = "THRASHING"
+        elif penalty >= 0.40:
+            level = "UNSTABLE"
+        elif penalty >= 0.15:
+            level = "MINOR_FLAPPING"
+        else:
+            level = "STABLE"
+
+        return {
+            "stabilityScore": penalty,
+            "stabilityLevel": level,
+            "hpaTriggerEvents": safe_events,
+            "replicaTransitions": len(deltas),
+            "oscillationCount": oscillation_count,
+            "flappingPenalty": round(flapping_penalty, 3),
+            "churnPenalty": round(churn_penalty, 3),
+        }
+
+    # Composite S-Score Calculator (20% of overall OP Assessment Rubric):
+    # Combines Scaling Responsiveness (7/20 = 35%), Resource Elasticity (6/20 = 30%),
+    # and Scaling Stability (7/20 = 35%) into a 0-100 Scalability Score:
+    #   S-Score = 100 * (1 - [w_resp * Responsiveness + w_elas * Elasticity + w_stab * Stability])
+    @staticmethod
+    def compute_scalability_score(
+        pod_spin_up_lag_sec: float = 0.0,
+        observed_rps: float = 0.0,
+        baseline_rps: float = 0.0,
+        pod_replica_count: int = 1,
+        baseline_replicas: int = 1,
+        hpa_trigger_events: int = 0,
+        replica_history: Optional[List[int]] = None,
+        cpu_millicores: float = 0.0,
+        memory_mb: float = 0.0,
+        cpu_limit_millicores: float = 1000.0,
+        memory_limit_mb: float = 512.0,
+        custom_weights: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        total_rubric = sum(SCALABILITY_RUBRIC_WEIGHTS.values())
+        w_resp = float(
+            (custom_weights or {}).get(
+                "scalingResponsiveness",
+                SCALABILITY_RUBRIC_WEIGHTS["scalingResponsiveness"] / total_rubric,
+            )
+        )
+        w_elas = float(
+            (custom_weights or {}).get(
+                "resourceElasticity",
+                SCALABILITY_RUBRIC_WEIGHTS["resourceElasticity"] / total_rubric,
+            )
+        )
+        w_stab = float(
+            (custom_weights or {}).get(
+                "scalingStability",
+                SCALABILITY_RUBRIC_WEIGHTS["scalingStability"] / total_rubric,
+            )
+        )
+        w_sum = max(1e-6, max(0.0, w_resp) + max(0.0, w_elas) + max(0.0, w_stab))
+        norm_weights = {
+            "scalingResponsiveness": round(max(0.0, w_resp) / w_sum, 4),
+            "resourceElasticity": round(max(0.0, w_elas) / w_sum, 4),
+            "scalingStability": round(max(0.0, w_stab) / w_sum, 4),
+        }
+        # Ensure normalized weights sum cleanly to 1.0000
+        diff = round(1.0 - sum(norm_weights.values()), 4)
+        norm_weights["scalingResponsiveness"] = round(
+            norm_weights["scalingResponsiveness"] + diff, 4
+        )
+
+        resp_info = PScoreAndRecommendationEngine.compute_scaling_responsiveness(
+            pod_spin_up_lag_sec=pod_spin_up_lag_sec,
+            cpu_millicores=cpu_millicores,
+            memory_mb=memory_mb,
+            pod_replica_count=pod_replica_count,
+            hpa_trigger_events=hpa_trigger_events,
+            cpu_limit_millicores=cpu_limit_millicores,
+            memory_limit_mb=memory_limit_mb,
+        )
+        elas_info = PScoreAndRecommendationEngine.compute_resource_elasticity(
+            observed_rps=observed_rps,
+            baseline_rps=baseline_rps,
+            pod_replica_count=pod_replica_count,
+            baseline_replicas=baseline_replicas,
+            cpu_millicores=cpu_millicores,
+            memory_mb=memory_mb,
+            cpu_limit_millicores=cpu_limit_millicores,
+            memory_limit_mb=memory_limit_mb,
+        )
+        stab_info = PScoreAndRecommendationEngine.compute_scaling_stability(
+            hpa_trigger_events=hpa_trigger_events,
+            replica_history=replica_history,
+        )
+
+        resp_penalty = float(resp_info["responsivenessScore"])
+        elas_penalty = float(elas_info["elasticityScore"])
+        stab_penalty = float(stab_info["stabilityScore"])
+
+        resp_weighted = resp_penalty * norm_weights["scalingResponsiveness"]
+        elas_weighted = elas_penalty * norm_weights["resourceElasticity"]
+        stab_weighted = stab_penalty * norm_weights["scalingStability"]
+        total_penalty = resp_weighted + elas_weighted + stab_weighted
+
+        s_score = round(max(0.0, min(100.0, 100.0 * (1.0 - total_penalty))), 1)
+        tier_info = PScoreAndRecommendationEngine.map_score_to_tier(s_score)
+
+        return {
+            "sScore": s_score,
+            "maturityTier": tier_info,
+            "weights": norm_weights,
+            "rubricPercentOfOverall": {
+                k: round(v * total_rubric, 2) for k, v in norm_weights.items()
+            },
+            "signals": {
+                "scalingResponsivenessScore": resp_penalty,
+                "scalingResponsivenessLevel": resp_info["responsivenessLevel"],
+                "podSpinUpLagSec": resp_info["podSpinUpLagSec"],
+                "lagPenalty": resp_info["lagPenalty"],
+                "reactionStallPenalty": resp_info["reactionStallPenalty"],
+                "resourceElasticityScore": elas_penalty,
+                "resourceElasticityLevel": elas_info["elasticityLevel"],
+                "podReplicaCount": elas_info["podReplicaCount"],
+                "baselineReplicas": elas_info["baselineReplicas"],
+                "expectedReplicas": elas_info["expectedReplicas"],
+                "elasticityRatio": elas_info["elasticityRatio"],
+                "proportionalityGap": elas_info["proportionalityGap"],
+                "headroomPenalty": elas_info["headroomPenalty"],
+                "scalingStabilityScore": stab_penalty,
+                "scalingStabilityLevel": stab_info["stabilityLevel"],
+                "hpaTriggerEvents": stab_info["hpaTriggerEvents"],
+                "replicaTransitions": stab_info["replicaTransitions"],
+                "oscillationCount": stab_info["oscillationCount"],
+                "flappingPenalty": stab_info["flappingPenalty"],
+                "churnPenalty": stab_info["churnPenalty"],
+            },
+            "subComponents": {
+                "scalingResponsiveness": resp_info,
+                "resourceElasticity": elas_info,
+                "scalingStability": stab_info,
+            },
+            "penalties": {
+                "scalingResponsivenessPenaltyPts": round(resp_weighted * 100.0, 2),
+                "resourceElasticityPenaltyPts": round(elas_weighted * 100.0, 2),
+                "scalingStabilityPenaltyPts": round(stab_weighted * 100.0, 2),
+                "totalPenaltyPts": round(total_penalty * 100.0, 2),
+            },
+        }
+
+    # Combines P-Score (15% Performance rubric) and S-Score (20% Scalability rubric) into the
+    # 35% Operational Performance (OP) Assessment Dimension rollup.
+    @staticmethod
+    def compute_operational_performance_rollup(
+        p_score: float, s_score: float
+    ) -> Dict[str, Any]:
+        safe_p = max(0.0, min(100.0, float(p_score)))
+        safe_s = max(0.0, min(100.0, float(s_score)))
+        perf_max = float(sum(PERF_RUBRIC_WEIGHTS.values()))
+        scale_max = float(sum(SCALABILITY_RUBRIC_WEIGHTS.values()))
+        max_op_pts = perf_max + scale_max
+
+        performance_pts = round((safe_p / 100.0) * perf_max, 2)
+        scalability_pts = round((safe_s / 100.0) * scale_max, 2)
+        total_op_pts = round(performance_pts + scalability_pts, 2)
+        overall_op_score = round((total_op_pts / max(1e-6, max_op_pts)) * 100.0, 1)
+
+        return {
+            "overallOpScore": overall_op_score,
+            "performancePts": performance_pts,
+            "performanceMaxPts": perf_max,
+            "scalabilityPts": scalability_pts,
+            "scalabilityMaxPts": scale_max,
+            "totalOpPts": total_op_pts,
+            "maxOpPts": max_op_pts,
+            "maturityTier": PScoreAndRecommendationEngine.map_score_to_tier(overall_op_score),
+        }
+
     # Computes Tail-Latency amplification (P99/P95) and Application Performance Index (Apdex)
     # assessing user satisfaction against target latency (50ms) and frustration threshold (200ms).
     @staticmethod
@@ -596,6 +1119,7 @@ class PScoreAndRecommendationEngine:
         active_service_count: int,
         throughput_info: Optional[Dict[str, Any]] = None,
         resource_info: Optional[Dict[str, Any]] = None,
+        scalability_info: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         recommendations: List[Dict[str, Any]] = []
 
@@ -793,16 +1317,123 @@ class PScoreAndRecommendationEngine:
                 }
             )
 
+        # Scalability Recommendations (S-Score: Responsiveness 35%, Elasticity 30%, Stability 35%)
+        scale_signals = (scalability_info or {}).get("signals") or {}
+        scale_weights = (scalability_info or {}).get("weights") or self.default_scalability_weights
+
+        # Rule 6: HPA Scaling Responsiveness & Pod Spin-Up Lag
+        resp_score = float(scale_signals.get("scalingResponsivenessScore") or 0.0)
+        spinup_lag = float(scale_signals.get("podSpinUpLagSec") or 0.0)
+        if resp_score >= 0.30:
+            s_gain = round(
+                resp_score * 0.65 * float(scale_weights.get("scalingResponsiveness", 0.35)) * 100.0,
+                2,
+            )
+            s_gain = max(1.5, s_gain)
+            cluster_gain = round(s_gain / n_svcs, 2)
+            recommendations.append(
+                {
+                    "id": f"{service_id}-REC-SCALE-RESP-06",
+                    "ruleId": "REC-SCALE-RESP-06",
+                    "serviceId": service_id,
+                    "category": "SCALING_RESPONSIVENESS",
+                    "title": f"Reduce Pod Spin-Up Lag & Tune HPA Scale-Up Policy on {service_id}",
+                    "impact": "HIGH" if resp_score >= 0.60 else "MEDIUM",
+                    "effort": "MEDIUM",
+                    "description": (
+                        f"Scaling responsiveness penalty is {resp_score:.3f} (Pod Spin-Up Lag={spinup_lag:.1f}s). "
+                        "Using slim container images, fast startup/readiness probes, and aggressive HPA scaleUp policies reduces reaction lag during traffic bursts."
+                    ),
+                    "expectedPScoreImprovement": f"+{s_gain:.1f} S-Score pts on {service_id}",
+                    "expectedSScoreImprovement": f"+{s_gain:.1f} S-Score pts on {service_id}",
+                    "projectedServiceDeltaPts": s_gain,
+                    "projectedClusterDeltaPts": cluster_gain,
+                    "triggerEvidence": (
+                        f"Spin-Up Lag: {spinup_lag:.1f}s | Level: {scale_signals.get('scalingResponsivenessLevel', 'SLOW_SCALING')} | ResponsivenessPenalty: {resp_score:.3f}"
+                    ),
+                }
+            )
+
+        # Rule 7: Resource Elasticity & Replica-to-Traffic Alignment
+        elas_score = float(scale_signals.get("resourceElasticityScore") or 0.0)
+        actual_rep = int(scale_signals.get("podReplicaCount") or 1)
+        expected_rep = float(scale_signals.get("expectedReplicas") or 1.0)
+        if elas_score >= 0.30:
+            s_gain = round(
+                elas_score * 0.60 * float(scale_weights.get("resourceElasticity", 0.30)) * 100.0,
+                2,
+            )
+            s_gain = max(1.5, s_gain)
+            cluster_gain = round(s_gain / n_svcs, 2)
+            recommendations.append(
+                {
+                    "id": f"{service_id}-REC-SCALE-ELAS-07",
+                    "ruleId": "REC-SCALE-ELAS-07",
+                    "serviceId": service_id,
+                    "category": "RESOURCE_ELASTICITY",
+                    "title": f"Align HPA Traffic Metrics & Replica Bounds for {service_id}",
+                    "impact": "HIGH" if elas_score >= 0.60 else "MEDIUM",
+                    "effort": "MEDIUM",
+                    "description": (
+                        f"Resource elasticity penalty is {elas_score:.3f} (Active Replicas={actual_rep} vs Expected={expected_rep:.1f}). "
+                        "Enabling RPS/QPS-based custom metrics scaling (KEDA / Prometheus Adapter) and right-sizing min/max replicas keeps capacity proportional to traffic."
+                    ),
+                    "expectedPScoreImprovement": f"+{s_gain:.1f} S-Score pts on {service_id}",
+                    "expectedSScoreImprovement": f"+{s_gain:.1f} S-Score pts on {service_id}",
+                    "projectedServiceDeltaPts": s_gain,
+                    "projectedClusterDeltaPts": cluster_gain,
+                    "triggerEvidence": (
+                        f"Replicas: {actual_rep} vs Expected: {expected_rep:.1f} | Ratio: {scale_signals.get('elasticityRatio', 1.0)} | ElasticityPenalty: {elas_score:.3f}"
+                    ),
+                }
+            )
+
+        # Rule 8: Scaling Stability & Anti-Thrashing Cooldown
+        stab_score = float(scale_signals.get("scalingStabilityScore") or 0.0)
+        osc_count = int(scale_signals.get("oscillationCount") or 0)
+        hpa_events = int(scale_signals.get("hpaTriggerEvents") or 0)
+        if stab_score >= 0.30:
+            s_gain = round(
+                stab_score * 0.70 * float(scale_weights.get("scalingStability", 0.35)) * 100.0,
+                2,
+            )
+            s_gain = max(1.5, s_gain)
+            cluster_gain = round(s_gain / n_svcs, 2)
+            recommendations.append(
+                {
+                    "id": f"{service_id}-REC-SCALE-STAB-08",
+                    "ruleId": "REC-SCALE-STAB-08",
+                    "serviceId": service_id,
+                    "category": "SCALING_STABILITY",
+                    "title": f"Add HPA Scale-Down Stabilization Window to Stop Thrashing on {service_id}",
+                    "impact": "HIGH" if stab_score >= 0.60 else "MEDIUM",
+                    "effort": "LOW",
+                    "description": (
+                        f"Scaling stability penalty is {stab_score:.3f} ({osc_count} direction reversals, {hpa_events} HPA triggers). "
+                        "Configuring behavior.scaleDown.stabilizationWindowSeconds (e.g., 300s) and percentage rate limits prevents pod flapping."
+                    ),
+                    "expectedPScoreImprovement": f"+{s_gain:.1f} S-Score pts on {service_id}",
+                    "expectedSScoreImprovement": f"+{s_gain:.1f} S-Score pts on {service_id}",
+                    "projectedServiceDeltaPts": s_gain,
+                    "projectedClusterDeltaPts": cluster_gain,
+                    "triggerEvidence": (
+                        f"Oscillations: {osc_count} | HPA Events: {hpa_events} | StabilityPenalty: {stab_score:.3f}"
+                    ),
+                }
+            )
+
         return recommendations
 
-    # Executes end-to-end cluster performance evaluation: aggregates drift, fan-out, and anomaly
-    # scores across active services, computes the composite P-Score, and generates prescriptive remediations.
+    # Executes end-to-end cluster operational performance evaluation: aggregates 5-component P-Score,
+    # 3-component S-Score, combined 35% OP rollup, AHP validations, and prescriptive remediations.
     def evaluate_cluster_pscore(
         self,
         requested_services: Optional[List[str]] = None,
         latest_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
         custom_weights: Optional[Dict[str, float]] = None,
         pairwise_judgments: Optional[Dict[str, Optional[float]]] = None,
+        scalability_weights: Optional[Dict[str, float]] = None,
+        scalability_pairwise_judgments: Optional[Dict[str, Optional[float]]] = None,
     ) -> Dict[str, Any]:
         start_t = time.perf_counter()
 
@@ -834,6 +1465,35 @@ class PScoreAndRecommendationEngine:
         )
         weights = ahp_info["normalizedWeights"]
 
+        sw_resp = float(
+            (scalability_weights or {}).get(
+                "scalingResponsiveness",
+                self.default_scalability_weights["scalingResponsiveness"],
+            )
+        )
+        sw_elas = float(
+            (scalability_weights or {}).get(
+                "resourceElasticity",
+                self.default_scalability_weights["resourceElasticity"],
+            )
+        )
+        sw_stab = float(
+            (scalability_weights or {}).get(
+                "scalingStability",
+                self.default_scalability_weights["scalingStability"],
+            )
+        )
+        spw = scalability_pairwise_judgments or {}
+        scalability_ahp_info = self.compute_scalability_ahp_validation(
+            sw_resp,
+            sw_elas,
+            sw_stab,
+            a12=spw.get("a12"),
+            a13=spw.get("a13"),
+            a23=spw.get("a23"),
+        )
+        norm_scale_weights = scalability_ahp_info["normalizedWeights"]
+
         # 1. Discover active services
         services: List[str] = []
         discovery = self._fetch_json("/api/telemetry/discovered-services") or {}
@@ -845,14 +1505,21 @@ class PScoreAndRecommendationEngine:
             services = app_svcs if app_svcs else all_svcs
 
         if not services:
+            empty_op = self.compute_operational_performance_rollup(0.0, 0.0)
             return {
-                "engine": "Python FastAPI Composite P-Score & Recommendation Engine",
+                "engine": "Python FastAPI Composite P-Score, S-Score & Recommendation Engine",
                 "evaluatedAt": int(time.time() * 1000),
                 "overallPScore": 0.0,
+                "overallSScore": 0.0,
+                "overallOpScore": 0.0,
                 "maturityScore": 0.0,
                 "maturityTier": self.map_score_to_tier(0.0),
+                "scalabilityMaturityTier": self.map_score_to_tier(0.0),
+                "opRubricRollup": empty_op,
                 "weights": weights,
+                "scalabilityWeights": norm_scale_weights,
                 "ahpValidation": ahp_info,
+                "scalabilityAhpValidation": scalability_ahp_info,
                 "pScoreHistory": self.pscore_history,
                 "serviceEvaluations": [],
                 "recommendations": [],
@@ -1016,6 +1683,68 @@ class PScoreAndRecommendationEngine:
             p_score = round(max(0.0, min(100.0, 100.0 * (1.0 - total_penalty))), 1)
             tier_info = self.map_score_to_tier(p_score)
 
+            # Scalability Evaluation (S-Score: 20% of overall OP Assessment Rubric)
+            raw_replicas = int(k8s.get("podReplicaCount") or 0)
+            raw_hpa_events = int(k8s.get("hpaTriggerEvents") or 0)
+            raw_spinup_lag = float(k8s.get("podSpinUpLagSec") or 0.0)
+            override_k8s = (override or {}).get("scalability") if isinstance(override, dict) else None
+            if isinstance(override_k8s, dict):
+                if override_k8s.get("podReplicaCount") is not None:
+                    raw_replicas = int(override_k8s["podReplicaCount"])
+                if override_k8s.get("hpaTriggerEvents") is not None:
+                    raw_hpa_events = int(override_k8s["hpaTriggerEvents"])
+                if override_k8s.get("podSpinUpLagSec") is not None:
+                    raw_spinup_lag = float(override_k8s["podSpinUpLagSec"])
+
+            effective_replicas = raw_replicas if raw_replicas > 0 else 1
+            scaling_window = self._record_scaling_sample(
+                svc_id, effective_replicas, raw_hpa_events, obs_rps
+            )
+            peak_util = max(
+                min(1.0, max(0.0, cpu_m_val) / 1000.0),
+                min(1.0, max(0.0, mem_mb_val) / 512.0),
+            )
+            if svc_id not in self.scalability_rps_baselines:
+                if prev_base_rps > 0.0:
+                    self.scalability_rps_baselines[svc_id] = prev_base_rps
+                elif obs_rps > 0.0:
+                    self.scalability_rps_baselines[svc_id] = (
+                        obs_rps * (0.50 / peak_util) if peak_util > 0.70 else obs_rps
+                    )
+            elif (
+                obs_rps > 0.0
+                and peak_util <= 0.65
+                and live_err_rate < 0.05
+                and effective_replicas == scaling_window["baselineReplicas"]
+            ):
+                self.scalability_rps_baselines[svc_id] = round(
+                    0.8 * self.scalability_rps_baselines[svc_id] + 0.2 * obs_rps, 2
+                )
+
+            scale_baseline_rps = self.scalability_rps_baselines.get(svc_id, baseline_rps)
+            if isinstance(override_k8s, dict) and override_k8s.get("baselineRps") is not None:
+                scale_baseline_rps = float(override_k8s["baselineRps"])
+
+            override_history = (
+                override_k8s.get("replicaHistory")
+                if isinstance(override_k8s, dict) and isinstance(override_k8s.get("replicaHistory"), list)
+                else None
+            )
+            scalability_info = self.compute_scalability_score(
+                pod_spin_up_lag_sec=raw_spinup_lag,
+                observed_rps=obs_rps,
+                baseline_rps=scale_baseline_rps,
+                pod_replica_count=effective_replicas,
+                baseline_replicas=scaling_window["baselineReplicas"],
+                hpa_trigger_events=scaling_window["hpaEventsInWindow"],
+                replica_history=override_history or scaling_window["replicaHistory"],
+                cpu_millicores=cpu_m_val,
+                memory_mb=mem_mb_val,
+                custom_weights=norm_scale_weights,
+            )
+            s_score = float(scalability_info["sScore"])
+            op_rollup = self.compute_operational_performance_rollup(p_score, s_score)
+
             avg_lat = float(prom.get("avgResponseTimeMs") or 0.0)
             p95_lat = float(prom.get("p95LatencyMs") or 0.0)
             p99_lat = float(prom.get("p99LatencyMs") or 0.0)
@@ -1032,6 +1761,7 @@ class PScoreAndRecommendationEngine:
                 active_count,
                 throughput_info=throughput_info,
                 resource_info=resource_info,
+                scalability_info=scalability_info,
             )
             all_recommendations.extend(recs)
 
@@ -1051,8 +1781,13 @@ class PScoreAndRecommendationEngine:
                     "serviceId": svc_id,
                     "hasTelemetry": has_telemetry,
                     "pScore": p_score,
+                    "sScore": s_score,
+                    "opScore": op_rollup["overallOpScore"],
                     "maturityTier": tier_info,
+                    "scalabilityTier": scalability_info["maturityTier"],
+                    "opRubricRollup": op_rollup,
                     "apdexAndTail": apdex_tail,
+                    "scalability": scalability_info,
                     "signals": {
                         "driftScore": drift_score,
                         "driftLevel": drift_info.get("driftLevel", "NO_DRIFT"),
@@ -1092,6 +1827,12 @@ class PScoreAndRecommendationEngine:
                         "isAnomaly": bool(anom_res.get("is_anomaly")),
                         "prefiltered": bool(anom_res.get("prefiltered")),
                         "featureAttributions": anom_res.get("feature_attributions"),
+                        "scalingResponsivenessScore": scalability_info["signals"]["scalingResponsivenessScore"],
+                        "scalingResponsivenessLevel": scalability_info["signals"]["scalingResponsivenessLevel"],
+                        "resourceElasticityScore": scalability_info["signals"]["resourceElasticityScore"],
+                        "resourceElasticityLevel": scalability_info["signals"]["resourceElasticityLevel"],
+                        "scalingStabilityScore": scalability_info["signals"]["scalingStabilityScore"],
+                        "scalingStabilityLevel": scalability_info["signals"]["scalingStabilityLevel"],
                     },
                     "penalties": {
                         "driftPenaltyPts": round(drift_penalty * 100.0, 2),
@@ -1109,6 +1850,9 @@ class PScoreAndRecommendationEngine:
                         "p99LatencyMs": p99_lat,
                         "rps": obs_rps,
                         "uptimeSeconds": round(uptime_sec, 1),
+                        "podReplicaCount": effective_replicas,
+                        "hpaTriggerEvents": scaling_window["hpaEventsInWindow"],
+                        "podSpinUpLagSec": round(raw_spinup_lag, 2),
                     },
                 }
             )
@@ -1117,6 +1861,9 @@ class PScoreAndRecommendationEngine:
         if active_evals:
             overall_p_score = round(
                 sum(e["pScore"] for e in active_evals) / len(active_evals), 1
+            )
+            overall_s_score = round(
+                sum(e["sScore"] for e in active_evals) / len(active_evals), 1
             )
             avg_drift_score = round(
                 sum(e["signals"]["driftScore"] for e in active_evals)
@@ -1143,6 +1890,21 @@ class PScoreAndRecommendationEngine:
                 / len(active_evals),
                 3,
             )
+            avg_resp_score = round(
+                sum(e["signals"]["scalingResponsivenessScore"] for e in active_evals)
+                / len(active_evals),
+                3,
+            )
+            avg_elas_score = round(
+                sum(e["signals"]["resourceElasticityScore"] for e in active_evals)
+                / len(active_evals),
+                3,
+            )
+            avg_stab_score = round(
+                sum(e["signals"]["scalingStabilityScore"] for e in active_evals)
+                / len(active_evals),
+                3,
+            )
             cluster_apdex = round(
                 sum(e["apdexAndTail"]["apdexScore"] for e in active_evals)
                 / len(active_evals),
@@ -1155,19 +1917,31 @@ class PScoreAndRecommendationEngine:
             )
         else:
             overall_p_score = 0.0
+            overall_s_score = 0.0
             avg_drift_score = 0.0
             avg_fanout_score = 0.0
             avg_throughput_score = 0.0
             avg_resource_score = 0.0
             avg_anomaly_score = 0.0
+            avg_resp_score = 0.0
+            avg_elas_score = 0.0
+            avg_stab_score = 0.0
             cluster_apdex = 0.0
             cluster_tail_ratio = 1.0
+
+        cluster_op_rollup = self.compute_operational_performance_rollup(
+            overall_p_score, overall_s_score
+        )
+        overall_op_score = cluster_op_rollup["overallOpScore"]
 
         drift_health = round(100.0 * (1.0 - avg_drift_score), 1)
         fanout_health = round(100.0 * (1.0 - avg_fanout_score), 1)
         throughput_health = round(100.0 * (1.0 - avg_throughput_score), 1)
         resource_health = round(100.0 * (1.0 - avg_resource_score), 1)
         anomaly_health = round(100.0 * (1.0 - avg_anomaly_score), 1)
+        responsiveness_health = round(100.0 * (1.0 - avg_resp_score), 1)
+        elasticity_health = round(100.0 * (1.0 - avg_elas_score), 1)
+        stability_health = round(100.0 * (1.0 - avg_stab_score), 1)
 
         history_records = self._record_pscore_snapshot(
             overall_p_score,
@@ -1177,19 +1951,30 @@ class PScoreAndRecommendationEngine:
             cluster_apdex,
             throughput_health=throughput_health,
             resource_health=resource_health,
+            overall_sscore=overall_s_score,
+            overall_op_score=overall_op_score,
+            responsiveness_health=responsiveness_health,
+            elasticity_health=elasticity_health,
+            stability_health=stability_health,
         )
         maturity_score = self._maturity_score_from_history(history_records)
 
         eval_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
 
         return {
-            "engine": "Python 3.11 FastAPI 5-Component Composite P-Score, AHP & XAI Recommendation Engine",
+            "engine": "Python 3.11 FastAPI 5-Component P-Score, 3-Component S-Score, AHP & XAI Recommendation Engine",
             "evaluatedAt": int(time.time() * 1000),
             "evaluationLatencyMs": eval_ms,
             "overallPScore": overall_p_score,
+            "overallSScore": overall_s_score,
+            "overallOpScore": overall_op_score,
             "maturityScore": maturity_score,
             "maturityTier": self.map_score_to_tier(maturity_score),
+            "scalabilityMaturityTier": self.map_score_to_tier(overall_s_score),
+            "opMaturityTier": cluster_op_rollup["maturityTier"],
+            "opRubricRollup": cluster_op_rollup,
             "weights": weights,
+            "scalabilityWeights": norm_scale_weights,
             "opAssessmentRubric": {
                 "performanceTotalPct": sum(PERF_RUBRIC_WEIGHTS.values()),
                 "scalabilityTotalPct": sum(SCALABILITY_RUBRIC_WEIGHTS.values()),
@@ -1198,6 +1983,7 @@ class PScoreAndRecommendationEngine:
                 "scalabilitySubComponents": SCALABILITY_RUBRIC_WEIGHTS,
             },
             "ahpValidation": ahp_info,
+            "scalabilityAhpValidation": scalability_ahp_info,
             "clusterApdex": {
                 "apdexScore": cluster_apdex,
                 "tailLatencyRatio": cluster_tail_ratio,
@@ -1222,6 +2008,14 @@ class PScoreAndRecommendationEngine:
                 "avgAnomalyPenalty": avg_anomaly_score,
                 "avgApdexScore": cluster_apdex,
                 "avgTailLatencyRatio": cluster_tail_ratio,
+            },
+            "clusterScalabilitySubScores": {
+                "scalingResponsivenessHealthScore": responsiveness_health,
+                "resourceElasticityHealthScore": elasticity_health,
+                "scalingStabilityHealthScore": stability_health,
+                "avgResponsivenessPenalty": avg_resp_score,
+                "avgElasticityPenalty": avg_elas_score,
+                "avgStabilityPenalty": avg_stab_score,
             },
             "pScoreHistory": history_records,
             "discoveredServices": discovery,
