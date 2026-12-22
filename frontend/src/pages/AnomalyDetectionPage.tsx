@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { PageContainer } from '../components/layout/PageContainer';
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card';
 import {
   Activity,
   AlertTriangle,
@@ -26,6 +25,12 @@ import {
   PerformanceFlowHeader,
   PerformanceStepFooter
 } from '../components/performace/PerformanceFlowNav';
+import {
+  EditorialHighlight,
+  EditorialNodesDoodle,
+  EditorialSparkle,
+  ShellBackdropArc
+} from '../components/performace/PerformanceEditorialAccents';
 
 export const AnomalyDetectionPage: React.FC = () => {
   const [health, setHealth] = useState<AnomalyServiceHealth | null>(null);
@@ -239,12 +244,12 @@ export const AnomalyDetectionPage: React.FC = () => {
 
   if (isLoading && !health) {
     return (
-      <PageContainer className="space-y-6">
+      <PageContainer className="perf-editorial-page max-w-[1280px] px-5 sm:px-10 lg:px-12 py-8 sm:py-10 space-y-10">
         <PerformanceFlowHeader currentStep="anomaly" />
-        <div className="flex h-96 flex-col items-center justify-center space-y-4 rounded-xl border border-border bg-surface p-8 text-center">
-          <RefreshCw className="h-8 w-8 animate-spin text-brand-perf" />
-          <h2 className="text-lg font-medium text-text-primary">Connecting to Anomaly Detection Engine...</h2>
-          <p className="max-w-md text-sm text-text-secondary">
+        <div className="flex h-96 flex-col items-center justify-center space-y-4 perf-card p-10 text-center">
+          <RefreshCw className="h-8 w-8 animate-spin text-[#60A5FA]" />
+          <h2 className="font-serif-editorial text-xl font-medium text-zinc-100">Connecting to Anomaly Detection Engine...</h2>
+          <p className="max-w-md text-sm text-zinc-400 leading-relaxed">
             Checking FastAPI service on port 8000 and pulling cluster metrics.
           </p>
         </div>
@@ -255,23 +260,23 @@ export const AnomalyDetectionPage: React.FC = () => {
 
   if (error && !health) {
     return (
-      <PageContainer className="space-y-6">
+      <PageContainer className="perf-editorial-page max-w-[1280px] px-5 sm:px-10 lg:px-12 py-8 sm:py-10 space-y-10">
         <PerformanceFlowHeader currentStep="anomaly" />
-        <div className="flex flex-col items-center justify-center rounded-xl border border-rose-500/20 bg-rose-500/5 p-12 text-center">
+        <div className="flex flex-col items-center justify-center rounded-[28px] border border-rose-500/25 bg-rose-500/[0.05] p-14 text-center">
           <ServerCrash className="h-12 w-12 text-rose-400" />
-          <h3 className="mt-4 text-lg font-semibold text-rose-300">FastAPI Anomaly Service Offline (Port 8000)</h3>
-          <p className="mt-2 max-w-lg text-sm text-text-secondary leading-relaxed">
+          <h3 className="mt-5 font-serif-editorial text-2xl font-semibold text-rose-200">FastAPI Anomaly Service Offline (Port 8000)</h3>
+          <p className="mt-2.5 max-w-lg text-sm text-zinc-400 leading-relaxed">
             {error || 'Unable to connect to the Isolation Forest model on http://localhost:8000.'}
           </p>
-          <div className="mt-6 rounded-lg border border-border bg-surface p-4 text-left font-mono text-xs text-text-secondary">
-            <p className="font-semibold text-text-primary">To start the anomaly detection backend container:</p>
-            <p className="mt-1 text-emerald-400">docker start pscore-anomaly-detection</p>
+          <div className="mt-7 perf-inner-tile px-5 py-4 text-left font-mono text-xs text-zinc-400">
+            <p className="font-semibold text-zinc-200">To start the anomaly detection backend container:</p>
+            <p className="mt-1.5 text-emerald-400">docker start pscore-anomaly-detection</p>
           </div>
           <button
             type="button"
             onClick={() => initServices()}
             disabled={isRefreshing}
-            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-brand-perf px-4 py-2 text-xs font-semibold text-slate-950 hover:opacity-90"
+            className="mt-7 perf-pill-primary px-6 py-2.5 text-xs"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             Refresh Now
@@ -287,14 +292,14 @@ export const AnomalyDetectionPage: React.FC = () => {
   const score = evaluation?.prediction?.anomaly_score ?? 0;
 
   const getScoreColor = () => {
-    if (isPrefiltered) return 'text-sky-400';
+    if (isPrefiltered) return 'text-[#60A5FA]';
     if (score >= 0.5) return 'text-rose-400';
-    if (score >= 0.25) return 'text-amber-400';
+    if (score >= 0.25) return 'text-[#F5C451]';
     return 'text-emerald-400';
   };
 
   return (
-    <PageContainer className="space-y-6">
+    <PageContainer className="perf-editorial-page max-w-[1280px] px-5 sm:px-10 lg:px-12 py-8 sm:py-10 space-y-10">
       {/* Unified Pipeline Flow Header */}
       <PerformanceFlowHeader
         currentStep="anomaly"
@@ -304,358 +309,377 @@ export const AnomalyDetectionPage: React.FC = () => {
         onAddService={handleAddService}
       />
 
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-amber-400">
-              Step 1C — Sub-Engine 3: Unsupervised ML Runtime Anomaly (20% P-Score Weight)
-            </p>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">
+      {/* Editorial Hero Shell */}
+      <section className="perf-shell p-7 sm:p-10 lg:p-12 space-y-6">
+        <ShellBackdropArc />
+
+        <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="perf-eyebrow">Automated Health Alerts · 20% Weight</span>
+            <EditorialNodesDoodle />
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              FastAPI :8000 Online
+              Detector Online
             </span>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-400">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3 py-1 text-[11px] font-medium text-sky-300">
               {health?.model_source === 'deathstarbench_trained'
-                ? `DeathStarBench Trained (${(health.trained_samples_count ?? 0).toLocaleString()} baseline samples)`
-                : 'Isolation Forest Trained'}
+                ? `AI Model Ready (${(health.trained_samples_count ?? 0).toLocaleString()} samples)`
+                : 'AI Model Ready'}
             </span>
             {health?.benchmark_summary?.precision !== undefined && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-0.5 font-mono text-[11px] text-violet-300">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/10 px-3 py-1 font-mono text-[11px] text-violet-300">
                 P: {(health.benchmark_summary.precision * 100).toFixed(1)}% · AUC: {(health.benchmark_summary.rocAuc ?? 0).toFixed(2)} · 90s Filter: {health.benchmark_summary.coldStartFilterAccuracyPercent ?? 100}%
               </span>
             )}
           </div>
-          <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-text-primary">
-            Performance Anomaly Detection &amp; 90s Startup Filter
-          </h1>
-          <p className="mt-1 max-w-3xl text-sm text-text-secondary">
-            Consumes the normalized 4D feature vector from Step 2, applies the Cao &amp; Long 90-second pod-startup exclusion filter, and outputs the ML Anomaly Penalty (20% weight) with XAI attribution.
-          </p>
+
+          <div className="flex items-center gap-3">
+            {lastRefreshed && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-3.5 py-1.5 font-mono text-xs text-zinc-400">
+                <Clock className="h-3.5 w-3.5 text-zinc-500" />
+                {lastRefreshed.toLocaleTimeString()}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedServiceId) evaluateSelectedService(selectedServiceId);
+              }}
+              disabled={isRefreshing}
+              className="perf-pill-primary px-5 py-2 text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              Evaluate Live
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          {lastRefreshed && (
-            <span className="flex items-center gap-1 text-xs text-text-muted">
-              <Clock className="h-3 w-3" />
-              {lastRefreshed.toLocaleTimeString()}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              if (selectedServiceId) evaluateSelectedService(selectedServiceId);
-            }}
-            disabled={isRefreshing}
-            className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-secondary px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-secondary/80 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-brand-perf' : ''}`} />
-            Evaluate Live
-          </button>
+        <div className="relative z-10 space-y-3 max-w-2xl">
+          <h1 className="text-3xl sm:text-4xl lg:text-[42px] font-medium tracking-[-0.03em] leading-[1.15] text-zinc-100">
+            Unusual{' '}
+            <EditorialHighlight accent="amber" underline="wave">
+              activity
+            </EditorialHighlight>{' '}
+            &amp; ML{' '}
+            <EditorialHighlight accent="blue" underline="none">
+              detection
+            </EditorialHighlight>
+            .
+          </h1>
+          <p className="text-[15px] leading-[1.7] text-zinc-400">
+            Automatically spots sudden spikes in CPU, memory, response time, or errors, while ignoring normal warm-up activity during the first 90 seconds after a service starts.
+          </p>
         </div>
-      </div>
+      </section>
 
       {evaluation && (
         <>
-          {/* 4 Focused KPI Cards */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <Card className="bg-surface border-border">
-              <CardContent className="p-5">
-                <div className="flex items-center justify-between text-text-muted">
-                  <span className="text-xs font-medium uppercase tracking-wider">Detection Status</span>
-                  {isPrefiltered ? (
-                    <ShieldCheck className="h-4 w-4 text-sky-400" />
-                  ) : isAnomaly ? (
-                    <ShieldAlert className="h-4 w-4 text-rose-400" />
-                  ) : (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                  )}
-                </div>
-                <div className="mt-3">
-                  {isPrefiltered ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-xs font-bold text-sky-400">
-                      PREFILTERED (STARTUP)
-                    </span>
-                  ) : isAnomaly ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-bold text-rose-400 animate-pulse">
-                      ANOMALY DETECTED
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-bold text-emerald-400">
-                      NORMAL OPERATION
-                    </span>
-                  )}
-                </div>
-                <p className="mt-2 text-xs text-text-secondary font-mono truncate">
-                  {evaluation.prediction.reason}
-                </p>
-              </CardContent>
-            </Card>
-
-            <Card className="bg-surface border-border">
-              <CardContent className="p-5">
-                <div className="flex items-center justify-between text-text-muted">
-                  <span className="text-xs font-medium uppercase tracking-wider">ML Penalty (20% Wt)</span>
-                  <Flame className={`h-4 w-4 ${getScoreColor()}`} />
-                </div>
-                <div className="mt-3 flex items-baseline gap-1.5">
-                  <span className={`text-3xl font-bold tracking-tight font-mono ${getScoreColor()}`}>
-                    {score.toFixed(3)}
+          {/* 4 Spacious KPI Cards */}
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="perf-card perf-card-lift p-6 space-y-4">
+              <div className="flex items-center justify-between text-zinc-500">
+                <span className="perf-eyebrow">Detection Status</span>
+                {isPrefiltered ? (
+                  <ShieldCheck className="h-4 w-4 text-sky-400" />
+                ) : isAnomaly ? (
+                  <ShieldAlert className="h-4 w-4 text-rose-400" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                )}
+              </div>
+              <div>
+                {isPrefiltered ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/12 px-3.5 py-1 text-xs font-semibold text-sky-300">
+                    PREFILTERED (STARTUP)
                   </span>
-                  <span className="text-sm font-medium text-text-muted">/ 1.000</span>
-                </div>
-                <p className="mt-1 text-xs text-text-secondary">
-                  {score >= 0.5 ? 'Severe deviation from cluster baseline' : score >= 0.25 ? 'Moderate workload drift' : 'Within normal bounds'}
-                </p>
-              </CardContent>
-            </Card>
-
-            <Card className="bg-surface border-border">
-              <CardContent className="p-5">
-                <div className="flex items-center justify-between text-text-muted">
-                  <span className="text-xs font-medium uppercase tracking-wider">Cao &amp; Long Filter</span>
-                  <Clock className="h-4 w-4 text-sky-400" />
-                </div>
-                <div className="mt-3 flex items-baseline gap-1.5">
-                  <span className="text-2xl font-bold tracking-tight text-text-primary font-mono">
-                    {evaluation.rawMetrics.uptimeSeconds}s
+                ) : isAnomaly ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-3.5 py-1 text-xs font-semibold text-rose-300 animate-pulse">
+                    ANOMALY DETECTED
                   </span>
-                  <span className="text-xs font-medium text-text-muted">(Threshold: 90s)</span>
-                </div>
-                <p className="mt-1 text-xs text-text-secondary">
-                  {evaluation.rawMetrics.uptimeSeconds < 90
-                    ? 'Startup spike suppressed (FPR 72.5% reduction)'
-                    : 'Evaluated past 90s warmup window'}
-                </p>
-              </CardContent>
-            </Card>
-
-            <Card className="bg-surface border-border">
-              <CardContent className="p-5">
-                <div className="flex items-center justify-between text-text-muted">
-                  <span className="text-xs font-medium uppercase tracking-wider">Decision Function</span>
-                  <Activity className="h-4 w-4 text-brand-perf" />
-                </div>
-                <div className="mt-3 flex items-baseline gap-1.5">
-                  <span className="text-2xl font-bold tracking-tight text-text-primary font-mono">
-                    {evaluation.prediction.decision_function_score.toFixed(4)}
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3.5 py-1 text-xs font-semibold text-emerald-300">
+                    NORMAL OPERATION
                   </span>
-                </div>
-                <p className="mt-1 text-xs text-text-secondary">
-                  Negative score denotes Isolation Forest outlier
-                </p>
-              </CardContent>
-            </Card>
+                )}
+              </div>
+              <p className="text-xs text-zinc-400 font-mono truncate">
+                {evaluation.prediction.reason}
+              </p>
+            </div>
+
+            <div className="perf-card perf-card-lift p-6 space-y-4">
+              <div className="flex items-center justify-between text-zinc-500">
+                <span className="perf-eyebrow">ML Penalty · 20%</span>
+                <Flame className={`h-4 w-4 ${getScoreColor()}`} />
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <span className={`text-3xl font-bold tracking-tight font-mono ${getScoreColor()}`}>
+                  {score.toFixed(3)}
+                </span>
+                <span className="text-sm font-mono text-zinc-500">/ 1.000</span>
+              </div>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {score >= 0.5 ? 'Severe deviation from cluster baseline' : score >= 0.25 ? 'Moderate workload drift' : 'Within normal bounds'}
+              </p>
+            </div>
+
+            <div className="perf-card perf-card-lift p-6 space-y-4">
+              <div className="flex items-center justify-between text-zinc-500">
+                <span className="perf-eyebrow">Cao &amp; Long Filter</span>
+                <Clock className="h-4 w-4 text-[#60A5FA]" />
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-3xl font-bold tracking-tight text-zinc-100 font-mono">
+                  {evaluation.rawMetrics.uptimeSeconds}s
+                </span>
+                <span className="text-xs font-mono text-zinc-500">(90s limit)</span>
+              </div>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {evaluation.rawMetrics.uptimeSeconds < 90
+                  ? 'Startup spike suppressed (FPR 72.5% reduction)'
+                  : 'Evaluated past 90s warmup window'}
+              </p>
+            </div>
+
+            <div className="perf-card perf-card-lift p-6 space-y-4">
+              <div className="flex items-center justify-between text-zinc-500">
+                <span className="perf-eyebrow">Decision Function</span>
+                <Activity className="h-4 w-4 text-[#FB923C]" />
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-3xl font-bold tracking-tight text-zinc-100 font-mono">
+                  {evaluation.prediction.decision_function_score.toFixed(4)}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Negative score denotes Isolation Forest outlier
+              </p>
+            </div>
           </div>
 
           {/* 4-Dimensional Feature Vector Breakdown */}
-          <Card className="bg-surface border-border">
-            <CardHeader className="border-b border-border/60 pb-3">
-              <CardTitle className="text-sm font-semibold flex items-center justify-between text-text-primary">
-                <span className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-brand-perf" />
-                  4-Dimensional Normalized Feature Vector (From Step 2)
-                </span>
-                <span className="text-xs font-mono font-normal text-text-muted">
+          <div className="perf-card p-6 sm:p-8 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-5">
+              <div className="space-y-1">
+                <span className="perf-eyebrow">Model Feature Space</span>
+                <h2 className="text-xl font-medium flex items-center gap-2.5 text-zinc-100">
+                  <Layers className="h-5 w-5 text-[#60A5FA]" />
+                  <span>
+                    4-Dimensional Normalized{' '}
+                    <span className="font-serif-editorial font-semibold text-[#60A5FA]">Feature Vector</span>
+                  </span>
+                </h2>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <span className="rounded-full border border-white/[0.09] bg-white/[0.03] px-3.5 py-1 font-mono text-xs text-zinc-300">
                   Target: {evaluation.serviceId}
                 </span>
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="p-6">
-              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-lg border border-border/80 bg-surface-secondary/30 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs text-text-muted">
-                    <span className="flex items-center gap-1.5 font-medium text-text-primary">
-                      <Cpu className="h-3.5 w-3.5 text-brand-perf" /> CPU Utilization
-                    </span>
-                    <span className="font-mono text-brand-perf font-semibold">
-                      {evaluation.normalizedFeatures.cpuNorm.toFixed(3)}
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-surface-secondary overflow-hidden">
-                    <div
-                      className="h-full bg-brand-perf transition-all duration-500 rounded-full"
-                      style={{ width: `${evaluation.normalizedFeatures.cpuNorm * 100}%` }}
-                    />
-                  </div>
-                  <p className="text-[11px] font-mono text-text-muted">
-                    Raw: {evaluation.rawMetrics.cpuMillicores} millicores
-                  </p>
-                </div>
+                <EditorialSparkle className="h-4 w-4" />
+              </div>
+            </div>
 
-                <div className="rounded-lg border border-border/80 bg-surface-secondary/30 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs text-text-muted">
-                    <span className="flex items-center gap-1.5 font-medium text-text-primary">
-                      <Layers className="h-3.5 w-3.5 text-sky-400" /> Memory Footprint
-                    </span>
-                    <span className="font-mono text-sky-400 font-semibold">
-                      {evaluation.normalizedFeatures.memoryNorm.toFixed(3)}
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-surface-secondary overflow-hidden">
-                    <div
-                      className="h-full bg-sky-400 transition-all duration-500 rounded-full"
-                      style={{ width: `${evaluation.normalizedFeatures.memoryNorm * 100}%` }}
-                    />
-                  </div>
-                  <p className="text-[11px] font-mono text-text-muted">
-                    Raw: {evaluation.rawMetrics.memoryMB} MB
-                  </p>
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="perf-inner-tile p-5 space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2 font-medium text-zinc-200">
+                    <Cpu className="h-4 w-4 text-[#FB923C]" /> CPU Utilization
+                  </span>
+                  <span className="font-mono text-[#FB923C] font-bold">
+                    {evaluation.normalizedFeatures.cpuNorm.toFixed(3)}
+                  </span>
                 </div>
-
-                <div className="rounded-lg border border-border/80 bg-surface-secondary/30 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs text-text-muted">
-                    <span className="flex items-center gap-1.5 font-medium text-text-primary">
-                      <Zap className="h-3.5 w-3.5 text-amber-400" /> P95 Latency
-                    </span>
-                    <span className="font-mono text-amber-400 font-semibold">
-                      {evaluation.normalizedFeatures.latencyNorm.toFixed(3)}
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-surface-secondary overflow-hidden">
-                    <div
-                      className="h-full bg-amber-400 transition-all duration-500 rounded-full"
-                      style={{ width: `${evaluation.normalizedFeatures.latencyNorm * 100}%` }}
-                    />
-                  </div>
-                  <p className="text-[11px] font-mono text-text-muted">
-                    Raw: {evaluation.rawMetrics.p95LatencyMs.toFixed(1)} ms
-                  </p>
+                <div className="h-2 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                  <div
+                    className="h-full bg-[#FB923C] transition-all duration-500 rounded-full"
+                    style={{ width: `${evaluation.normalizedFeatures.cpuNorm * 100}%` }}
+                  />
                 </div>
-
-                <div className="rounded-lg border border-border/80 bg-surface-secondary/30 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs text-text-muted">
-                    <span className="flex items-center gap-1.5 font-medium text-text-primary">
-                      <AlertTriangle className="h-3.5 w-3.5 text-rose-400" /> Error Rate
-                    </span>
-                    <span className="font-mono text-rose-400 font-semibold">
-                      {evaluation.normalizedFeatures.errorRate.toFixed(3)}
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-surface-secondary overflow-hidden">
-                    <div
-                      className="h-full bg-rose-400 transition-all duration-500 rounded-full"
-                      style={{ width: `${evaluation.normalizedFeatures.errorRate * 100}%` }}
-                    />
-                  </div>
-                  <p className="text-[11px] font-mono text-text-muted">
-                    Raw: {evaluation.rawMetrics.errorCount} errors
-                  </p>
-                </div>
+                <p className="text-xs font-mono text-zinc-500">
+                  Raw: {evaluation.rawMetrics.cpuMillicores} millicores
+                </p>
               </div>
 
-              {evaluation.prediction.feature_attributions && (
-                <div className="mt-5 rounded-lg border border-brand-perf/30 bg-brand-perf/5 p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-brand-perf flex items-center gap-1.5">
-                      <Zap className="h-3.5 w-3.5" /> Explainable AI (XAI) — Isolation Forest Feature Attribution
-                    </span>
-                    <span className="rounded bg-surface border border-border px-2.5 py-0.5 font-mono text-xs text-text-primary">
-                      Dominant Driver:{' '}
-                      <strong className="text-brand-perf">
-                        {evaluation.prediction.feature_attributions.dominantDriver}
-                      </strong>
+              <div className="perf-inner-tile p-5 space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2 font-medium text-zinc-200">
+                    <Layers className="h-4 w-4 text-[#60A5FA]" /> Memory Footprint
+                  </span>
+                  <span className="font-mono text-[#60A5FA] font-bold">
+                    {evaluation.normalizedFeatures.memoryNorm.toFixed(3)}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                  <div
+                    className="h-full bg-[#60A5FA] transition-all duration-500 rounded-full"
+                    style={{ width: `${evaluation.normalizedFeatures.memoryNorm * 100}%` }}
+                  />
+                </div>
+                <p className="text-xs font-mono text-zinc-500">
+                  Raw: {evaluation.rawMetrics.memoryMB} MB
+                </p>
+              </div>
+
+              <div className="perf-inner-tile p-5 space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2 font-medium text-zinc-200">
+                    <Zap className="h-4 w-4 text-[#F5C451]" /> P95 Latency
+                  </span>
+                  <span className="font-mono text-[#F5C451] font-bold">
+                    {evaluation.normalizedFeatures.latencyNorm.toFixed(3)}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                  <div
+                    className="h-full bg-[#F5C451] transition-all duration-500 rounded-full"
+                    style={{ width: `${evaluation.normalizedFeatures.latencyNorm * 100}%` }}
+                  />
+                </div>
+                <p className="text-xs font-mono text-zinc-500">
+                  Raw: {evaluation.rawMetrics.p95LatencyMs.toFixed(1)} ms
+                </p>
+              </div>
+
+              <div className="perf-inner-tile p-5 space-y-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-2 font-medium text-zinc-200">
+                    <AlertTriangle className="h-4 w-4 text-rose-400" /> Error Rate
+                  </span>
+                  <span className="font-mono text-rose-400 font-bold">
+                    {evaluation.normalizedFeatures.errorRate.toFixed(3)}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                  <div
+                    className="h-full bg-rose-400 transition-all duration-500 rounded-full"
+                    style={{ width: `${evaluation.normalizedFeatures.errorRate * 100}%` }}
+                  />
+                </div>
+                <p className="text-xs font-mono text-zinc-500">
+                  Raw: {evaluation.rawMetrics.errorCount} errors
+                </p>
+              </div>
+            </div>
+
+            {evaluation.prediction.feature_attributions && (
+              <div className="rounded-[20px] border border-[#FB923C]/25 bg-[#FB923C]/[0.05] p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs font-semibold uppercase tracking-[0.14em] text-[#FB923C] flex items-center gap-2">
+                    <Zap className="h-4 w-4" /> Explainable AI (XAI) — Isolation Forest Feature Attribution
+                  </span>
+                  <span className="rounded-full bg-[#0B0F17] border border-white/[0.1] px-3.5 py-1 font-mono text-xs text-zinc-200">
+                    Dominant Driver:{' '}
+                    <strong className="text-[#F5C451]">
+                      {evaluation.prediction.feature_attributions.dominantDriver}
+                    </strong>
+                  </span>
+                </div>
+
+                <div className="h-3 w-full rounded-full bg-white/[0.06] overflow-hidden flex gap-0.5">
+                  <div
+                    className="bg-emerald-400 transition-all duration-500 rounded-l-full"
+                    style={{ width: `${evaluation.prediction.feature_attributions.cpuPercent}%` }}
+                    title={`CPU: ${evaluation.prediction.feature_attributions.cpuPercent}%`}
+                  />
+                  <div
+                    className="bg-[#60A5FA] transition-all duration-500"
+                    style={{ width: `${evaluation.prediction.feature_attributions.memoryPercent}%` }}
+                    title={`Memory: ${evaluation.prediction.feature_attributions.memoryPercent}%`}
+                  />
+                  <div
+                    className="bg-[#F5C451] transition-all duration-500"
+                    style={{ width: `${evaluation.prediction.feature_attributions.latencyPercent}%` }}
+                    title={`Latency: ${evaluation.prediction.feature_attributions.latencyPercent}%`}
+                  />
+                  <div
+                    className="bg-rose-400 transition-all duration-500 rounded-r-full"
+                    style={{ width: `${evaluation.prediction.feature_attributions.errorPercent}%` }}
+                    title={`Errors: ${evaluation.prediction.feature_attributions.errorPercent}%`}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                  <div className="perf-inner-tile flex items-center justify-between px-3.5 py-2.5">
+                    <span className="text-emerald-400">CPU</span>
+                    <span className="font-bold text-zinc-100">
+                      {evaluation.prediction.feature_attributions.cpuPercent}%
                     </span>
                   </div>
-
-                  <div className="h-3 w-full rounded-full bg-surface-secondary overflow-hidden flex">
-                    <div
-                      className="bg-emerald-400 transition-all duration-500"
-                      style={{ width: `${evaluation.prediction.feature_attributions.cpuPercent}%` }}
-                      title={`CPU: ${evaluation.prediction.feature_attributions.cpuPercent}%`}
-                    />
-                    <div
-                      className="bg-sky-400 transition-all duration-500"
-                      style={{ width: `${evaluation.prediction.feature_attributions.memoryPercent}%` }}
-                      title={`Memory: ${evaluation.prediction.feature_attributions.memoryPercent}%`}
-                    />
-                    <div
-                      className="bg-amber-400 transition-all duration-500"
-                      style={{ width: `${evaluation.prediction.feature_attributions.latencyPercent}%` }}
-                      title={`Latency: ${evaluation.prediction.feature_attributions.latencyPercent}%`}
-                    />
-                    <div
-                      className="bg-rose-400 transition-all duration-500"
-                      style={{ width: `${evaluation.prediction.feature_attributions.errorPercent}%` }}
-                      title={`Errors: ${evaluation.prediction.feature_attributions.errorPercent}%`}
-                    />
+                  <div className="perf-inner-tile flex items-center justify-between px-3.5 py-2.5">
+                    <span className="text-[#60A5FA]">RAM</span>
+                    <span className="font-bold text-zinc-100">
+                      {evaluation.prediction.feature_attributions.memoryPercent}%
+                    </span>
                   </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-                    <div className="flex items-center justify-between rounded bg-surface/80 px-2.5 py-1 border border-border/60">
-                      <span className="text-emerald-400">CPU:</span>
-                      <span className="font-bold text-text-primary">
-                        {evaluation.prediction.feature_attributions.cpuPercent}%
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between rounded bg-surface/80 px-2.5 py-1 border border-border/60">
-                      <span className="text-sky-400">RAM:</span>
-                      <span className="font-bold text-text-primary">
-                        {evaluation.prediction.feature_attributions.memoryPercent}%
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between rounded bg-surface/80 px-2.5 py-1 border border-border/60">
-                      <span className="text-amber-400">P95 Latency:</span>
-                      <span className="font-bold text-text-primary">
-                        {evaluation.prediction.feature_attributions.latencyPercent}%
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between rounded bg-surface/80 px-2.5 py-1 border border-border/60">
-                      <span className="text-rose-400">Error Rate:</span>
-                      <span className="font-bold text-text-primary">
-                        {evaluation.prediction.feature_attributions.errorPercent}%
-                      </span>
-                    </div>
+                  <div className="perf-inner-tile flex items-center justify-between px-3.5 py-2.5">
+                    <span className="text-[#F5C451]">P95 Latency</span>
+                    <span className="font-bold text-zinc-100">
+                      {evaluation.prediction.feature_attributions.latencyPercent}%
+                    </span>
+                  </div>
+                  <div className="perf-inner-tile flex items-center justify-between px-3.5 py-2.5">
+                    <span className="text-rose-400">Error Rate</span>
+                    <span className="font-bold text-zinc-100">
+                      {evaluation.prediction.feature_attributions.errorPercent}%
+                    </span>
                   </div>
                 </div>
-              )}
-            </CardContent>
-          </Card>
+              </div>
+            )}
+          </div>
 
           {/* Interactive Cao & Long 90s Rule Tester */}
-          <Card className="bg-surface border-border">
-            <CardHeader className="border-b border-border/60 pb-3">
-              <CardTitle className="text-sm font-semibold flex items-center justify-between text-text-primary">
-                <span className="flex items-center gap-2">
-                  <Sliders className="h-4 w-4 text-brand-perf" />
-                  Cao &amp; Long 90s Pod-Startup Exclusion Window Simulator
-                </span>
-                <span className="text-xs font-mono font-bold text-brand-perf">
-                  Uptime: {testUptimeSec}s
-                </span>
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="p-5 space-y-3">
-              <p className="text-xs text-text-secondary leading-relaxed">
-                Move the slider to simulate pod startup noise. If uptime is below 90 seconds (0s - 90s), the pre-filter automatically excludes transient startup spikes from triggering false alarms.
-              </p>
-              <div className="flex items-center gap-4">
-                <span className="text-xs font-mono text-text-muted">0s (Startup Spike)</span>
-                <input
-                  type="range"
-                  min={10}
-                  max={300}
-                  step={5}
-                  value={testUptimeSec}
-                  onChange={(e) => handleUptimeChange(Number(e.target.value))}
-                  className="w-full accent-brand-perf cursor-pointer"
-                />
-                <span className="text-xs font-mono text-text-muted">300s (Warmup Passed)</span>
+          <section className="perf-shell p-6 sm:p-8 space-y-6">
+            <ShellBackdropArc />
+
+            <div className="relative z-10 flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-5">
+              <div className="space-y-1">
+                <span className="perf-eyebrow">Interactive Warmup Simulator</span>
+                <h2 className="text-xl font-medium flex items-center gap-2.5 text-zinc-100">
+                  <Sliders className="h-5 w-5 text-[#60A5FA]" />
+                  <span>
+                    Cao &amp; Long 90s{' '}
+                    <span className="font-serif-editorial font-semibold text-[#60A5FA]">Startup Exclusion</span>{' '}
+                    Window
+                  </span>
+                </h2>
               </div>
-              <div className="flex items-center justify-between text-xs pt-1">
-                <span className="font-semibold text-text-secondary">
-                  Active Filter Mode:
-                </span>
-                <span className={`font-mono font-bold ${testUptimeSec < 90 ? 'text-sky-400' : 'text-emerald-400'}`}>
-                  {testUptimeSec < 90 ? 'ACTIVE PRE-FILTER (Startup artifact suppressed)' : 'EXCLUSION WINDOW EXPIRED (Evaluated by Isolation Forest)'}
-                </span>
+              <span className="rounded-full border border-[#F5C451]/40 bg-[#F5C451]/12 px-4 py-1.5 text-xs font-mono font-bold text-[#F5C451]">
+                Uptime: {testUptimeSec}s
+              </span>
+            </div>
+
+            <div className="relative z-10 space-y-5">
+              <p className="text-sm text-zinc-400 leading-relaxed max-w-3xl">
+                Move the slider to simulate pod startup noise. If uptime is below 90 seconds (0s–90s), the pre-filter automatically excludes transient startup spikes from triggering false alarms.
+              </p>
+
+              <div className="perf-inner-tile p-5 space-y-4">
+                <div className="flex items-center gap-4">
+                  <span className="text-xs font-mono text-zinc-500 shrink-0">0s (Startup)</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={300}
+                    step={5}
+                    value={testUptimeSec}
+                    onChange={(e) => handleUptimeChange(Number(e.target.value))}
+                    className="w-full accent-[#60A5FA] cursor-pointer"
+                  />
+                  <span className="text-xs font-mono text-zinc-500 shrink-0">300s (Warmed Up)</span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t border-white/[0.06]">
+                  <span className="font-medium text-zinc-400">Active Filter Mode</span>
+                  <span className={`font-mono font-semibold ${testUptimeSec < 90 ? 'text-[#60A5FA]' : 'text-emerald-400'}`}>
+                    {testUptimeSec < 90 ? 'ACTIVE PRE-FILTER (Startup artifact suppressed)' : 'EXCLUSION WINDOW EXPIRED (Evaluated by Isolation Forest)'}
+                  </span>
+                </div>
               </div>
 
-              <div className="mt-4 pt-4 border-t border-border/60 flex flex-wrap items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-text-secondary">
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-4">
+                <span className="text-xs font-semibold text-zinc-300">
                   Test Real FastAPI :8000 Inference Scenarios:
                 </span>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     disabled={isRefreshing}
@@ -665,7 +689,7 @@ export const AnomalyDetectionPage: React.FC = () => {
                         testUptimeSec
                       )
                     }
-                    className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-4 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition-colors"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     Normal Baseline
@@ -679,10 +703,10 @@ export const AnomalyDetectionPage: React.FC = () => {
                         testUptimeSec
                       )
                     }
-                    className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-4 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 transition-colors"
                   >
                     <Flame className="h-3.5 w-3.5" />
-                    Inject CPU &amp; RAM Spike (Anomaly)
+                    Inject CPU &amp; RAM Spike
                   </button>
                   <button
                     type="button"
@@ -693,68 +717,68 @@ export const AnomalyDetectionPage: React.FC = () => {
                         testUptimeSec
                       )
                     }
-                    className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-400 hover:bg-amber-500/20 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/12 px-4 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition-colors"
                   >
                     <AlertTriangle className="h-3.5 w-3.5" />
                     Inject Latency &amp; Error Storm
                   </button>
                 </div>
               </div>
-            </CardContent>
-          </Card>
+            </div>
+          </section>
 
           {/* Live Prediction Stream Log */}
-          <Card className="bg-surface border-border">
-            <CardHeader className="border-b border-border/60 pb-3">
-              <CardTitle className="text-sm font-semibold text-text-primary">
+          <div className="perf-card overflow-hidden">
+            <div className="border-b border-white/[0.07] px-6 py-5 sm:px-8 space-y-1">
+              <span className="perf-eyebrow">Inference Telemetry</span>
+              <h2 className="text-lg font-medium text-zinc-100">
                 Live Anomaly Inference Stream Log
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="p-0">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs font-mono">
-                  <thead className="bg-surface-secondary/50 text-text-muted border-b border-border/60 uppercase">
-                    <tr>
-                      <th className="px-5 py-3 font-medium">Time</th>
-                      <th className="px-5 py-3 font-medium">Service</th>
-                      <th className="px-5 py-3 font-medium">Uptime</th>
-                      <th className="px-5 py-3 font-medium">Anomaly Score</th>
-                      <th className="px-5 py-3 font-medium">Decision Score</th>
-                      <th className="px-5 py-3 font-medium">Status</th>
+              </h2>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono">
+                <thead className="bg-white/[0.02] text-zinc-500 border-b border-white/[0.07] uppercase tracking-wider text-[11px]">
+                  <tr>
+                    <th className="px-6 py-4 font-medium">Time</th>
+                    <th className="px-6 py-4 font-medium">Service</th>
+                    <th className="px-6 py-4 font-medium">Uptime</th>
+                    <th className="px-6 py-4 font-medium">Anomaly Score</th>
+                    <th className="px-6 py-4 font-medium">Decision Score</th>
+                    <th className="px-6 py-4 font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.05] text-zinc-300">
+                  {predictionHistory.map((h, i) => (
+                    <tr key={`log-${i}`} className="hover:bg-white/[0.025] transition-colors">
+                      <td className="px-6 py-4 text-zinc-500">{h.evaluatedAt}</td>
+                      <td className="px-6 py-4 font-semibold text-zinc-100">{h.serviceId}</td>
+                      <td className="px-6 py-4">{h.rawMetrics.uptimeSeconds}s</td>
+                      <td className="px-6 py-4 font-bold text-zinc-100">
+                        {h.prediction.anomaly_score.toFixed(3)}
+                      </td>
+                      <td className="px-6 py-4">{h.prediction.decision_function_score.toFixed(4)}</td>
+                      <td className="px-6 py-4">
+                        {h.prediction.prefiltered ? (
+                          <span className="rounded-full border border-sky-500/30 bg-sky-500/12 text-sky-300 px-3 py-0.5 text-[10px] font-semibold">
+                            PREFILTERED
+                          </span>
+                        ) : h.prediction.is_anomaly ? (
+                          <span className="rounded-full border border-rose-500/30 bg-rose-500/12 text-rose-300 px-3 py-0.5 text-[10px] font-semibold">
+                            ANOMALY
+                          </span>
+                        ) : (
+                          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 text-emerald-300 px-3 py-0.5 text-[10px] font-semibold">
+                            NORMAL
+                          </span>
+                        )}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/40 text-text-secondary">
-                    {predictionHistory.map((h, i) => (
-                      <tr key={`log-${i}`} className="hover:bg-surface-secondary/30">
-                        <td className="px-5 py-3 text-text-muted">{h.evaluatedAt}</td>
-                        <td className="px-5 py-3 font-semibold text-text-primary">{h.serviceId}</td>
-                        <td className="px-5 py-3">{h.rawMetrics.uptimeSeconds}s</td>
-                        <td className="px-5 py-3 font-bold text-text-primary">
-                          {h.prediction.anomaly_score.toFixed(3)}
-                        </td>
-                        <td className="px-5 py-3">{h.prediction.decision_function_score.toFixed(4)}</td>
-                        <td className="px-5 py-3">
-                          {h.prediction.prefiltered ? (
-                            <span className="rounded bg-sky-500/20 text-sky-400 px-2 py-0.5 text-[10px] font-semibold">
-                              PREFILTERED
-                            </span>
-                          ) : h.prediction.is_anomaly ? (
-                            <span className="rounded bg-rose-500/20 text-rose-400 px-2 py-0.5 text-[10px] font-semibold">
-                              ANOMALY
-                            </span>
-                          ) : (
-                            <span className="rounded bg-emerald-500/20 text-emerald-400 px-2 py-0.5 text-[10px] font-semibold">
-                              NORMAL
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </CardContent>
-          </Card>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </>
       )}
 

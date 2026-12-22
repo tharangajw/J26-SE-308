@@ -146,6 +146,13 @@ export class TelemetryMongoDatabase {
             p95LatencyMs: record.p95LatencyMs,
             evaluatedAt: record.evaluatedAt,
             timestampMs: record.timestampMs || Date.now(),
+            ...(record.commitSha ? { commitSha: record.commitSha } : {}),
+            ...(record.prNumber !== undefined ? { prNumber: record.prNumber } : {}),
+            ...(record.branch ? { branch: record.branch } : {}),
+            ...(record.author ? { author: record.author } : {}),
+            ...(record.repository ? { repository: record.repository } : {}),
+            ...(record.deploymentSource ? { deploymentSource: record.deploymentSource } : {}),
+            ...(record.recordType ? { recordType: record.recordType } : {}),
             updatedAt: new Date(),
           },
         },
@@ -176,6 +183,65 @@ export class TelemetryMongoDatabase {
         p95LatencyMs: d.p95LatencyMs,
         evaluatedAt: d.evaluatedAt,
         timestampMs: d.timestampMs,
+        commitSha: d.commitSha,
+        prNumber: d.prNumber,
+        branch: d.branch,
+        author: d.author,
+        repository: d.repository,
+        deploymentSource: d.deploymentSource,
+        recordType: d.recordType,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Retrieves full historical drift baselines from MongoDB across one or all services,
+   * with optional timestamp range filtering.
+   */
+  public async getFullDriftHistory(options?: {
+    serviceId?: string;
+    fromMs?: number;
+    toMs?: number;
+    limit?: number;
+  }): Promise<Array<HistoricalDeploymentRecord & { serviceId: string }>> {
+    const isConnected = await this.connect();
+    if (!isConnected || !this.db) return [];
+
+    try {
+      const col = this.db.collection('drift_baselines');
+      const query: Record<string, any> = {};
+
+      if (options?.serviceId && options.serviceId.toLowerCase() !== 'all') {
+        query.serviceId = options.serviceId.trim().toLowerCase();
+      }
+      if (Number.isFinite(options?.fromMs) || Number.isFinite(options?.toMs)) {
+        query.timestampMs = {};
+        if (Number.isFinite(options?.fromMs)) query.timestampMs.$gte = options!.fromMs;
+        if (Number.isFinite(options?.toMs)) query.timestampMs.$lte = options!.toMs;
+      }
+
+      const safeLimit = Math.max(1, Math.min(1000, Number(options?.limit) || 500));
+      const docs = await col
+        .find(query)
+        .sort({ timestampMs: -1 })
+        .limit(safeLimit)
+        .toArray();
+
+      return docs.map((d: any) => ({
+        serviceId: String(d.serviceId || 'unknown'),
+        version: String(d.version || 'Unknown'),
+        p95LatencyMs: parseFloat(Number(d.p95LatencyMs || 0).toFixed(2)),
+        evaluatedAt: String(d.evaluatedAt || ''),
+        timestampMs: Number(d.timestampMs) || Date.parse(String(d.evaluatedAt || '')) || 0,
+        commitSha: d.commitSha ? String(d.commitSha) : undefined,
+        prNumber: typeof d.prNumber === 'number' ? d.prNumber : undefined,
+        branch: d.branch ? String(d.branch) : undefined,
+        author: d.author ? String(d.author) : undefined,
+        repository: d.repository ? String(d.repository) : undefined,
+        deploymentSource: d.deploymentSource,
+        recordType: d.recordType,
       }));
     } catch {
       return [];

@@ -12,8 +12,12 @@ const getPageTitle = (pathname: string): string => {
   // --- CI/CD sub-routes MUST come before the generic parent ---
   if (pathname.includes('/dimensions/cicd')) return 'CI/CD Maturity';
 
-  // --- Performance sub-routes MUST come before the generic parent ---
-  if (pathname.includes('/dimensions/performance')) return 'Performance Maturity';
+  // --- Performance & Scalability sub-routes MUST come before the generic parent ---
+  if (pathname.includes('/dimensions/performance/drift')) return 'Performance & Scalability - Speed Trends';
+  if (pathname.includes('/dimensions/performance/fanout')) return 'Performance & Scalability - Service Connections';
+  if (pathname.includes('/dimensions/performance/anomaly')) return 'Performance & Scalability - Unusual Activity';
+  if (pathname.includes('/dimensions/performance/calculation')) return 'Performance & Scalability - Calculation Logic';
+  if (pathname.includes('/dimensions/performance')) return 'Performance & Scalability Overview';
 
   // --- Observability sub-routes MUST come before the generic parent ---
   if (pathname.includes('/dimensions/observability/detail')) return 'Observability Maturity - Telemetry Explorer';
