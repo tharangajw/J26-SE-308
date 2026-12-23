@@ -178,7 +178,7 @@ services:
 
   performance-engine:
     build:
-      context: ./backend/performance/anomaly-detection
+      context: ./backend/performance/engine
       dockerfile: Dockerfile
     image: pscore-performance-engine:latest
     container_name: pscore-performance-engine

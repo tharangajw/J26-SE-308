@@ -270,7 +270,7 @@ export const AnomalyDetectionPage: React.FC = () => {
           </p>
           <div className="mt-7 perf-inner-tile px-5 py-4 text-left font-mono text-xs text-zinc-400">
             <p className="font-semibold text-zinc-200">To start the anomaly detection backend container:</p>
-            <p className="mt-1.5 text-emerald-400">docker start pscore-anomaly-detection</p>
+            <p className="mt-1.5 text-emerald-400">docker start pscore-performance-engine</p>
           </div>
           <button
             type="button"

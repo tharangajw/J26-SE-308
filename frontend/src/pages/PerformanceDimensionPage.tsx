@@ -1219,7 +1219,7 @@ export const PerformanceDimensionPage: React.FC = () => {
           <div className="flex items-center gap-3">
             <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
             <span>
-              {errorMsg} Ensure <strong>pscore-anomaly-detection</strong> (:8000) is running.
+              {errorMsg} Ensure <strong>pscore-performance-engine</strong> (:8000) is running.
             </span>
           </div>
           <button

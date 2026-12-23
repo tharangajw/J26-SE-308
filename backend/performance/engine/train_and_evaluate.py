@@ -320,7 +320,7 @@ def main() -> None:
         )
 
     # 5. Persist production artifacts for FastAPI AnomalyDetectionService
-    print("\n[5/5] Integrating trained model & benchmarks into backend/performance/anomaly-detection/data/...", flush=True)
+    print("\n[5/5] Integrating trained model & benchmarks into backend/performance/engine/data/...", flush=True)
     os.makedirs(DATA_DIR, exist_ok=True)
 
     benchmark_report = {

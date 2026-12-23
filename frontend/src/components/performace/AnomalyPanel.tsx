@@ -79,7 +79,7 @@ export const AnomalyPanel: React.FC = () => {
           </div>
         ) : error && evaluations.length === 0 ? (
           <div className="p-6 text-center text-xs text-rose-400">
-            {error} (Ensure `docker start pscore-anomaly-detection` is running on port 8000)
+            {error} (Ensure `docker start pscore-performance-engine` is running on port 8000)
           </div>
         ) : (
           <table className="w-full min-w-[650px] text-left text-sm font-mono">

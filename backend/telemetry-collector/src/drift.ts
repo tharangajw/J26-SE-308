@@ -124,9 +124,10 @@ export interface DriftAnalysisResult {
 function resolveDataDirectory(): string {
   const candidates = [
     process.env.PERFORMANCE_DATA_DIR,
-    '/app/anomaly-detection/data',
-    path.resolve(process.cwd(), 'backend', 'performance', 'anomaly-detection', 'data'),
-    path.resolve(process.cwd(), '..', 'performance', 'anomaly-detection', 'data'),
+    '/app/performance-engine/data',
+    '/app/engine/data',
+    path.resolve(process.cwd(), 'backend', 'performance', 'engine', 'data'),
+    path.resolve(process.cwd(), '..', 'performance', 'engine', 'data'),
     path.resolve(process.cwd(), 'data'),
   ].filter(Boolean) as string[];
 
