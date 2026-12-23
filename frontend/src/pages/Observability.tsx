@@ -25,18 +25,18 @@ const MetricCard = ({ icon, title, value, description, source, isAlert = false }
     'text-cyan-400 border-cyan-400/30 bg-cyan-400/10';
 
   return (
-    <Card className={`h-full ${isAlert ? 'border-rose-500/40 bg-rose-500/5' : 'border-border bg-surface-secondary/20'}`}>
+    <Card className={`h-full rounded-xl transition-all ${isAlert ? 'border-rose-500/40 bg-rose-500/5 hover:border-rose-500/60' : 'border-border bg-surface-secondary/20 hover:border-brand-obs/40'}`}>
       <CardContent className="p-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2">
             {icon}
-            <span className="text-xs font-medium uppercase tracking-wider text-text-secondary">{title}</span>
+            <span className="text-xs font-semibold uppercase tracking-wider text-text-secondary">{title}</span>
           </div>
-          <span className={`rounded-md border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${sourceColor}`}>
+          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${sourceColor}`}>
             {source}
           </span>
         </div>
-        <div className={`mt-3 font-mono text-2xl font-semibold ${isAlert ? 'text-rose-400' : 'text-text-primary'}`}>{value}</div>
+        <div className={`mt-3 font-mono text-2xl font-bold ${isAlert ? 'text-rose-400' : 'text-text-primary'}`}>{value}</div>
         <p className="mt-1 text-[11px] text-text-muted">{description}</p>
       </CardContent>
     </Card>
@@ -44,9 +44,13 @@ const MetricCard = ({ icon, title, value, description, source, isAlert = false }
 };
 
 const SourceBadge = ({ name, status }: { name: string; status: string }) => (
-  <div className="inline-flex items-center gap-2 rounded-md border border-border bg-surface-secondary/40 px-3 py-1.5">
-    <div className={`h-2 w-2 rounded-full ${status === 'live' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
-    <span className="text-xs font-medium text-text-secondary">{name}</span>
+  <div className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold ${
+    status === 'live'
+      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+      : 'border-rose-500/30 bg-rose-500/10 text-rose-400'
+  }`}>
+    <div className={`h-2 w-2 rounded-full ${status === 'live' ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-rose-400'}`} />
+    <span>{name}</span>
   </div>
 );
 
@@ -91,37 +95,47 @@ export const Observability: React.FC = () => {
 
   return (
     <PageContainer className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="flex items-center gap-2 text-2xl font-semibold tracking-tight text-brand-obs">
+      {/* Top Header Banner (CI/CD + Performance pattern) */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface p-5 shadow-sm lg:flex-nowrap">
+        <div className="flex items-center gap-4">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-brand-obs/20 bg-brand-obs/10 shadow-[0_0_20px_rgba(16,185,129,0.15)]">
             <Activity className="h-6 w-6 text-brand-obs" />
-            {isCalculationView ? 'Observability Calculation' : isAiAnalysisView ? 'AI Root-Cause Analysis' : 'Telemetry Explorer'}
-          </h2>
-          <p className="mt-1 text-sm text-text-secondary">
-            {isCalculationView
-              ? 'Parameters, correlation weights, and penalty deductions behind the O-Score.'
-              : isAiAnalysisView
-                ? 'Use Gemini or Claude to diagnose correlated telemetry and explain the likely root cause.'
-                : 'Real-time telemetry correlation across Prometheus, Loki, and Jaeger.'}
-          </p>
-          {telemetry?.lastUpdated && (
-            <p className="mt-1 text-[11px] text-emerald-400">
-              Live data · updated {new Date(telemetry.lastUpdated).toLocaleTimeString()}
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xl font-bold tracking-wide text-text-primary">
+                {isCalculationView ? 'Observability Calculation' : isAiAnalysisView ? 'AI Root-Cause Analysis' : 'Telemetry Explorer'}
+              </h2>
+              <span className="rounded-full border border-brand-obs/30 bg-brand-obs/10 px-2.5 py-0.5 font-mono text-xs text-brand-obs">
+                O-Score Pipeline
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-text-secondary">
+              {isCalculationView
+                ? 'Parameters, correlation weights, and penalty deductions behind the O-Score.'
+                : isAiAnalysisView
+                  ? 'Use Gemini or Claude to diagnose correlated telemetry and explain the likely root cause.'
+                  : 'Real-time telemetry correlation across Prometheus, Loki, and Jaeger.'}
             </p>
-          )}
+            {telemetry?.lastUpdated && (
+              <p className="mt-1 text-[11px] text-emerald-400">
+                Live data · updated {new Date(telemetry.lastUpdated).toLocaleTimeString()}
+              </p>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <SourceBadge name="Prometheus" status={telemetry?.sources?.prometheus ? 'live' : 'offline'} />
           <SourceBadge name="Loki" status={telemetry?.sources?.loki ? 'live' : 'offline'} />
           <SourceBadge name="Jaeger" status={telemetry?.sources?.jaeger ? 'live' : 'offline'} />
           {!isCalculationView && (
-            <div className="text-right">
-              <div className="font-mono text-4xl font-semibold text-brand-obs">
+            <div className="ml-1 flex flex-col items-center justify-center rounded-xl border border-brand-obs/30 bg-surface-secondary/30 px-4 py-2">
+              <div className="font-mono text-2xl font-bold leading-none text-brand-obs">
                 {telemetry ? oScore.toFixed(0) : '—'}
-                <span className="text-lg text-text-muted">/100</span>
+                <span className="text-xs text-text-muted">/100</span>
               </div>
-              <div className="mt-0.5 text-xs font-medium uppercase tracking-widest text-text-secondary">
+              <div className="mt-1 text-[10px] font-semibold uppercase tracking-widest text-text-secondary">
                 {maturityLabel}
               </div>
             </div>

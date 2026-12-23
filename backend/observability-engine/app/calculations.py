@@ -172,10 +172,20 @@ def calculate_cci(snapshot: dict[str, Any]) -> dict[str, Any]:
 
     blind_spots = []
     
-    # Flag a blind spot when service os down and observability backends are reachable.
+    # Flag a blind spot when service is down or stopped reporting while observability backends are reachable.
     if service_fault.get("type") == "SERVICE_DOWN":
-        blind_spots.append(_spot(["Service telemetry: " + str(service_fault.get("service")
-                                                              or "selected service")], "The selected service is down while the observability backends remain reachable."))
+        missing_svcs = service_fault.get("missingServices")
+        if isinstance(missing_svcs, list) and missing_svcs:
+            for svc in missing_svcs:
+                blind_spots.append(_spot(
+                    ["Service telemetry: " + str(svc)],
+                    "Previously monitored service stopped reporting telemetry or went down while observability backends remain reachable.",
+                ))
+        else:
+            blind_spots.append(_spot(
+                ["Service telemetry: " + str(service_fault.get("service") or "selected service")],
+                "The selected service is down while the observability backends remain reachable.",
+            ))
     # Flag a blind spot when any unavailable telemetry pillar is detected.
     if missing:
         blind_spots.append(_spot(missing))

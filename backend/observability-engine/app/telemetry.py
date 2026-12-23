@@ -9,6 +9,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import Any
 
 import requests
@@ -27,10 +28,71 @@ PROMETHEUS_LABEL_FILTER = os.getenv(
     "PROMETHEUS_LABEL_FILTER", os.getenv("APP_LABEL_FILTER", "")
 ).strip().strip("{}")
 LOKI_QUERY = os.getenv("LOKI_QUERY_FILTER", '{job=~".+"}')
+_SERVICE_TTL_SECONDS = float(os.getenv("SERVICE_DISAPPEARANCE_TTL_SECONDS", "900"))
+_IGNORED_DISCOVERY_SERVICES = {"prometheus", "jaeger-query", "unknown", "unknown-service", "docker-auto-discovery"}
+_last_seen_lock = Lock()
+_last_seen_services: dict[str, float] = {}
+
+
+def _extract_target_service(target: dict[str, Any]) -> str:
+    # Read the service name from the first matching Prometheus target label.
+    labels = target.get("labels") or target.get("discoveredLabels") or {}
+    name = next(
+        (
+            str(labels[key]).strip()
+            for key in ("service_name", "service", "app_service", "app", "job", "application")
+            if labels.get(key)
+        ),
+        "",
+    )
+    if not name or name.lower() in _IGNORED_DISCOVERY_SERVICES or name.lower().startswith("pscore-"):
+        return ""
+    return name
+
+
+def _detect_disappeared_services(targets_payload: dict | None, now_ts: float) -> list[str]:
+    """Track active Prometheus services and flag any that stop reporting or go down."""
+    # Ignore invalid target responses and only inspect successful responses.
+    if not isinstance(targets_payload, dict) or targets_payload.get("status") != "success":
+        return []
+    targets = targets_payload.get("data", {}).get("activeTargets", [])
+    if not isinstance(targets, list):
+        return []
+
+    # Separate targets that are healthy from targets that are currently down.
+    healthy_now: set[str] = set()
+    down_now: set[str] = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        name = _extract_target_service(target)
+        if not name:
+            continue
+        if str(target.get("health", "")).lower() == "down":
+            down_now.add(name)
+        else:
+            healthy_now.add(name)
+
+    # Track recently seen services so a missing target can be detected later.
+    with _last_seen_lock:
+        for name in healthy_now:
+            _last_seen_services[name] = now_ts
+        expired = [
+            name for name, ts in _last_seen_services.items()
+            if (now_ts - ts) > _SERVICE_TTL_SECONDS
+        ]
+        for name in expired:
+            del _last_seen_services[name]
+        disappeared = {
+            name for name in _last_seen_services
+            if name not in healthy_now
+        }
+    return sorted((disappeared | down_now) - healthy_now)
 
 
 def backend_request_options(url: str) -> dict[str, Any]:
     """Return authentication and TLS options for the matching observability backend."""
+    # Choose authentication and TLS settings for the matching backend URL.
     for base_url, prefix in (
         (PROMETHEUS_URL, "PROMETHEUS"),
         (LOKI_URL, "LOKI"),
@@ -54,6 +116,7 @@ def backend_request_options(url: str) -> dict[str, Any]:
 
 def _get_json(url: str, params: dict[str, str] | None = None) -> dict | None:
     """Fetch JSON data and treat network, HTTP, or decoding failures as unavailable."""
+    # Return None for network, HTTP, JSON, or response-type failures.
     try:
         response = requests.get(
             url, params=params, timeout=TIMEOUT, **backend_request_options(url)
@@ -67,6 +130,7 @@ def _get_json(url: str, params: dict[str, str] | None = None) -> dict | None:
 
 def _get_text(url: str) -> bool:
     """Check whether an endpoint responds successfully without reading the response body."""
+    # Only check endpoint reachability; the response body is not needed.
     try:
         response = requests.get(url, timeout=TIMEOUT, **backend_request_options(url))
         response.raise_for_status()
@@ -77,6 +141,7 @@ def _get_text(url: str) -> bool:
 
 def _prometheus_value(payload: dict | None) -> float | None:
     """Extract one finite scalar value from a Prometheus instant-query response."""
+    # Read the first instant-query value and reject non-finite numbers.
     try:
         if payload.get("status") != "success":
             return None
@@ -87,7 +152,8 @@ def _prometheus_value(payload: dict | None) -> float | None:
 
 
 def _prometheus_series(payload: dict | None, name: str) -> list[dict]:
-    """Convert Prometheus range-query samples into dashboard time-series points."""
+    
+    # Convert each timestamp/value pair into a dashboard chart point.
     points = []
     for result in (payload or {}).get("data", {}).get("result", []):
         for timestamp, value in result.get("values", []):
@@ -107,6 +173,7 @@ def _prometheus_series(payload: dict | None, name: str) -> list[dict]:
 
 def _detect_log_level(labels: dict, message: str) -> str:
     """[STEP 1 / LOKI] Normalize runtime log severity from labels or log text."""
+    
     level = str(labels.get("level", labels.get("severity", ""))).upper()
     if level in {"ERROR", "CRITICAL", "FATAL", "WARN", "WARNING", "DEBUG", "INFO"}:
         return "WARN" if level == "WARNING" else level
@@ -119,20 +186,20 @@ def _detect_log_level(labels: dict, message: str) -> str:
     return "INFO"
 
 
+"""Build a metric selector with optional global and query-specific label filters."""
 def _selector(metric: str, extra_matchers: str = "") -> str:
-    """Build a metric selector with optional global and query-specific label filters."""
+   
     matchers = ",".join(
         part for part in (PROMETHEUS_LABEL_FILTER, extra_matchers) if part
     )
     return f"{metric}{{{matchers}}}" if matchers else metric
 
-
-def _metric_queries() -> dict[str, list[str]]:
-    """[STEP 1 / PROMETHEUS] Return runtime metric queries only.
-
+"""[STEP 1 / PROMETHEUS] Return runtime metric queries only.
     CPU, memory, request, latency, and error-rate signals are collected
     from Prometheus. No application source code is requested or ingested.
     """
+def _metric_queries() -> dict[str, list[str]]:
+    
     queries = {
         "cpu": [
             f"sum(rate({_selector('process_cpu_time_seconds_total')}[1m])) * 100",
@@ -163,6 +230,7 @@ def _metric_queries() -> dict[str, list[str]]:
             f"100 * sum(rate({_selector('http_server_requests_seconds_count', 'status_code=~\"5..\"')}[5m])) / clamp_min(sum(rate({_selector('http_server_requests_seconds_count')}[5m])), 1)",
         ],
     }
+    # An environment-specific query replaces all fallback variants for a metric.
     for key in queries:
         configured = os.getenv(f"PROMETHEUS_{key.upper()}_QUERY", "").strip()
         if configured:
@@ -173,7 +241,7 @@ def _metric_queries() -> dict[str, list[str]]:
 def _query_range(
     query: str, start: datetime, end: datetime, step: str = "60s"
 ) -> dict | None:
-    """Fetch the historical samples used to draw a metric chart."""
+    # Send the selected Prometheus query with its time window and step size.
     return _get_json(
         f"{PROMETHEUS_URL}/api/v1/query_range",
         {
@@ -184,25 +252,24 @@ def _query_range(
         },
     )
 
-
+"""[STEP 1 / JAEGER] Build a service graph from trace span relationships only."""
 def _dependency_map(traces_payload: dict | None) -> dict:
-    """[STEP 1 / JAEGER] Build a service graph from trace span relationships only.
-
-    Parent and child references come from Jaeger span metadata. This analysis
-    does not inspect application source code.
-    """
+    
+    # Build parent-to-child edges from Jaeger span references.
     edges: dict[tuple[str, str], dict] = {}
     root = "unknown-service"
     for trace in (traces_payload or {}).get("data", []):
         spans = trace.get("spans", [])
         if not spans:
             continue
+        # Map each span ID to its service name for this trace.
         services = {
             span.get("spanID"): (span.get("process", {}) or {}).get(
                 "serviceName", "unknown-service"
             )
             for span in spans
         }
+        # Use the earliest span as the trace root.
         root_span = min(spans, key=lambda span: span.get("startTime", 0))
         root = services.get(root_span.get("spanID"), root)
         for span in spans:
@@ -211,6 +278,7 @@ def _dependency_map(traces_payload: dict | None) -> dict:
                 continue
             tags = {tag.get("key"): tag.get("value") for tag in span.get("tags", [])}
             for reference in span.get("references", []):
+                # Resolve the parent span and add a service relationship.
                 parent = services.get(reference.get("spanID"))
                 if parent and parent != child:
                     edges[(parent, child)] = {
@@ -218,9 +286,11 @@ def _dependency_map(traces_payload: dict | None) -> dict:
                         "target": child,
                         "status": "Degraded" if tags.get("error") is True else "Healthy",
                     }
+    # Return an empty graph when no valid parent-child relationships exist.
     if not edges:
         return {"root": None, "nodes": [], "edges": [], "live": False}
 
+    # Calculate node depth by traversing from the trace root.
     children: dict[str, list[str]] = {}
     for edge in edges.values():
         children.setdefault(edge["source"], []).append(edge["target"])
@@ -231,6 +301,7 @@ def _dependency_map(traces_payload: dict | None) -> dict:
             if child not in depths:
                 depths[child] = depths[current] + 1
                 queue.append(child)
+    # Mark nodes as degraded when their incoming edge has an error.
     nodes = [{"name": name, "depth": depth, "status": "Healthy"} for name, depth in depths.items()]
     for edge in edges.values():
         if edge["status"] == "Degraded":
@@ -240,8 +311,7 @@ def _dependency_map(traces_payload: dict | None) -> dict:
     return {"root": root, "nodes": nodes, "edges": list(edges.values()), "live": True}
 
 
-def collect_telemetry() -> dict:
-    """[PIPELINE STEP 1] Collect telemetry only and build a normalized JSON snapshot.
+"""[PIPELINE STEP 1] Collect telemetry only and build a normalized JSON snapshot.
 
     Data sources:
     - Prometheus: CPU, memory, request, latency, and error-rate metrics.
@@ -252,9 +322,15 @@ def collect_telemetry() -> dict:
     - This function does not read application source files or repository code.
     - It does not use AST, code search, file contents, or code embeddings.
     - The returned value is a telemetry-only JSON snapshot.
-    """
+"""
+def collect_telemetry() -> dict:
+   
+    # 1. Set the collection time and the 30-minute history window.
     now = datetime.now(timezone.utc)
     start = now - timedelta(minutes=30)
+
+    # 2. Build all Prometheus query candidates for CPU, memory, requests,
+    # latency, and HTTP error rate.
     queries = _metric_queries()
     query_items = [
         (key, query)
@@ -262,7 +338,8 @@ def collect_telemetry() -> dict:
         for query in candidates
     ]
 
-    # [STEP 1 / LOKI] Limit collection to runtime error and informational log lines
+    # 3. Limit Loki collection to runtime logs from the most recent 15 minutes.
+    # [STEP 1 / LOKI] Runtime error and informational log lines
     # from the most recent 15 minutes. Application source files are not accessed.
     loki_params = {
         "query": LOKI_QUERY,
@@ -272,7 +349,8 @@ def collect_telemetry() -> dict:
         "direction": "backward",
     }
 
-    # [STEP 1 / SOURCES] Fetch Prometheus, Loki, and Jaeger independently.
+    # 4. Fetch Prometheus, Loki, and Jaeger independently in parallel.
+    # [STEP 1 / SOURCES]
     # Concurrent requests keep collection fast without touching application source code.
     with ThreadPoolExecutor(max_workers=24) as executor:
         query_futures = {
@@ -286,13 +364,17 @@ def collect_telemetry() -> dict:
         status_future = executor.submit(
             _get_json, f"{PROMETHEUS_URL}/api/v1/status/buildinfo"
         )
+        targets_future = executor.submit(
+            _get_json, f"{PROMETHEUS_URL}/api/v1/targets", {"state": "active"}
+        )
         loki_future = executor.submit(
             _get_json, f"{LOKI_URL}/loki/api/v1/query_range", loki_params
         )
         jaeger_future = executor.submit(_get_json, f"{JAEGER_URL}/api/services")
 
         chosen: dict[str, tuple[str | None, dict | None, float | None]] = {}
-        # [STEP 1 / PROMETHEUS] Select CPU, memory, request, latency, and error metrics.
+        # 5. Select the first usable query result for each metric.
+        # [STEP 1 / PROMETHEUS]
         for key, candidates in queries.items():
             chosen[key] = (None, None, None)
             # Use the first query variant that returns a usable numeric value.
@@ -303,12 +385,16 @@ def collect_telemetry() -> dict:
                     chosen[key] = (query, payload, value)
                     break
 
+        # 6. Fetch Prometheus range data for dashboard time-series charts.
         range_futures = {
             key: executor.submit(_query_range, query, start, now)
             for key, (query, _, _) in chosen.items()
             if query is not None and key != "errors"
         }
+        # 7. Read the Prometheus status and target discovery responses.
         prometheus_status = status_future.result()
+        prometheus_targets = targets_future.result()
+        # 8. Read Loki logs. If the recent window is empty, retry the last 24 hours.
         loki = loki_future.result()
         if loki is not None and not (loki.get("data", {}).get("result")):
             loki_fallback = _get_json(
@@ -320,6 +406,7 @@ def collect_telemetry() -> dict:
             )
             if loki_fallback is not None:
                 loki = loki_fallback
+        # 9. Read Jaeger services, then fetch traces for each service.
         jaeger = jaeger_future.result()
         jaeger_services = (
             jaeger.get("data", []) if isinstance(jaeger, dict) else []
@@ -345,6 +432,7 @@ def collect_telemetry() -> dict:
             key: future.result() for key, future in range_futures.items()
         }
 
+    # 10. Normalize Loki stream entries into a common log format.
     streams = (loki or {}).get("data", {}).get("result", [])
     recent_logs = []
     # [STEP 1 / LOKI] Normalize runtime log entries for the JSON snapshot.
@@ -384,6 +472,7 @@ def collect_telemetry() -> dict:
         )
         counts["error" if item["level"] in {"ERROR", "CRITICAL"} else "info"] += 1
 
+    # 11. Normalize Jaeger root spans into trace samples.
     trace_samples = []
     # [STEP 1 / JAEGER] Convert distributed trace spans into trace samples.
     # The earliest span represents the trace root; no source code is ingested.
@@ -405,6 +494,7 @@ def collect_telemetry() -> dict:
     trace_samples.sort(key=lambda sample: sample["time"])
 
     # Keep the selected Prometheus query alongside its value for chart fallback.
+    # 12. Extract the selected Prometheus values and payloads.
     cpu_query, cpu_payload, cpu_value = chosen["cpu"]
     memory_query, memory_payload, memory_value = chosen["memory"]
     requests_query, requests_payload, requests_value = chosen["requests"]
@@ -422,10 +512,25 @@ def collect_telemetry() -> dict:
         else metric_error_rate
     )
 
-    # Controlled chaos experiments modify the normalized output to simulate outages.
+    # 13. Apply optional chaos experiments to simulate telemetry gaps or failures.
     experiment = telemetry_experiment()
     active_gap = experiment["fault_type"] if experiment else None
-    service_fault = experiment.get("service_id") if active_gap == "SERVICE_DOWN" else None
+    missing_services = _detect_disappeared_services(prometheus_targets, now.timestamp())
+    service_fault_payload: dict[str, Any] | None = None
+    if active_gap == "SERVICE_DOWN":
+        service_fault_payload = {
+            "type": "SERVICE_DOWN",
+            "service": experiment.get("service_id"),
+            "simulated": True,
+        }
+    elif missing_services:
+        service_fault_payload = {
+            "type": "SERVICE_DOWN",
+            "service": missing_services[0],
+            "missingServices": missing_services,
+            "detectedBy": "target_disappearance",
+            "simulated": False,
+        }
     if active_gap == "TRACE_GAP":
         traces_payload, trace_samples, jaeger_services = None, [], []
         trace_latency, error_rate = None, None
@@ -449,6 +554,7 @@ def collect_telemetry() -> dict:
         latency_value = max(latency_value or 0, 1500.0)
         trace_latency = max(trace_latency or 0, 1500.0)
 
+    # 14. Build the normalized metrics object for the final snapshot.
     metrics_payload = {
         "cpuUsage": cpu_value,
         "memoryUsage": memory_value,
@@ -478,14 +584,15 @@ def collect_telemetry() -> dict:
     error_count = sum(
         1 for item in recent_logs if item["level"] in {"ERROR", "CRITICAL"}
     )
-    # Availability reflects whether each source has at least one usable signal.
+    # 15. Mark a pillar available only when it has at least one usable signal.
     availability = {
         "metrics": any(value is not None for value in (cpu_value, memory_value, requests_value, latency_value, metric_error_rate)),
         "logs": bool(recent_logs),
         "traces": bool(trace_samples),
     }
 
-    # [STEP 1 / SNAPSHOT] Return one normalized, telemetry-only JSON payload.
+    # 16. Return the normalized telemetry-only JSON snapshot.
+    # [STEP 1 / SNAPSHOT]
     # Prometheus metrics, Loki logs, and Jaeger traces are the only data sources.
     # This snapshot is suitable for downstream analysis and later patch generation.
     return {
@@ -520,7 +627,8 @@ def collect_telemetry() -> dict:
             "samples": trace_samples[-100:],
         },
         "dependencyMap": _dependency_map(traces_payload),
-        "serviceFault": {"type": "SERVICE_DOWN", "service": service_fault} if service_fault else None,
+        "serviceFault": service_fault_payload,
+        "missingServices": missing_services,
         "sources": {
             "prometheus": prometheus_status is not None,
             "loki": loki is not None,

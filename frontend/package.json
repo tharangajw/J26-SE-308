@@ -6,6 +6,8 @@
   "scripts": {
     "predev": "docker compose -f ../docker-compose.yml up --build -d observability-engine performance-engine telemetry-collector alloy",
     "dev": "vite",
+    "dev:docker": "docker compose -f ../docker-compose.yml up --build -d observability-engine performance-engine telemetry-collector alloy && vite",
+    "dev:fast": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview"
