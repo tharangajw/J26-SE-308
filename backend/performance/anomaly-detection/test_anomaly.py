@@ -547,5 +547,121 @@ def test_cluster_evaluation_integrates_sscore_and_recommendations():
         assert "REC-SCALE-STAB-08" in rec_rules
 
 
+def test_dynamic_service_resolution_replaces_hardcoded_endpoint_map():
+    import server
+
+    assert not hasattr(server, "ENDPOINT_SERVICE_MAP")
+    assert not hasattr(server, "SERVICE_PORT_HINTS")
+
+    mock_catalog = [
+        {
+            "service_id": "order-service-1",
+            "service_name": "order-service",
+            "container_name": "rp-core-product-order-service-1",
+            "hosts": ["order-service", "rp-core-product-order-service-1", "172.18.0.5"],
+            "private_ports": [3003],
+            "public_ports": [3003],
+            "route_aliases": [],
+            "source": "docker",
+        },
+        {
+            "service_id": "book-service-1",
+            "service_name": "book-service",
+            "container_name": "rp-core-product-book-service-1",
+            "hosts": ["book-service", "rp-core-product-book-service-1"],
+            "private_ports": [3001],
+            "public_ports": [3001],
+            "route_aliases": [],
+            "source": "docker",
+        },
+        {
+            "service_id": "gateway-1",
+            "service_name": "gateway",
+            "container_name": "rp-core-product-gateway-1",
+            "hosts": ["gateway", "rp-core-product-gateway-1"],
+            "private_ports": [3000],
+            "public_ports": [3000],
+            "route_aliases": [],
+            "source": "docker",
+        },
+        {
+            "service_id": "shipping-service-1",
+            "service_name": "shipping-service",
+            "container_name": "rp-core-product-shipping-service-1",
+            "hosts": ["shipping-service"],
+            "private_ports": [3099],
+            "public_ports": [3099],
+            "route_aliases": [],
+            "source": "docker",
+        },
+        {
+            "service_id": "payment-worker-1",
+            "service_name": "payment-worker",
+            "container_name": "rp-core-product-payment-worker-1",
+            "hosts": ["payment-worker"],
+            "private_ports": [3044],
+            "public_ports": [],
+            "route_aliases": ["checkout", "billing"],
+            "source": "docker",
+        },
+    ]
+
+    with patch.object(server, "discover_live_service_catalog", return_value=mock_catalog):
+        assert server.resolve_service_id("orders") == "order-service-1"
+        assert server.resolve_service_id("order-service") == "order-service-1"
+        assert server.resolve_service_id("books") == "book-service-1"
+        assert server.resolve_service_id("gateway") == "gateway-1"
+        assert server.resolve_service_id("api-gateway") == "gateway-1"
+        # Newly added service resolves with zero code changes
+        assert server.resolve_service_id("shipping") == "shipping-service-1"
+        # Explicit route label alias takes priority
+        assert server.resolve_service_id("checkout") == "payment-worker-1"
+        # Unknown service falls back cleanly
+        assert server.resolve_service_id("nonexistent") == "nonexistent"
+
+
+def test_dynamic_target_probing_uses_live_ports_and_caches_working_base():
+    import server
+
+    server.resolved_target_base_cache.clear()
+    mock_catalog = [
+        {
+            "service_id": "shipping-service-1",
+            "service_name": "shipping-service",
+            "container_name": "rp-core-product-shipping-service-1",
+            "hosts": ["shipping-service"],
+            "private_ports": [3099],
+            "public_ports": [4099],
+            "route_aliases": [],
+            "source": "docker",
+        }
+    ]
+
+    probed_urls = []
+
+    def fake_probe_url(url: str, timeout: float = 0.6):
+        probed_urls.append(url)
+        if url.startswith("http://host.docker.internal:4099"):
+            return {"latency_ms": 4.2, "is_error": False, "target_url": url}
+        return None
+
+    with (
+        patch.object(server, "discover_live_service_catalog", return_value=mock_catalog),
+        patch.object(server, "_probe_url", side_effect=fake_probe_url),
+    ):
+        first = server._probe_target_service("shipping-service-1", "/api/v1/shipping")
+        assert first is not None
+        assert first["latency_ms"] == 4.2
+        assert first["target_url"] == "http://host.docker.internal:4099/api/v1/shipping"
+
+        probed_urls.clear()
+        second = server._probe_target_service("shipping-service-1", "/api/v1/shipping/42")
+        assert second is not None
+        # Second call hits cached base URL directly without retrying unreachable hosts
+        assert probed_urls == ["http://host.docker.internal:4099/api/v1/shipping/42"]
+
+    server.resolved_target_base_cache.clear()
+
+
 if __name__ == "__main__":
     test_anomaly_detection()

@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import io
 import csv
@@ -31,6 +32,8 @@ app.add_middleware(
 )
 
 COLLECTOR_URL = os.environ.get("COLLECTOR_URL", "http://telemetry-collector:8787")
+DOCKER_SOCKET_PATH = os.environ.get("DOCKER_SOCKET_PATH", "/var/run/docker.sock")
+KUBERNETES_URL = os.environ.get("KUBERNETES_URL", "").strip()
 
 detector = AnomalyDetectionService()
 pipeline_engine = LiveTelemetryPipelineEngine(collector_url=COLLECTOR_URL)
@@ -47,37 +50,27 @@ traffic_sample_windows: Dict[str, List[Dict[str, Any]]] = {}
 collector_snapshot_cache: Dict[str, Dict[str, Any]] = {}
 SNAPSHOT_CACHE_TTL_SEC = 1.5
 
-ENDPOINT_SERVICE_MAP = {
-    "orders": "order-service",
-    "order-service": "order-service",
-    "order-service-1": "order-service-1",
-    "payments": "payment-service",
-    "payment-service": "payment-service",
-    "users": "user-service-1",
-    "user-service": "user-service-1",
-    "user-service-1": "user-service-1",
-    "books": "book-service-1",
-    "book-service": "book-service-1",
-    "book-service-1": "book-service-1",
-    "gateway": "gateway-1",
-    "gateway-1": "gateway-1",
-    "api-gateway": "api-gateway",
-    "inventory": "inventory-service",
-    "inventory-service": "inventory-service",
-}
+# Dynamic runtime service & port discovery caches (replaces hardcoded service/port maps)
+service_catalog_cache: Dict[str, Any] = {"fetched_at": 0.0, "entries": []}
+SERVICE_CATALOG_TTL_SEC = 3.0
 
-SERVICE_PORT_HINTS: Dict[str, int] = {
-    "api-gateway": 3000,
-    "gateway-1": 3000,
-    "order-service": 3001,
-    "order-service-1": 3001,
-    "user-service": 3002,
-    "user-service-1": 3002,
-    "book-service": 3003,
-    "book-service-1": 3003,
-    "payment-service": 3004,
-    "inventory-service": 3005,
+resolved_target_base_cache: Dict[str, Dict[str, Any]] = {}
+TARGET_BASE_CACHE_TTL_SEC = 10.0
+
+INFRA_SERVICE_KEYWORDS = {
+    "mongo",
+    "pscore",
+    "telemetry",
+    "prometheus",
+    "jaeger",
+    "loki",
+    "grafana",
+    "cadvisor",
+    "node-exporter",
+    "alertmanager",
+    "alloy",
 }
+GENERIC_SERVICE_TOKENS = {"service", "svc", "api", "app", "ms", "microservice"}
 
 
 class InferenceRequest(BaseModel):
@@ -86,40 +79,512 @@ class InferenceRequest(BaseModel):
     pod_uptime_sec: Optional[float] = 120.0
 
 
-# Forwards incoming HTTP traffic directly to the target microservice container,
+def _singularize_token(token: str) -> str:
+    t = token.lower().strip()
+    if len(t) > 3 and t.endswith("ies"):
+        return t[:-3] + "y"
+    if len(t) > 3 and (
+        t.endswith("ses") or t.endswith("xes") or t.endswith("ches") or t.endswith("shes")
+    ):
+        return t[:-2]
+    if len(t) > 2 and t.endswith("s") and not t.endswith("ss"):
+        return t[:-1]
+    return t
+
+
+def _extract_core_tokens(name: str) -> List[str]:
+    raw_tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok]
+    # Drop trailing numeric replica indices (e.g. order-service-1 -> order-service)
+    while len(raw_tokens) > 1 and raw_tokens[-1].isdigit():
+        raw_tokens.pop()
+    core = [_singularize_token(tok) for tok in raw_tokens if tok not in GENERIC_SERVICE_TOKENS]
+    if core:
+        return core
+    return [_singularize_token(tok) for tok in raw_tokens]
+
+
+def _normalize_identifier(name: str) -> str:
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok]
+    while len(tokens) > 1 and tokens[-1].isdigit():
+        tokens.pop()
+    return "".join(tokens)
+
+
+def _decode_chunked_http_body(body: bytes) -> bytes:
+    chunks = []
+    remaining = body
+    while remaining:
+        idx = remaining.find(b"\r\n")
+        if idx == -1:
+            break
+        size_str = remaining[:idx].split(b";")[0].strip()
+        if not size_str:
+            break
+        size = int(size_str, 16)
+        if size == 0:
+            break
+        chunks.append(remaining[idx + 2 : idx + 2 + size])
+        remaining = remaining[idx + 2 + size + 2 :]
+    return b"".join(chunks)
+
+
+def _dedupe_preserve_order(items: List[Any]) -> List[Any]:
+    seen = set()
+    result = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _query_docker_containers(socket_path: str = DOCKER_SOCKET_PATH) -> List[Dict[str, Any]]:
+    """
+    Queries the local Docker Engine Unix socket (/containers/json) to dynamically discover
+    running microservice containers, their compose service names, exposed ports, and IPs.
+    """
+    if not hasattr(socket, "AF_UNIX") or not os.path.exists(socket_path):
+        return []
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        sock.connect(socket_path)
+        sock.sendall(b"GET /containers/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        resp = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        sock.close()
+        if b"\r\n\r\n" not in resp:
+            return []
+        header_bytes, body_bytes = resp.split(b"\r\n\r\n", 1)
+        headers_lower = header_bytes.decode("latin-1", errors="ignore").lower()
+        if "transfer-encoding: chunked" in headers_lower:
+            body_bytes = _decode_chunked_http_body(body_bytes)
+        containers = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+        if not isinstance(containers, list):
+            return []
+    except Exception:
+        return []
+
+    entries: List[Dict[str, Any]] = []
+    for c in containers:
+        if not isinstance(c, dict):
+            continue
+        names = c.get("Names") or []
+        container_name = str(names[0]).lstrip("/") if names else ""
+        if not container_name:
+            continue
+
+        labels = c.get("Labels") or {}
+        project = str(labels.get("com.docker.compose.project") or "").strip()
+        service_name = str(labels.get("com.docker.compose.service") or "").strip()
+
+        if project and container_name.startswith(f"{project}-"):
+            display_id = container_name[len(project) + 1 :]
+        else:
+            display_id = container_name.replace("rp-core-product-", "")
+
+        if not service_name:
+            service_name = re.sub(r"-\d+$", "", display_id)
+
+        check_names = (container_name.lower(), display_id.lower(), service_name.lower())
+        if any(
+            kw in candidate
+            for kw in INFRA_SERVICE_KEYWORDS
+            for candidate in check_names
+        ):
+            continue
+
+        private_ports: List[int] = []
+        public_ports: List[int] = []
+        for p in c.get("Ports") or []:
+            if not isinstance(p, dict):
+                continue
+            port_type = str(p.get("Type") or "tcp").lower()
+            if port_type != "tcp":
+                continue
+            priv = p.get("PrivatePort")
+            pub = p.get("PublicPort")
+            if isinstance(priv, int) and priv > 0:
+                private_ports.append(priv)
+            if isinstance(pub, int) and pub > 0:
+                public_ports.append(pub)
+
+        hosts: List[str] = [service_name, container_name, display_id]
+        clean_display = re.sub(r"-\d+$", "", display_id)
+        if clean_display:
+            hosts.append(clean_display)
+
+        networks = (c.get("NetworkSettings") or {}).get("Networks") or {}
+        if isinstance(networks, dict):
+            for net_info in networks.values():
+                if not isinstance(net_info, dict):
+                    continue
+                for alias in net_info.get("Aliases") or []:
+                    if isinstance(alias, str) and alias.strip():
+                        hosts.append(alias.strip())
+                ip_addr = str(net_info.get("IPAddress") or "").strip()
+                if ip_addr:
+                    hosts.append(ip_addr)
+
+        route_raw = labels.get("pscore.route") or labels.get("pscore.routes") or ""
+        route_aliases = [
+            alias.strip().lower()
+            for alias in str(route_raw).split(",")
+            if alias.strip()
+        ]
+
+        entries.append(
+            {
+                "service_id": display_id,
+                "service_name": service_name,
+                "container_name": container_name,
+                "hosts": _dedupe_preserve_order([h for h in hosts if h]),
+                "private_ports": _dedupe_preserve_order(private_ports),
+                "public_ports": _dedupe_preserve_order(public_ports),
+                "route_aliases": _dedupe_preserve_order(route_aliases),
+                "source": "docker",
+            }
+        )
+    return entries
+
+
+def _query_kubernetes_services() -> List[Dict[str, Any]]:
+    """
+    Optionally queries the Kubernetes API (/api/v1/services) when KUBERNETES_URL is configured
+    so services & ClusterIP ports are discovered dynamically in K8s deployments without Docker.
+    """
+    base_url = KUBERNETES_URL.rstrip("/")
+    if not base_url:
+        return []
+    try:
+        req = urllib.request.Request(f"{base_url}/api/v1/services", method="GET")
+        with urllib.request.urlopen(req, timeout=0.4) as resp:
+            if resp.status != 200:
+                return []
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return []
+
+    ignored_ns = {"kube-system", "kube-public", "kube-node-lease"}
+    entries: List[Dict[str, Any]] = []
+    for item in (data or {}).get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") or {}
+        spec = item.get("spec") or {}
+        name = str(meta.get("name") or "").strip()
+        namespace = str(meta.get("namespace") or "default").strip()
+        if not name or name == "kubernetes" or namespace in ignored_ns:
+            continue
+        if any(kw in name.lower() for kw in INFRA_SERVICE_KEYWORDS):
+            continue
+
+        ports: List[int] = []
+        for p in spec.get("ports") or []:
+            if isinstance(p, dict) and isinstance(p.get("port"), int) and p["port"] > 0:
+                ports.append(p["port"])
+
+        hosts = [f"{name}.{namespace}.svc.cluster.local", name]
+        cluster_ip = str(spec.get("clusterIP") or "").strip()
+        if cluster_ip and cluster_ip.lower() != "none":
+            hosts.append(cluster_ip)
+
+        labels = {**(meta.get("labels") or {}), **(meta.get("annotations") or {})}
+        route_raw = labels.get("pscore.route") or labels.get("pscore.routes") or ""
+        route_aliases = [
+            alias.strip().lower()
+            for alias in str(route_raw).split(",")
+            if alias.strip()
+        ]
+
+        entries.append(
+            {
+                "service_id": name,
+                "service_name": name,
+                "container_name": f"{namespace}/{name}",
+                "hosts": _dedupe_preserve_order(hosts),
+                "private_ports": _dedupe_preserve_order(ports),
+                "public_ports": [],
+                "route_aliases": _dedupe_preserve_order(route_aliases),
+                "source": "kubernetes",
+            }
+        )
+    return entries
+
+
+def _query_collector_discovered_services() -> List[str]:
+    """
+    Queries the Telemetry Collector for actively discovered/scraped application services.
+    """
+    found: List[str] = []
+    for endpoint in ("/api/telemetry/discovered-services", "/health"):
+        try:
+            data = pscore_engine._fetch_json(endpoint, timeout=0.35)
+            if not isinstance(data, dict):
+                continue
+            svcs = (
+                data.get("applicationServices")
+                or data.get("lastCollectedServices")
+                or data.get("requestedServices")
+                or data.get("services")
+            )
+            if isinstance(svcs, list):
+                for s in svcs:
+                    if isinstance(s, str) and s.strip():
+                        found.append(s.strip())
+            if found:
+                break
+        except Exception:
+            continue
+    return _dedupe_preserve_order(found)
+
+
+def discover_live_service_catalog(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """
+    Builds a live, short-TTL cached catalog of active microservices and their real hosts/ports
+    from Docker Engine, Kubernetes API, Telemetry Collector, and in-memory live telemetry.
+    """
+    now = time.time()
+    if (
+        not force_refresh
+        and service_catalog_cache["entries"]
+        and (now - service_catalog_cache["fetched_at"]) < SERVICE_CATALOG_TTL_SEC
+    ):
+        return service_catalog_cache["entries"]
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+
+    for entry in _query_docker_containers() + _query_kubernetes_services():
+        sid = entry["service_id"]
+        if sid not in by_id:
+            by_id[sid] = entry
+        else:
+            existing = by_id[sid]
+            existing["hosts"] = _dedupe_preserve_order(existing["hosts"] + entry["hosts"])
+            existing["private_ports"] = _dedupe_preserve_order(
+                existing["private_ports"] + entry["private_ports"]
+            )
+            existing["public_ports"] = _dedupe_preserve_order(
+                existing["public_ports"] + entry["public_ports"]
+            )
+            existing["route_aliases"] = _dedupe_preserve_order(
+                existing["route_aliases"] + entry["route_aliases"]
+            )
+
+    for svc in _query_collector_discovered_services():
+        if svc not in by_id:
+            clean_name = re.sub(r"-\d+$", "", svc)
+            by_id[svc] = {
+                "service_id": svc,
+                "service_name": clean_name or svc,
+                "container_name": svc,
+                "hosts": _dedupe_preserve_order([clean_name, svc]),
+                "private_ports": [],
+                "public_ports": [],
+                "route_aliases": [],
+                "source": "collector",
+            }
+
+    for svc in latest_telemetry.keys():
+        if isinstance(svc, str) and svc.strip() and svc.strip() not in by_id:
+            s = svc.strip()
+            clean_name = re.sub(r"-\d+$", "", s)
+            by_id[s] = {
+                "service_id": s,
+                "service_name": clean_name or s,
+                "container_name": s,
+                "hosts": _dedupe_preserve_order([clean_name, s]),
+                "private_ports": [],
+                "public_ports": [],
+                "route_aliases": [],
+                "source": "memory",
+            }
+
+    catalog = sorted(by_id.values(), key=lambda item: item["service_id"])
+    service_catalog_cache["fetched_at"] = now
+    service_catalog_cache["entries"] = catalog
+    return catalog
+
+
+def _match_catalog_entry(
+    resource_or_service: str, catalog: List[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """
+    Dynamically matches an incoming URL resource or service alias (e.g. 'orders', 'books',
+    'users', 'gateway', 'order-service') to a live discovered microservice catalog entry.
+    """
+    raw = resource_or_service.lower().strip()
+    if not raw or not catalog:
+        return None
+
+    # 1. Explicit container/K8s route alias label (e.g. pscore.route=orders)
+    for entry in catalog:
+        if raw in (entry.get("route_aliases") or []):
+            return entry
+
+    # 2. Exact match on service_id
+    for entry in catalog:
+        if entry["service_id"].lower() == raw:
+            return entry
+
+    # 3. Exact match on compose/k8s service_name or container_name
+    for entry in catalog:
+        if (
+            entry["service_name"].lower() == raw
+            or entry["container_name"].lower() == raw
+        ):
+            return entry
+
+    # 4. Normalized match ignoring dashes/underscores and numeric replica suffixes
+    raw_norm = _normalize_identifier(raw)
+    if raw_norm:
+        for entry in catalog:
+            if (
+                _normalize_identifier(entry["service_id"]) == raw_norm
+                or _normalize_identifier(entry["service_name"]) == raw_norm
+            ):
+                return entry
+
+    # 5. Core token / singularized stem match (e.g. 'orders' -> 'order-service-1', 'api-gateway' -> 'gateway-1')
+    raw_core = _extract_core_tokens(raw)
+    if raw_core:
+        for entry in catalog:
+            entry_cores = (
+                _extract_core_tokens(entry["service_id"]),
+                _extract_core_tokens(entry["service_name"]),
+            )
+            if raw_core in entry_cores:
+                return entry
+
+        # 6. Prefix match for single-token stems (e.g. 'pay' -> 'payment-service')
+        if len(raw_core) == 1 and len(raw_core[0]) >= 3:
+            stem = raw_core[0]
+            for entry in catalog:
+                tokens = _extract_core_tokens(entry["service_name"])
+                if tokens and (tokens[0].startswith(stem) or stem.startswith(tokens[0])):
+                    return entry
+
+    return None
+
+
+def resolve_service_id(resource: str) -> str:
+    """
+    Dynamically resolves a URL resource segment (e.g. 'orders', 'users', 'books') to the
+    corresponding live cluster service_id at call time without any hardcoded map.
+    """
+    raw = resource.lower().strip()
+    if not raw:
+        return raw
+
+    catalog = discover_live_service_catalog(force_refresh=False)
+    matched = _match_catalog_entry(raw, catalog)
+    if not matched:
+        # Refresh once on cache miss in case a new container was just launched
+        catalog = discover_live_service_catalog(force_refresh=True)
+        matched = _match_catalog_entry(raw, catalog)
+
+    return matched["service_id"] if matched else raw
+
+
+def _build_candidate_target_bases(
+    service_id: str, entry: Optional[Dict[str, Any]]
+) -> List[str]:
+    """
+    Constructs ordered candidate base URLs using live discovered container/K8s hosts & ports.
+    """
+    candidates: List[str] = []
+    if entry:
+        hosts = entry.get("hosts") or []
+        private_ports = entry.get("private_ports") or []
+        public_ports = entry.get("public_ports") or []
+
+        for port in private_ports:
+            for host in hosts:
+                candidates.append(f"http://{host}:{port}")
+
+        for port in public_ports:
+            candidates.append(f"http://host.docker.internal:{port}")
+            candidates.append(f"http://localhost:{port}")
+
+        if not private_ports and public_ports:
+            for port in public_ports:
+                for host in hosts:
+                    candidates.append(f"http://{host}:{port}")
+
+        if not private_ports and not public_ports:
+            for host in hosts:
+                candidates.append(f"http://{host}")
+    else:
+        clean_host = re.sub(r"-\d+$", "", service_id)
+        if clean_host:
+            candidates.append(f"http://{clean_host}")
+        if service_id != clean_host:
+            candidates.append(f"http://{service_id}")
+
+    return _dedupe_preserve_order(candidates)
+
+
+def _probe_url(url: str, timeout: float = 0.6) -> Optional[Dict[str, Any]]:
+    start_t = time.perf_counter()
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+            latency_ms = max(0.1, (time.perf_counter() - start_t) * 1000.0)
+            return {
+                "latency_ms": round(latency_ms, 2),
+                "is_error": resp.status >= 500,
+                "target_url": url,
+            }
+    except urllib.error.HTTPError as http_err:
+        latency_ms = max(0.1, (time.perf_counter() - start_t) * 1000.0)
+        # 4xx means the container responded; 5xx is a server error
+        return {
+            "latency_ms": round(latency_ms, 2),
+            "is_error": http_err.code >= 500,
+            "target_url": url,
+        }
+    except Exception:
+        return None
+
+
+# Forwards incoming HTTP traffic directly to the dynamically discovered microservice container,
 # measuring actual network round-trip response time and detecting 5xx server failures.
 def _probe_target_service(service_id: str, forward_path: str = "/") -> Optional[Dict[str, Any]]:
     """
-    Forwards the incoming JMeter request to the actual microservice container if reachable,
-    measuring real round-trip latency (ms) and HTTP error status.
+    Forwards the incoming JMeter request to the live discovered microservice container
+    using runtime host/port discovery (no hardcoded port hints), measuring real round-trip
+    latency (ms) and HTTP error status.
     """
-    port = SERVICE_PORT_HINTS.get(service_id)
-    candidate_urls: List[str] = []
-    clean_host = service_id.removesuffix("-1")
-    if port:
-        candidate_urls.extend([
-            f"http://{clean_host}:{port}{forward_path}",
-            f"http://host.docker.internal:{port}{forward_path}",
-            f"http://localhost:{port}{forward_path}",
-        ])
+    now = time.time()
+    cached_target = resolved_target_base_cache.get(service_id)
+    if cached_target and (now - cached_target["resolved_at"]) < TARGET_BASE_CACHE_TTL_SEC:
+        res = _probe_url(f"{cached_target['base_url']}{forward_path}")
+        if res is not None:
+            return res
+        # Cached endpoint stopped responding (e.g. container restarted); refresh discovery
+        resolved_target_base_cache.pop(service_id, None)
+        catalog = discover_live_service_catalog(force_refresh=True)
     else:
-        candidate_urls.append(f"http://{clean_host}{forward_path}")
+        catalog = discover_live_service_catalog(force_refresh=False)
 
-    for url in candidate_urls:
-        start_t = time.perf_counter()
-        try:
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
-                resp.read()
-                latency_ms = max(0.1, (time.perf_counter() - start_t) * 1000.0)
-                is_error = resp.status >= 500
-                return {"latency_ms": round(latency_ms, 2), "is_error": is_error}
-        except urllib.error.HTTPError as http_err:
-            latency_ms = max(0.1, (time.perf_counter() - start_t) * 1000.0)
-            # 4xx means the container responded; 5xx is a server error
-            return {"latency_ms": round(latency_ms, 2), "is_error": http_err.code >= 500}
-        except Exception:
-            continue
+    entry = _match_catalog_entry(service_id, catalog)
+    if entry is None:
+        catalog = discover_live_service_catalog(force_refresh=True)
+        entry = _match_catalog_entry(service_id, catalog)
+
+    for base_url in _build_candidate_target_bases(service_id, entry):
+        res = _probe_url(f"{base_url}{forward_path}")
+        if res is not None:
+            resolved_target_base_cache[service_id] = {
+                "base_url": base_url,
+                "resolved_at": now,
+            }
+            return res
     return None
 
 
@@ -314,7 +779,7 @@ def predict_anomaly(req: InferenceRequest):
 def handle_jmeter_service_traffic(
     resource: str, item_id: Optional[str] = None, uptime: float = 120.0
 ):
-    service_id = ENDPOINT_SERVICE_MAP.get(resource.lower(), resource.lower())
+    service_id = resolve_service_id(resource)
     forward_path = f"/api/v1/{resource}/{item_id}" if item_id else f"/api/v1/{resource}"
     return record_live_traffic(service_id, uptime, forward_path=forward_path)
 
@@ -495,79 +960,12 @@ def evaluate_composite_sscore(
 def discover_live_cluster_services() -> List[str]:
     """
     Cloud-Native Dynamic Service Discovery:
-    Discovers all running microservices directly from the Docker Engine daemon socket
-    and Telemetry Collector health cache without any hardcoded service names.
-    Any newly launched container is picked up automatically in real-time.
+    Discovers all running microservices directly from the Docker Engine daemon socket,
+    Kubernetes API (when configured), Telemetry Collector, and active telemetry registry
+    without any hardcoded service names. Any newly launched container is picked up automatically.
     """
-    found = set()
-
-    # 1. Query Docker Engine Socket (/var/run/docker.sock) for live running containers (<50ms)
-    docker_socket_path = "/var/run/docker.sock"
-    if os.path.exists(docker_socket_path):
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(0.5)
-            s.connect(docker_socket_path)
-            s.sendall(b"GET /containers/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            resp = b""
-            while True:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                resp += chunk
-            s.close()
-            if b"\r\n\r\n" in resp:
-                _, body = resp.split(b"\r\n\r\n", 1)
-                chunks = []
-                while body:
-                    idx = body.find(b"\r\n")
-                    if idx == -1:
-                        break
-                    size_str = body[:idx].split(b";")[0].strip()
-                    if not size_str:
-                        break
-                    size = int(size_str, 16)
-                    if size == 0:
-                        break
-                    chunks.append(body[idx + 2 : idx + 2 + size])
-                    body = body[idx + 2 + size + 2 :]
-                raw_json = b"".join(chunks).decode("utf-8", errors="ignore")
-                containers = json.loads(raw_json)
-                infra_keywords = {
-                    "mongo", "pscore", "telemetry", "prometheus",
-                    "jaeger", "loki", "grafana", "cadvisor", "node-exporter", "alertmanager"
-                }
-                for c in containers:
-                    for n in c.get("Names", []):
-                        clean = n.lstrip("/").replace("rp-core-product-", "")
-                        if not any(k in clean.lower() for k in infra_keywords):
-                            found.add(clean)
-        except Exception:
-            pass
-
-    # 2. Query Telemetry Collector health cache for actively scraped services
-    try:
-        data = pscore_engine._fetch_json("/health", timeout=0.3)
-        if data and isinstance(data, dict):
-            svcs = (
-                data.get("lastCollectedServices")
-                or data.get("applicationServices")
-                or data.get("requestedServices")
-                or data.get("services")
-            )
-            if svcs and isinstance(svcs, list):
-                for s in svcs:
-                    if isinstance(s, str) and s.strip():
-                        found.add(s.strip())
-    except Exception:
-        pass
-
-    # 3. Query in-memory live telemetry registry
-    for s in latest_telemetry.keys():
-        if s and isinstance(s, str):
-            found.add(s.strip())
-
-    return sorted(list(found))
+    catalog = discover_live_service_catalog(force_refresh=True)
+    return sorted({entry["service_id"] for entry in catalog})
 
 
 # Feature A: UI-Triggered Live Load Test Injector
@@ -639,11 +1037,24 @@ def trigger_load_test(
 # Returns dynamically discovered microservices currently active in the cluster without hardcoding.
 @app.get("/cluster/services")
 def get_cluster_services():
-    services = discover_live_cluster_services()
+    catalog = discover_live_service_catalog(force_refresh=True)
+    services = sorted({entry["service_id"] for entry in catalog})
     return {
         "status": "SUCCESS",
         "count": len(services),
         "services": services,
+        "targets": [
+            {
+                "serviceId": entry["service_id"],
+                "serviceName": entry["service_name"],
+                "hosts": entry["hosts"],
+                "privatePorts": entry["private_ports"],
+                "publicPorts": entry["public_ports"],
+                "routeAliases": entry["route_aliases"],
+                "source": entry["source"],
+            }
+            for entry in catalog
+        ],
     }
 
 
