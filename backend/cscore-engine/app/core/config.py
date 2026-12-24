@@ -20,7 +20,9 @@ _load_env_file()
 MODEL_PATH = os.path.join(BASE_DIR, "models", "xgboost_c_score_model.pkl")
 SCALER_PATH = os.path.join(BASE_DIR, "models", "minmax_scaler.pkl")
 
-# EXACT feature order the model was trained with (see the Colab training notebook)
+# EXACT feature order the XGBoost model & MinMaxScaler were trained with.
+# Note: 'coupling_index' here is the raw interaction (commit_freq * co_deploy_rate, max=25.306),
+# distinct from the normalized [0,1] advisory_coupling_index used in Phase 1 & dashboards.
 MODEL_FEATURES = [
     "commit_freq", "co_deploy_rate", "coupling_index",
     "api_changes", "downstream_count", "blast_radius",
@@ -34,12 +36,21 @@ GITHUB_PRIVATE_KEY_PATH = os.path.join(
     BASE_DIR, os.environ.get("GITHUB_PRIVATE_KEY_PATH", "github-app.pem")
 )
 
-# C-Score > THRESHOLD  -> High Risk (pipeline fails)
+# C-Score (0-100% scale) > THRESHOLD -> High Risk (pipeline fails)
 THRESHOLD = float(os.environ.get("CSCORE_THRESHOLD", 28.9))
 
-# EXACT order used when the model was trained (Excel columns):
-# Commit_Freq, Co_Deploy_Rate, API_Changes, Downstream_Count, Max_Call_Depth,
-# Sync_Call_Count, CPU_Spike_%, Mem_Spike_%, Error_Rate_%, Pod_Restarts
+# CORS allowed origins (comma-separated, defaults to local dev origins; '*' disables credentials)
+CORS_ORIGINS = [
+    o.strip()
+    for o in os.environ.get(
+        "CSCORE_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
+]
+
+# EXACT 10 raw features persisted in feature_runs & accepted by /score.
+# Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they govern Phase 3 SLO checks.
 FEATURE_NAMES = [
     "commit_freq",       # Phase 1
     "co_deploy_rate",    # Phase 1

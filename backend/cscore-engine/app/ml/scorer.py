@@ -1,7 +1,10 @@
 """The Brain: loads the XGBoost model and turns 10 features into a C-Score (0-100)."""
+from typing import Optional
 import warnings
 import joblib
 import numpy as np
+import pandas as pd
+import xgboost as xgb
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -15,39 +18,60 @@ _scaler = joblib.load(SCALER_PATH)
 
 
 def _scale(row: list) -> np.ndarray:
-    return _scaler.transform(np.array([row], dtype=float))
+    df = pd.DataFrame([row], columns=MODEL_FEATURES, dtype=float)
+    return _scaler.transform(df)
+
+
+def _compute_contributions(scaled_row: np.ndarray) -> tuple[dict[str, float], Optional[float]]:
+    """Compute per-feature log-odds (margin) SHAP contributions and bias from XGBoost."""
+    try:
+        dmat = xgb.DMatrix(scaled_row, feature_names=MODEL_FEATURES)
+        contribs = _model.get_booster().predict(dmat, pred_contribs=True)[0]
+        feat_contribs = {name: round(float(val), 4) for name, val in zip(MODEL_FEATURES, contribs[:-1])}
+        bias = round(float(contribs[-1]), 4)
+        return feat_contribs, bias
+    except Exception:
+        return {}, None
 
 
 def predict_cscore(features: dict) -> dict:
-    """features: dict with the 10 feature names (missing ones default to 0)."""
+    """features: dict with the 10 raw feature names (missing ones default to 0)."""
     row = [float(features.get(name, 0) or 0) for name in FEATURE_NAMES]
 
-    # Model inputs: derived features are computed exactly as in training
+    # Model inputs: derived features are computed exactly as in the trained artifact:
+    # - Model 'coupling_index' = commit_freq * co_deploy_rate (unbounded interaction, scaler max=25.306)
+    # - Model 'blast_radius'   = api_changes * downstream_count
+    # Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they govern Phase 3 SLO checks below.
     f = dict(zip(FEATURE_NAMES, row))
     f["coupling_index"] = f["commit_freq"] * f["co_deploy_rate"]
     f["blast_radius"] = f["api_changes"] * f["downstream_count"]
     model_row = [f[name] for name in MODEL_FEATURES]
-    probability = float(_model.predict_proba(_scale(model_row))[0][1])  # prob. of high risk
-    
+    scaled = _scale(model_row)
+    ml_probability = float(_model.predict_proba(scaled)[0][1])  # raw ML prob. of high risk
+    ml_cscore = round(ml_probability * 100, 2)
+    ml_decision = "HIGH_RISK" if ml_cscore > THRESHOLD else "LOW_RISK"
+    contributions, margin_bias = _compute_contributions(scaled)
+
+    probability = ml_probability
+    governance_overrides: list[str] = []
+
     # --- Hybrid Governance: Phase 1 Soft Advisory vs Phase 2 Hard Guardrail ---
-    # Phase 1 Coupling Index (> 0.50) acts as an architectural advisory warning;
-    # the XGBoost model evaluates coupling in context with all 10 features without forced abort.
-    c_freq = features.get("commit_freq", 0)
-    c_deploy = features.get("co_deploy_rate", 0)
+    # Normalized Phase 1 Coupling Index (> 0.50) acts as an architectural advisory warning.
+    c_freq = f["commit_freq"]
+    c_deploy = f["co_deploy_rate"]
     coupling_index = round(0.5 * min(c_freq / 24, 1.0) + 0.5 * c_deploy, 3)
     coupling_warning = coupling_index > 0.5
-        
+
     # --- Hard Guardrail: Phase 2 Blast Radius Constraint ---
     # Breaking API changes affecting downstream consumer services must abort immediately
-    api_changes = features.get("api_changes", 0) or 0
-    downstream_count = features.get("downstream_count", 0) or 0
-    blast_radius = api_changes * downstream_count
+    blast_radius = f["blast_radius"]
     if blast_radius > 0:
-        probability = max(probability, 0.98)  # Force C-Score to 98.0
+        probability = max(probability, 0.98)  # Force C-Score >= 98.0
+        governance_overrides.append("phase2_blast_radius_guardrail")
 
     # --- Dynamic Risk Synthesis: Phase 3 Canary Runtime Telemetry ---
     # Scales continuously with observed runtime severity when any SLO boundary is breached,
-    # blended with the XGBoost model probability (no fixed/hardcoded score).
+    # blended with the XGBoost model probability (includes cpu_spike_pct and mem_spike_pct).
     slo_breached = (
         f["pod_restarts"] >= 2
         or f["error_rate_pct"] > 5.0
@@ -72,7 +96,9 @@ def predict_cscore(features: dict) -> dict:
             + 0.10 * sync_sev
             + 0.10 * resource_sev
         )
-        dynamic_risk = 0.30 + 0.66 * min(weighted_severity * 1.4, 1.0) + (0.25 * probability)
+        dynamic_risk = 0.30 + 0.66 * min(weighted_severity * 1.4, 1.0) + (0.25 * ml_probability)
+        if dynamic_risk > probability:
+            governance_overrides.append("phase3_slo_breach_synthesis")
         probability = max(probability, min(0.96, dynamic_risk))
     # --------------------------------------------------------------------------
 
@@ -80,8 +106,16 @@ def predict_cscore(features: dict) -> dict:
     high_risk = cscore > THRESHOLD
     return {
         "cscore": cscore,
+        "ml_cscore": ml_cscore,
         "threshold": THRESHOLD,
         "decision": "HIGH_RISK" if high_risk else "LOW_RISK",
+        "ml_decision": ml_decision,
+        "governance_overrides": governance_overrides,
         "coupling_warning": coupling_warning,
+        "advisory_coupling_index": coupling_index,
+        "ml_coupling_index": round(f["coupling_index"], 4),
+        "feature_contributions": contributions,
+        "contribution_space": "log_odds_margin",
+        "ml_margin_bias": margin_bias,
         "features": dict(zip(FEATURE_NAMES, row)),
     }

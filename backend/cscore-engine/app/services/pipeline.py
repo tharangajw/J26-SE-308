@@ -1,21 +1,122 @@
-"""Runs the full analysis for one Pull Request:
-Phase 1 + Phase 2 -> XGBoost -> GitHub Check."""
+"""Runs the full tri-phase analysis for one Pull Request:
+Phase 1 -> Phase 2 -> Phase 3 -> XGBoost + Hybrid Governance -> GitHub Check."""
+import re
+import time
 import traceback
+from typing import Optional
+
+import requests
 
 from app.core import db
-from app.github.checks import build_report, complete_check, create_check, post_pr_comment
+from app.core.config import THRESHOLD
+from app.github.checks import (
+    build_report,
+    complete_check,
+    create_check,
+    find_existing_check,
+    post_pr_comment,
+)
 from app.services.live_logs import add_log, finish_webhook_session, set_result
-from app.phases.phase1 import get_phase1_features, get_pr_services
+from app.phases.discovery import discover_services
+from app.phases.phase1 import collect_repo_history, get_phase1_features, get_pr_services
 from app.phases.phase2 import get_phase2_features
 from app.phases.phase3 import run_ephemeral_pr_sandbox
 from app.ml.scorer import predict_cscore
 
 PHASE3_KEYS = ["max_call_depth", "sync_call_count", "cpu_spike_pct",
                "mem_spike_pct", "error_rate_pct", "pod_restarts"]
+_MAX_GITHUB_ATTEMPTS = 3
+_MAX_RETRY_WAIT_SECONDS = 10.0
+
+_SENSITIVE_PATTERNS = [
+    (re.compile(r"(?i)\b(bearer|token)\s+[A-Za-z0-9._\-+/=]{8,}"), r"\1 [REDACTED]"),
+    (re.compile(r"\b(?:ghp|ghs|gho|ghu|github_pat)_[A-Za-z0-9_]{8,}\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----"), "[REDACTED_KEY]"),
+    (re.compile(r"[A-Za-z]:\\[^\s'\"]+"), "[REDACTED_PATH]"),
+    (re.compile(r"/(?:app|tmp|home|Users|var|etc)/[^\s'\"]+"), "[REDACTED_PATH]"),
+    (re.compile(r"https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+)(?::\d+)?[^\s'\"]*"), "[REDACTED_INTERNAL_URL]"),
+]
 
 
-def analyze_service(repo, full_name, installation_id, pr_number, service, base_branch, head_sha):
+def _sanitize_github_error(raw: str, max_len: int = 220) -> str:
+    """Strip credentials, tokens, local paths, and internal URLs before posting to GitHub."""
+    cleaned = str(raw or "Unknown error")
+    for pattern, repl in _SENSITIVE_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _parse_retry_wait(headers: dict, default_wait: float) -> Optional[float]:
+    """Return bounded retry delay from Retry-After / X-RateLimit-Reset, or None if wait exceeds cap."""
+    lowered = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    if "retry-after" in lowered:
+        try:
+            wait = float(lowered["retry-after"])
+            return wait if 0.0 <= wait <= _MAX_RETRY_WAIT_SECONDS else None
+        except ValueError:
+            return None
+    if "x-ratelimit-reset" in lowered:
+        try:
+            reset_ts = float(lowered["x-ratelimit-reset"])
+            delta = max(0.0, reset_ts - time.time())
+            return delta if delta <= _MAX_RETRY_WAIT_SECONDS else None
+        except ValueError:
+            return None
+    return default_wait if default_wait <= _MAX_RETRY_WAIT_SECONDS else None
+
+
+def _classify_http_retry(exc: Exception, attempt: int) -> tuple[bool, bool, float]:
+    """Classify exception -> (should_retry, is_ambiguous_post, wait_seconds)."""
+    backoff = 0.5 * (2 ** attempt)
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+        return (backoff <= _MAX_RETRY_WAIT_SECONDS), True, backoff
+
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        resp = exc.response
+        code = getattr(resp, "status_code", 0)
+        headers = getattr(resp, "headers", {}) or {}
+        lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+
+        if code == 429:
+            wait = _parse_retry_wait(headers, backoff)
+            return (wait is not None), False, (wait or 0.0)
+        if code == 403:
+            is_rate_limit = lowered.get("x-ratelimit-remaining") == "0" or "retry-after" in lowered
+            if not is_rate_limit:
+                return False, False, 0.0
+            wait = _parse_retry_wait(headers, backoff)
+            return (wait is not None), False, (wait or 0.0)
+        if 500 <= code < 600:
+            wait = _parse_retry_wait(headers, backoff)
+            return (wait is not None), True, (wait or 0.0)
+        return False, False, 0.0
+
+    return False, False, 0.0
+
+
+def analyze_service(
+    repo,
+    full_name,
+    installation_id,
+    pr_number,
+    service,
+    base_branch,
+    head_sha,
+    history_context=None,
+    discovery=None,
+):
     p1 = get_phase1_features(
+        installation_id,
+        full_name,
+        service,
+        base_branch=base_branch,
+        repo_id=repo["id"],
+        history_context=history_context,
+        discovery=discovery,
+    ) if (history_context is not None or discovery is not None) else get_phase1_features(
         installation_id, full_name, service, base_branch=base_branch, repo_id=repo["id"]
     )
     ev = p1.get("evidence", {})
@@ -27,7 +128,22 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
         level="warn" if p1["coupling_index"] > 0.5 or not ev.get("history_complete", True) else "info",
     )
 
-    p2 = get_phase2_features(installation_id, full_name, service, repo["id"], base_branch, head_sha)
+    try:
+        p2 = get_phase2_features(installation_id, full_name, service, repo["id"], base_branch, head_sha)
+    except Exception as exc:
+        # Phase 2 failure must NOT silently bypass Phase 3 execution
+        p2 = {
+            "api_changes": 0,
+            "downstream_count": 0,
+            "blast_radius": 0,
+            "breaking_messages": [],
+            "downstream_services": [],
+            "spec_status": "comparison_error",
+            "spec_deleted": False,
+            "breaking_without_known_consumers": False,
+            "blast_radius_evidence_complete": False,
+            "limitations": [f"Phase 2 error: {exc}"],
+        }
     p2_warn = (
         p2["blast_radius"] > 0
         or p2.get("breaking_without_known_consumers")
@@ -42,33 +158,21 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
         level="warn" if p2_warn else "info",
     )
 
-    # Phase 3: Only spin up ephemeral canary sandbox when Phase 2 Hard Guardrail passes.
-    # Never reuse stale telemetry from previous PRs when skipped or unavailable.
-    canary_meta = None
-    if p2["blast_radius"] == 0:
-        canary_meta = run_ephemeral_pr_sandbox(
-            installation_id=installation_id,
-            full_name=full_name,
-            repo_id=repo["id"],
-            pr_number=pr_number,
-            head_sha=head_sha,
-            service=service,
-            downstream_services=p2.get("downstream_services", []),
-        )
-        p3 = canary_meta.get("features") or {}
-        phase3_status = canary_meta.get("status", "ok")
-        phase3_source = canary_meta.get("evidence_source", "unavailable")
-        phase3_error = canary_meta.get("error")
-    else:
-        p3 = {}
-        phase3_status = "skipped_due_to_phase2_guardrail"
-        phase3_source = "skipped"
-        phase3_error = None
-        add_log(
-            "phase3",
-            f"[phase3] {service}: skipped (Phase 2 blast_radius={p2['blast_radius']} > 0)",
-            level="info",
-        )
+    # Phase 3: Always execute the ephemeral PR sandbox regardless of Phase 2 breaking changes or errors.
+    # Never reuse stale telemetry from previous PRs when unavailable or failed.
+    canary_meta = run_ephemeral_pr_sandbox(
+        installation_id=installation_id,
+        full_name=full_name,
+        repo_id=repo["id"],
+        pr_number=pr_number,
+        head_sha=head_sha,
+        service=service,
+        downstream_services=p2.get("downstream_services", []),
+    )
+    p3 = canary_meta.get("features") or {}
+    phase3_status = canary_meta.get("status", "ok")
+    phase3_source = canary_meta.get("evidence_source", "unavailable")
+    phase3_error = canary_meta.get("error")
 
     features = {
         "commit_freq": p1["commit_freq"],
@@ -80,14 +184,17 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
         features[key] = p3.get(key, 0)
 
     if p2["blast_radius"] > 0:
-        # Phase 2 Hard Guardrail triggers regardless of Phase 3
+        # Phase 2 Hard Guardrail triggers regardless of Phase 3, while preserving Phase 3 evidence
         result = predict_cscore(features)
     elif phase3_status == "execution_failed":
         # Never call ML scorer or emit LOW_RISK on Docker execution failure
         result = {
             "cscore": 100.0,
-            "threshold": 28.9,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
             "decision": "HIGH_RISK",
+            "ml_decision": None,
+            "governance_overrides": ["phase3_execution_failed"],
             "coupling_warning": False,
             "features": features,
         }
@@ -95,18 +202,31 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
         # Fail closed: never call ML scorer or emit LOW_RISK / HIGH_RISK from incomplete evidence
         result = {
             "cscore": None,
-            "threshold": 28.9,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
             "decision": "INCOMPLETE",
+            "ml_decision": None,
+            "governance_overrides": ["incomplete_phase3_evidence"],
             "coupling_warning": False,
             "features": features,
         }
     else:
         result = predict_cscore(features)
 
+    # Fail closed on incomplete/invalid Phase 2 contract evidence: never emit LOW_RISK
+    if result["decision"] == "LOW_RISK" and (
+        p2.get("spec_deleted")
+        or p2.get("spec_status") in ("invalid", "fetch_error", "comparison_error")
+    ):
+        result["cscore"] = None
+        result["decision"] = "INCOMPLETE"
+        result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
+
     result["blast_radius"] = p2["blast_radius"]
     result["phase3_status"] = phase3_status
     result["phase3_evidence_source"] = phase3_source
     result["phase3_error"] = phase3_error
+    result["docker_container_restart_count"] = canary_meta.get("docker_container_restart_count")
 
     if canary_meta and canary_meta.get("features") is not None:
         db.save_canary_run(
@@ -124,37 +244,137 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
     return result, p1, p2
 
 
+def _safe_create_check(inst, full_name: str, head_sha: str) -> tuple[Optional[int], Optional[str]]:
+    """Create a GitHub Check Run with reconciliation before retrying ambiguous POST failures."""
+    last_err: Optional[str] = None
+    for attempt in range(_MAX_GITHUB_ATTEMPTS):
+        try:
+            return create_check(inst, full_name, head_sha), None
+        except Exception as exc:
+            last_err = _sanitize_github_error(str(exc))
+            should_retry, is_ambiguous, wait_s = _classify_http_retry(exc, attempt)
+
+            if is_ambiguous:
+                try:
+                    existing_id = find_existing_check(inst, full_name, head_sha, name="C-Score")
+                except Exception as rec_exc:
+                    rec_err = _sanitize_github_error(str(rec_exc))
+                    msg = f"[github] Check creation ambiguous and reconciliation failed ({rec_err}); aborting POST retry."
+                    print(msg)
+                    add_log("phase1", msg, level="error")
+                    return None, f"Reconciliation failed after ambiguous create_check: {rec_err}"
+
+                if existing_id is not None:
+                    msg = f"[github] Reconciled existing active Check Run id={existing_id} for sha={head_sha[:7]}."
+                    print(msg)
+                    add_log("phase1", msg, level="info")
+                    return existing_id, None
+
+            if should_retry and attempt + 1 < _MAX_GITHUB_ATTEMPTS:
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            break
+
+    msg = f"[github] Failed to create GitHub check: {last_err}"
+    print(msg)
+    add_log("phase1", msg, level="error")
+    return None, last_err
+
+
+def _safe_complete_check(
+    inst,
+    full_name: str,
+    check_id: Optional[int],
+    conclusion: str,
+    title: str,
+    summary: str,
+    pr_number: Optional[int] = None,
+    head_sha: str = "",
+) -> tuple[bool, Optional[str]]:
+    """Complete a GitHub Check Run with bounded retries; alert on orphaned in_progress checks."""
+    if check_id is None:
+        return False, "No Check Run ID available (create_check failed)."
+
+    last_err: Optional[str] = None
+    for attempt in range(_MAX_GITHUB_ATTEMPTS):
+        try:
+            complete_check(inst, full_name, check_id, conclusion, title, summary)
+            return True, None
+        except Exception as exc:
+            last_err = _sanitize_github_error(str(exc))
+            should_retry, _, wait_s = _classify_http_retry(exc, attempt)
+            if should_retry and attempt + 1 < _MAX_GITHUB_ATTEMPTS:
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            break
+
+    alert = (
+        f"[ALERT] Orphaned in_progress Check Run: repo={full_name} pr=#{pr_number} "
+        f"sha={head_sha[:7]} check_id={check_id} conclusion={conclusion} error={last_err}"
+    )
+    print(alert)
+    add_log("phase1", alert, level="error")
+    add_log("phase2", alert, level="error")
+    add_log("phase3", alert, level="error")
+    return False, last_err
+
+
 def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
     full_name, inst = repo["full_name"], repo["installation_id"]
     pipeline_msg = f"[pipeline] {full_name} PR=#{pr_number} sha={head_sha[:7]} base={base_branch}"
     print(pipeline_msg)
     add_log("phase1", pipeline_msg, level="info")
     add_log("phase2", pipeline_msg, level="info")
+    add_log("phase3", pipeline_msg, level="info")
 
-    check_id = create_check(inst, full_name, head_sha)
+    check_id, create_err = _safe_create_check(inst, full_name, head_sha)
+    engine_status = "succeeded"
+    github_status = "pending" if check_id is not None else "failed"
+    reporting_error: Optional[str] = create_err
 
     try:
-        services = get_pr_services(inst, full_name, pr_number, base_branch=base_branch, repo_id=repo["id"])
+        discovery = discover_services(inst, full_name, ref=base_branch, repo_id=repo["id"])
+        services = get_pr_services(
+            inst, full_name, pr_number, base_branch=base_branch, repo_id=repo["id"], discovery=discovery
+        )
         if not services:
             add_log("phase1", "[phase1] No microservice folder changes detected in PR.", level="info")
             add_log("phase2", "[phase2] No microservice folder changes detected in PR.", level="info")
-            complete_check(inst, full_name, check_id, "neutral", "No service changes",
-                           "This PR does not change any service folder.")
-            finish_webhook_session()
+            ok, err = _safe_complete_check(
+                inst, full_name, check_id, "neutral", "No service changes",
+                "This PR does not change any service folder.",
+                pr_number=pr_number, head_sha=head_sha,
+            )
+            github_status = "reported" if ok else ("in_progress_orphaned" if check_id is not None else "failed")
+            reporting_error = err or reporting_error
             return
 
         add_log("phase1", f"[phase1] Target services in PR #{pr_number}: {', '.join(services)}", level="info")
         add_log("phase2", f"[phase2] Target services in PR #{pr_number}: {', '.join(services)}", level="info")
 
+        # Collect repository commit history once per PR and share across all changed services
+        history_context = collect_repo_history(
+            installation_id=inst,
+            full_name=full_name,
+            base_branch=base_branch,
+            repo_id=repo["id"],
+            discovery=discovery,
+        )
+
         # Analyse each changed service, report the riskiest one
         analysed = []
         for service in services:
-            result, p1, p2 = analyze_service(repo, full_name, inst, pr_number, service, base_branch, head_sha)
+            result, p1, p2 = analyze_service(
+                repo, full_name, inst, pr_number, service, base_branch, head_sha,
+                history_context=history_context, discovery=discovery,
+            )
             db.save_run(repo["id"], pr_number, head_sha, service, result)
             analysed.append((service, result, p1, p2))
             verdict_msg = f"[pipeline] {service}: C-Score={result['cscore']} -> {result['decision']}"
             print(verdict_msg)
-            lvl = "error" if result["decision"] == "HIGH_RISK" else "success"
+            lvl = "error" if result["decision"] in ("HIGH_RISK", "INCOMPLETE") else "success"
             add_log("phase1", verdict_msg, level=lvl)
             add_log("phase2", verdict_msg, level=lvl)
 
@@ -178,25 +398,55 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
         final_msg = (f"[pipeline] FINAL PR #{pr_number}: {result['decision']} "
                      f"(riskiest service: {service}, C-Score={result['cscore']}, threshold>{result['threshold']})")
         print(final_msg)
-        final_lvl = "error" if result["decision"] == "HIGH_RISK" else "success"
+        final_lvl = "error" if result["decision"] in ("HIGH_RISK", "INCOMPLETE") else "success"
         add_log("phase1", final_msg, level=final_lvl)
         add_log("phase2", final_msg, level=final_lvl)
 
         if result["decision"] == "HIGH_RISK":
-            complete_check(inst, full_name, check_id, "failure",
-                           f"High Risk - C-Score {result['cscore']}", report)
-            post_pr_comment(inst, full_name, pr_number, report)
+            ok, err = _safe_complete_check(
+                inst, full_name, check_id, "failure",
+                f"High Risk - C-Score {result['cscore']}", report,
+                pr_number=pr_number, head_sha=head_sha,
+            )
+            try:
+                post_pr_comment(inst, full_name, pr_number, report)
+            except Exception as exc:
+                print(f"[pipeline] Failed to post PR comment: {exc}")
+                add_log("phase1", f"[github] Failed to post PR comment: {_sanitize_github_error(str(exc))}", level="warn")
         elif result["decision"] == "INCOMPLETE":
-            complete_check(inst, full_name, check_id, "neutral",
-                           "Incomplete Risk Assessment (Phase 3 Evidence Unavailable)", report)
+            ok, err = _safe_complete_check(
+                inst, full_name, check_id, "failure",
+                "Incomplete Risk Assessment - Blocked (Fail-Closed)", report,
+                pr_number=pr_number, head_sha=head_sha,
+            )
         else:
-            complete_check(inst, full_name, check_id, "success",
-                           f"Low Risk - C-Score {result['cscore']}", report)
+            ok, err = _safe_complete_check(
+                inst, full_name, check_id, "success",
+                f"Low Risk - C-Score {result['cscore']}", report,
+                pr_number=pr_number, head_sha=head_sha,
+            )
 
-    except Exception as e:  # never leave the check hanging
+        github_status = "reported" if ok else ("in_progress_orphaned" if check_id is not None else "failed")
+        reporting_error = err or reporting_error
+
+    except Exception as e:  # never leave the check hanging; fail closed on engine error
+        engine_status = "failed"
         traceback.print_exc()
-        add_log("phase1", f"[error] {str(e)}", level="error")
-        add_log("phase2", f"[error] {str(e)}", level="error")
-        complete_check(inst, full_name, check_id, "neutral", "C-Score engine error", str(e))
+        safe_err = _sanitize_github_error(str(e))
+        add_log("phase1", f"[error] {safe_err}", level="error")
+        add_log("phase2", f"[error] {safe_err}", level="error")
+        ok, err = _safe_complete_check(
+            inst, full_name, check_id, "failure",
+            "C-Score Engine Error - Blocked (Fail-Closed)",
+            f"C-Score engine encountered an internal error and failed closed: {safe_err}",
+            pr_number=pr_number, head_sha=head_sha,
+        )
+        github_status = "reported" if ok else ("in_progress_orphaned" if check_id is not None else "failed")
+        reporting_error = err or reporting_error
     finally:
-        finish_webhook_session()
+        finish_webhook_session(
+            engine_status=engine_status,
+            github_status=github_status,
+            check_id=check_id,
+            reporting_error=reporting_error,
+        )

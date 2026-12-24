@@ -1,4 +1,5 @@
 """GitHub Checks API (green/red check) and PR comments."""
+from typing import Optional
 import requests
 
 from app.github.client import API, get_installation_token
@@ -7,6 +8,43 @@ from app.github.client import API, get_installation_token
 def _headers(installation_id):
     token = get_installation_token(installation_id)
     return {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
+
+
+def find_existing_check(
+    installation_id,
+    full_name: str,
+    head_sha: str,
+    name: str = "C-Score",
+    max_pages: int = 5,
+) -> Optional[int]:
+    """Reconcile active ('queued' or 'in_progress') Check Runs for exact repo, head_sha, and name.
+
+    Ignores stale 'completed' Check Runs and paginates safely.
+    """
+    headers = _headers(installation_id)
+    for page in range(1, max_pages + 1):
+        r = requests.get(
+            f"{API}/repos/{full_name}/commits/{head_sha}/check-runs",
+            headers=headers,
+            params={"check_name": name, "per_page": 100, "page": page},
+            timeout=20,
+        )
+        r.raise_for_status()
+        data = r.json() if isinstance(r.json(), dict) else {}
+        runs = data.get("check_runs") or []
+        if not runs:
+            break
+        # Prefer newest active run matching exact name and head_sha
+        for run in sorted(runs, key=lambda x: int(x.get("id", 0)), reverse=True):
+            if (
+                run.get("name") == name
+                and run.get("head_sha") in (head_sha, None)
+                and run.get("status") in ("queued", "in_progress")
+            ):
+                return int(run["id"])
+        if len(runs) < 100:
+            break
+    return None
 
 
 def create_check(installation_id, full_name, head_sha):
@@ -80,6 +118,11 @@ def build_report(service, result, p1, p2):
         f"| Error Rate % (Phase 3) | {f.get('error_rate_pct', 0)}% |",
         f"| Pod Restarts (Phase 3) | {int(f.get('pod_restarts', 0))} |",
     ]
+    if result.get("docker_container_restart_count") is not None:
+        lines.append(f"| Docker Container Restarts | {int(result['docker_container_restart_count'])} |")
+    if result.get("ml_cscore") is not None:
+        overrides = ", ".join(result.get("governance_overrides") or []) or "none"
+        lines.append(f"| ML Raw C-Score | **{result['ml_cscore']}** ({result.get('ml_decision', 'N/A')}) | Overrides: `{overrides}` |")
     if result.get("phase3_error"):
         lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
     if p2["breaking_messages"]:

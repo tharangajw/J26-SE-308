@@ -380,21 +380,21 @@ def discover_dependencies_detailed(
     newly_inserted = 0
     reconciled_removed = 0
     if persist:
-        # Persist newly discovered edges without inflating counts on duplicates
+        # Persist newly discovered edges with explicit 'auto_compose' provenance
         for (consumer, provider) in discovered_edges:
-            if db.add_dependency(repo_id, consumer, provider):
+            if db.add_dependency(repo_id, consumer, provider, source="auto_compose"):
                 newly_inserted += 1
 
-        # Provenance-aware reconciliation: only remove edges previously known to be auto-discovered
+        # Provenance-aware reconciliation: only remove edges previously recorded as auto-discovered
         current_keys = set(discovered_edges.keys())
-        known_auto = _AUTO_DISCOVERED_EDGES.get(repo_id, set())
+        known_auto = db.get_auto_discovered_dependencies(repo_id) | _AUTO_DISCOVERED_EDGES.get(repo_id, set())
         for old_consumer, old_provider in sorted(known_auto - current_keys):
             if db.remove_dependency(repo_id, old_consumer, old_provider):
                 reconciled_removed += 1
 
         _AUTO_DISCOVERED_EDGES[repo_id] = current_keys
 
-        # Check if DB has extra rows of unknown provenance (frozen schema cannot distinguish manual rows)
+        # Check if DB has extra manual/unknown-provenance rows (preserved rather than auto-deleted)
         stored_rows = db.get_all_dependencies(repo_id)
         unknown_provenance = [
             (r["consumer"], r["provider"])
@@ -403,8 +403,8 @@ def discover_dependencies_detailed(
         ]
         if unknown_provenance:
             limitations.append(
-                f"{len(unknown_provenance)} stored service_registry edge(s) have unknown provenance "
-                "(frozen schema lacks a provenance column) and were preserved rather than auto-deleted."
+                f"{len(unknown_provenance)} stored service_registry edge(s) have manual/unknown provenance "
+                "and were preserved rather than auto-deleted."
             )
 
         if newly_inserted > 0:

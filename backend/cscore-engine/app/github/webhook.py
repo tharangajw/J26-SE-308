@@ -13,8 +13,8 @@ router = APIRouter()
 
 
 def verify_signature(body: bytes, signature: str) -> bool:
-    """GitHub signs every webhook with our secret (HMAC SHA-256)."""
-    if not signature:
+    """GitHub signs every webhook with our secret (HMAC SHA-256). Fail closed if secret is unset."""
+    if not GITHUB_WEBHOOK_SECRET or not signature:
         return False
     expected = "sha256=" + hmac.new(GITHUB_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
@@ -31,7 +31,10 @@ async def github_webhook(
     if not verify_signature(body, x_hub_signature_256):
         raise HTTPException(status_code=401, detail="Invalid signature")
 
-    payload = json.loads(body)
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
     print(f"[webhook] event={x_github_event} action={payload.get('action')}")
 
     # Client installed, updated, or uninstalled the GitHub App

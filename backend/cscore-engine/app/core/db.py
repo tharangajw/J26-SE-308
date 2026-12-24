@@ -1,4 +1,5 @@
 """SQLite database (standard library only). Simple helper functions, no ORM."""
+from contextlib import contextmanager
 import json
 import os
 import secrets
@@ -10,9 +11,24 @@ DB_PATH = os.environ.get("CSCORE_DB", os.path.join(BASE_DIR, "cscore.db"))
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row  # rows behave like dicts
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
+
+
+@contextmanager
+def _db_session(commit: bool = False):
+    conn = get_conn()
+    try:
+        yield conn
+        if commit:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -45,6 +61,7 @@ def init_db():
             repo_id INTEGER NOT NULL,
             consumer TEXT NOT NULL,
             provider TEXT NOT NULL,
+            source TEXT DEFAULT 'manual',
             UNIQUE(repo_id, consumer, provider)
         );
 
@@ -89,27 +106,29 @@ def init_db():
         """
     )
     conn.commit()
-    # Safe migration for existing databases missing is_active column
+    # Safe migration for existing databases missing is_active or source columns
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(repos)").fetchall()]
     if "is_active" not in cols:
         conn.execute("ALTER TABLE repos ADD COLUMN is_active INTEGER DEFAULT 1")
+        conn.commit()
+    reg_cols = [r["name"] for r in conn.execute("PRAGMA table_info(service_registry)").fetchall()]
+    if "source" not in reg_cols:
+        conn.execute("ALTER TABLE service_registry ADD COLUMN source TEXT DEFAULT 'manual'")
         conn.commit()
     conn.close()
 
 
 # ---------- repos ----------
 def add_repo(full_name, installation_id=None):
-    conn = get_conn()
-    conn.execute(
-        """INSERT INTO repos (full_name, installation_id, is_active) VALUES (?, ?, 1)
-           ON CONFLICT(full_name) DO UPDATE SET
-             installation_id = COALESCE(excluded.installation_id, repos.installation_id),
-             is_active = 1""",
-        (full_name, installation_id),
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM repos WHERE full_name=?", (full_name,)).fetchone()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """INSERT INTO repos (full_name, installation_id, is_active) VALUES (?, ?, 1)
+               ON CONFLICT(full_name) DO UPDATE SET
+                 installation_id = COALESCE(excluded.installation_id, repos.installation_id),
+                 is_active = 1""",
+            (full_name, installation_id),
+        )
+        row = conn.execute("SELECT * FROM repos WHERE full_name=?", (full_name,)).fetchone()
     return dict(row)
 
 
@@ -124,162 +143,154 @@ def _purge_repo_records(conn, repo_ids: list[int]):
 
 def deactivate_repo(full_name):
     """Mark a repository inactive and purge its historical data when removed from GitHub App."""
-    conn = get_conn()
-    rows = conn.execute("SELECT id FROM repos WHERE full_name=?", (full_name,)).fetchall()
-    _purge_repo_records(conn, [r["id"] for r in rows])
-    conn.execute("UPDATE repos SET is_active=0 WHERE full_name=?", (full_name,))
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        rows = conn.execute("SELECT id FROM repos WHERE full_name=?", (full_name,)).fetchall()
+        _purge_repo_records(conn, [r["id"] for r in rows])
+        conn.execute("UPDATE repos SET is_active=0 WHERE full_name=?", (full_name,))
 
 
 def deactivate_installation(installation_id):
     """Mark all repositories for an uninstalled GitHub App installation inactive and purge their data."""
-    conn = get_conn()
-    rows = conn.execute("SELECT id FROM repos WHERE installation_id=?", (installation_id,)).fetchall()
-    _purge_repo_records(conn, [r["id"] for r in rows])
-    conn.execute("UPDATE repos SET is_active=0 WHERE installation_id=?", (installation_id,))
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        rows = conn.execute("SELECT id FROM repos WHERE installation_id=?", (installation_id,)).fetchall()
+        _purge_repo_records(conn, [r["id"] for r in rows])
+        conn.execute("UPDATE repos SET is_active=0 WHERE installation_id=?", (installation_id,))
 
 
 def get_active_repos():
     """Return currently connected/active repositories (newest first)."""
-    conn = get_conn()
-    rows = conn.execute("SELECT * FROM repos WHERE is_active=1 ORDER BY id DESC").fetchall()
-    conn.close()
+    with _db_session() as conn:
+        rows = conn.execute("SELECT * FROM repos WHERE is_active=1 ORDER BY id DESC").fetchall()
     return [dict(r) for r in rows]
 
 
 def sync_active_repos(installed_repos: list[dict]):
     """Reconcile local DB active flags with GitHub's live installed repositories list."""
     active_names = {r["full_name"] for r in installed_repos}
-    conn = get_conn()
-    all_rows = conn.execute("SELECT id, full_name FROM repos").fetchall()
-    removed_ids = [r["id"] for r in all_rows if r["full_name"] not in active_names]
-    _purge_repo_records(conn, removed_ids)
-    conn.execute("UPDATE repos SET is_active=0")
-    for r in installed_repos:
-        conn.execute(
-            """INSERT INTO repos (full_name, installation_id, is_active) VALUES (?, ?, 1)
-               ON CONFLICT(full_name) DO UPDATE SET
-                 installation_id = COALESCE(excluded.installation_id, repos.installation_id),
-                 is_active = 1""",
-            (r["full_name"], r["installation_id"]),
-        )
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        all_rows = conn.execute("SELECT id, full_name FROM repos").fetchall()
+        removed_ids = [r["id"] for r in all_rows if r["full_name"] not in active_names]
+        _purge_repo_records(conn, removed_ids)
+        conn.execute("UPDATE repos SET is_active=0")
+        for r in installed_repos:
+            conn.execute(
+                """INSERT INTO repos (full_name, installation_id, is_active) VALUES (?, ?, 1)
+                   ON CONFLICT(full_name) DO UPDATE SET
+                     installation_id = COALESCE(excluded.installation_id, repos.installation_id),
+                     is_active = 1""",
+                (r["full_name"], r["installation_id"]),
+            )
     return active_names
 
 
+def get_repo_by_id(repo_id):
+    with _db_session() as conn:
+        row = conn.execute("SELECT * FROM repos WHERE id=?", (repo_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def get_repo(full_name):
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM repos WHERE full_name=?", (full_name,)).fetchone()
-    conn.close()
+    with _db_session() as conn:
+        row = conn.execute("SELECT * FROM repos WHERE full_name=?", (full_name,)).fetchone()
     return dict(row) if row else None
 
 
 def create_api_key(repo_id):
     key = secrets.token_hex(16)
-    conn = get_conn()
-    conn.execute("UPDATE repos SET api_key=? WHERE id=?", (key, repo_id))
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        conn.execute("UPDATE repos SET api_key=? WHERE id=?", (key, repo_id))
     return key
 
 
 def get_repo_by_api_key(api_key):
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM repos WHERE api_key=?", (api_key,)).fetchone()
-    conn.close()
+    with _db_session() as conn:
+        row = conn.execute("SELECT * FROM repos WHERE api_key=?", (api_key,)).fetchone()
     return dict(row) if row else None
 
 
 # ---------- service registry ----------
-def add_dependency(repo_id, consumer, provider) -> bool:
-    conn = get_conn()
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO service_registry (repo_id, consumer, provider) VALUES (?,?,?)",
-        (repo_id, consumer, provider),
-    )
-    conn.commit()
-    inserted = cur.rowcount > 0
-    conn.close()
+def add_dependency(repo_id, consumer, provider, source: str = "manual") -> bool:
+    with _db_session(commit=True) as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO service_registry (repo_id, consumer, provider, source) VALUES (?,?,?,?)",
+            (repo_id, consumer, provider, source),
+        )
+        inserted = cur.rowcount > 0
     return inserted
 
 
 def remove_dependency(repo_id, consumer, provider) -> bool:
-    conn = get_conn()
-    cur = conn.execute(
-        "DELETE FROM service_registry WHERE repo_id=? AND consumer=? AND provider=?",
-        (repo_id, consumer, provider),
-    )
-    conn.commit()
-    deleted = cur.rowcount > 0
-    conn.close()
+    with _db_session(commit=True) as conn:
+        cur = conn.execute(
+            "DELETE FROM service_registry WHERE repo_id=? AND consumer=? AND provider=?",
+            (repo_id, consumer, provider),
+        )
+        deleted = cur.rowcount > 0
     return deleted
 
 
+def get_auto_discovered_dependencies(repo_id) -> set[tuple[str, str]]:
+    with _db_session() as conn:
+        rows = conn.execute(
+            "SELECT consumer, provider FROM service_registry WHERE repo_id=? AND source='auto_compose'",
+            (repo_id,),
+        ).fetchall()
+    return {(r["consumer"], r["provider"]) for r in rows}
+
+
 def get_consumers(repo_id, provider):
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT consumer FROM service_registry WHERE repo_id=? AND provider=?",
-        (repo_id, provider),
-    ).fetchall()
-    conn.close()
+    with _db_session() as conn:
+        rows = conn.execute(
+            "SELECT consumer FROM service_registry WHERE repo_id=? AND provider=?",
+            (repo_id, provider),
+        ).fetchall()
     return [r["consumer"] for r in rows]
 
 
 def get_all_dependencies(repo_id):
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT consumer, provider FROM service_registry WHERE repo_id=?", (repo_id,)
-    ).fetchall()
-    conn.close()
+    with _db_session() as conn:
+        rows = conn.execute(
+            "SELECT consumer, provider FROM service_registry WHERE repo_id=?", (repo_id,)
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
 # ---------- deploy events (Phase 1) ----------
 def add_deploy_event(repo_id, service_name, commit_sha, services_touched):
-    conn = get_conn()
-    conn.execute(
-        "INSERT INTO deploy_events (repo_id, service_name, commit_sha, services_touched) VALUES (?,?,?,?)",
-        (repo_id, service_name, commit_sha, json.dumps(services_touched)),
-    )
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            "INSERT INTO deploy_events (repo_id, service_name, commit_sha, services_touched) VALUES (?,?,?,?)",
+            (repo_id, service_name, commit_sha, json.dumps(services_touched)),
+        )
 
 
 def get_deploy_events(repo_id, service_name, days=30):
-    conn = get_conn()
-    rows = conn.execute(
-        """SELECT * FROM deploy_events
-           WHERE repo_id=? AND service_name=? AND timestamp >= datetime('now', ?)""",
-        (repo_id, service_name, f"-{days} days"),
-    ).fetchall()
-    conn.close()
+    with _db_session() as conn:
+        rows = conn.execute(
+            """SELECT * FROM deploy_events
+               WHERE repo_id=? AND service_name=? AND timestamp >= datetime('now', ?)""",
+            (repo_id, service_name, f"-{days} days"),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
 # ---------- telemetry (Phase 3) ----------
 def add_telemetry(repo_id, service_name, metric, value):
-    conn = get_conn()
-    conn.execute(
-        "INSERT INTO telemetry (repo_id, service_name, metric, value) VALUES (?,?,?,?)",
-        (repo_id, service_name, metric, value),
-    )
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            "INSERT INTO telemetry (repo_id, service_name, metric, value) VALUES (?,?,?,?)",
+            (repo_id, service_name, metric, value),
+        )
 
 
 def get_latest_telemetry(repo_id, service_name):
     """Most recent value of every metric for a service -> {metric: value}."""
-    conn = get_conn()
-    rows = conn.execute(
-        """SELECT metric, value FROM telemetry
-           WHERE repo_id=? AND service_name=? ORDER BY id ASC""",
-        (repo_id, service_name),
-    ).fetchall()
-    conn.close()
+    with _db_session() as conn:
+        rows = conn.execute(
+            """SELECT metric, value FROM telemetry
+               WHERE repo_id=? AND service_name=? ORDER BY id ASC""",
+            (repo_id, service_name),
+        ).fetchall()
     return {r["metric"]: r["value"] for r in rows}  # later rows overwrite earlier
 
 
@@ -295,77 +306,71 @@ def save_canary_run(
     decision=None,
 ):
     """Persist an aggregated Phase 3 canary telemetry snapshot and optional C-Score."""
-    conn = get_conn()
-    conn.execute(
-        """INSERT INTO canary_runs
-           (repo_id, pr_number, service_name, sandbox_id, trace_spans, prometheus_metrics, features, cscore, decision)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        (
-            repo_id,
-            pr_number,
-            service_name,
-            sandbox_id or "ephemeral-sandbox",
-            json.dumps(trace_spans or []),
-            json.dumps(prometheus_metrics or {}),
-            json.dumps(features or {}),
-            cscore,
-            decision,
-        ),
-    )
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """INSERT INTO canary_runs
+               (repo_id, pr_number, service_name, sandbox_id, trace_spans, prometheus_metrics, features, cscore, decision)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                repo_id,
+                pr_number,
+                service_name,
+                sandbox_id or "ephemeral-sandbox",
+                json.dumps(trace_spans or []),
+                json.dumps(prometheus_metrics or {}),
+                json.dumps(features or {}),
+                cscore,
+                decision,
+            ),
+        )
 
 
 def get_canary_runs(repo_id=None, limit=20):
     """Fetch recent Phase 3 canary runs ordered newest first (active repos only unless repo_id given)."""
-    conn = get_conn()
-    if repo_id:
-        rows = conn.execute(
-            "SELECT * FROM canary_runs WHERE repo_id=? ORDER BY id DESC LIMIT ?",
-            (repo_id, limit),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """SELECT c.* FROM canary_runs c
-               JOIN repos r ON c.repo_id = r.id
-               WHERE r.is_active = 1
-               ORDER BY c.id DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
-    conn.close()
+    with _db_session() as conn:
+        if repo_id:
+            rows = conn.execute(
+                "SELECT * FROM canary_runs WHERE repo_id=? ORDER BY id DESC LIMIT ?",
+                (repo_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT c.* FROM canary_runs c
+                   JOIN repos r ON c.repo_id = r.id
+                   WHERE r.is_active = 1
+                   ORDER BY c.id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
 # ---------- results ----------
 def save_run(repo_id, pr_number, commit_sha, service_name, result):
-    conn = get_conn()
-    conn.execute(
-        """INSERT INTO feature_runs
-           (repo_id, pr_number, commit_sha, service_name, features, blast_radius, cscore, decision)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (
-            repo_id, pr_number, commit_sha, service_name,
-            json.dumps({k: result["features"].get(k) for k in FEATURE_NAMES}),
-            result.get("blast_radius", 0), result["cscore"], result["decision"],
-        ),
-    )
-    conn.commit()
-    conn.close()
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """INSERT INTO feature_runs
+               (repo_id, pr_number, commit_sha, service_name, features, blast_radius, cscore, decision)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                repo_id, pr_number, commit_sha, service_name,
+                json.dumps({k: result["features"].get(k) for k in FEATURE_NAMES}),
+                result.get("blast_radius", 0), result["cscore"], result["decision"],
+            ),
+        )
 
 
 def get_runs(repo_id=None, limit=50):
-    conn = get_conn()
-    if repo_id:
-        rows = conn.execute(
-            "SELECT * FROM feature_runs WHERE repo_id=? ORDER BY id DESC LIMIT ?", (repo_id, limit)
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """SELECT f.* FROM feature_runs f
-               JOIN repos r ON f.repo_id = r.id
-               WHERE r.is_active = 1
-               ORDER BY f.id DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
-    conn.close()
+    with _db_session() as conn:
+        if repo_id:
+            rows = conn.execute(
+                "SELECT * FROM feature_runs WHERE repo_id=? ORDER BY id DESC LIMIT ?", (repo_id, limit)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT f.* FROM feature_runs f
+                   JOIN repos r ON f.repo_id = r.id
+                   WHERE r.is_active = 1
+                   ORDER BY f.id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
     return [dict(r) for r in rows]

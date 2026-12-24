@@ -1,6 +1,7 @@
 """Phase 3 - Runtime Canary Telemetry: OpenTelemetry Trace & Prometheus Metric Aggregation."""
 from collections import defaultdict
 import io
+import json
 import os
 import re
 import shutil
@@ -553,6 +554,35 @@ def _sanitize_docker_id(val: str) -> str:
     return re.sub(r"[^a-z0-9_-]", "-", val.lower())
 
 
+def _parse_docker_stats(stats_line: str) -> tuple[Optional[float], Optional[float]]:
+    """Parse `docker stats --no-stream --format '{{.CPUPerc}} {{.MemPerc}}'` output."""
+    parts = (stats_line or "").strip().split()
+    if len(parts) < 2:
+        return None, None
+    try:
+        cpu = round(float(parts[0].rstrip("%")), 2)
+        mem = round(float(parts[1].rstrip("%")), 2)
+        return cpu, mem
+    except ValueError:
+        return None, None
+
+
+def _parse_otel_file_export(raw_jsonl: str) -> list[dict]:
+    """Parse newline-delimited OTLP ExportTraceServiceRequest JSON lines into resourceSpans."""
+    resource_spans: list[dict] = []
+    for line in (raw_jsonl or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and isinstance(obj.get("resourceSpans"), list):
+                resource_spans.extend(obj["resourceSpans"])
+        except json.JSONDecodeError:
+            continue
+    return resource_spans
+
+
 def _run_docker_ephemeral_sandbox(
     service_dir: str,
     service: str,
@@ -560,21 +590,37 @@ def _run_docker_ephemeral_sandbox(
     repo_id: int = 0,
     head_sha: str = "head",
     startup_timeout_s: float = 10.0,
+    enable_telemetry_sidecar: Optional[bool] = None,
 ) -> Optional[dict[str, Any]]:
-    """Build and run PR Dockerfile in a hardened ephemeral container, poll readiness, probe routes, tear down."""
+    """Build and run PR Dockerfile in a hardened ephemeral container.
+
+    Modes:
+    - Isolated health-only (`--network none`, default unless `CSCORE_SANDBOX_TELEMETRY=true`
+      or `enable_telemetry_sidecar=True`): verifies build/startup/OOM/exit without telemetry.
+    - Isolated internal telemetry bridge (`docker network create --internal`): attaches an
+      ephemeral OTel Collector sidecar, smoke-probes discovered routes internally, collects
+      `docker stats` + OTLP `resourceSpans`, and tears down all containers & network.
+    """
     dockerfile = os.path.join(service_dir, "Dockerfile")
     if not os.path.exists(dockerfile) or not shutil.which("docker"):
         return None
+
+    if enable_telemetry_sidecar is None:
+        enable_telemetry_sidecar = os.environ.get("CSCORE_SANDBOX_TELEMETRY", "").lower() == "true"
 
     short_sha = _sanitize_docker_id(head_sha[:8] or "head")
     svc_clean = _sanitize_docker_id(service)
     tag = f"cscore-canary-{repo_id}-{svc_clean}:pr-{pr_number}-{short_sha}"
     container_name = f"cscore-sbx-{repo_id}-{svc_clean}-pr-{pr_number}-{short_sha}"
+    net_name = f"cscore-net-{repo_id}-{svc_clean}-pr-{pr_number}-{short_sha}"
+    otel_name = f"cscore-otel-{repo_id}-{svc_clean}-pr-{pr_number}-{short_sha}"
+    probe_name = f"cscore-probe-{repo_id}-{svc_clean}-pr-{pr_number}-{short_sha}"
+    otel_tmp_dir = None
 
     try:
         # Note: `docker build` retains default build networking so Dockerfile RUN steps
         # (e.g. pip/npm install) can resolve dependencies; runtime isolation is strictly
-        # enforced below via `--network none`.
+        # enforced below via `--network none` or `--internal` bridge.
         build = subprocess.run(
             ["docker", "build", "-t", tag, service_dir],
             capture_output=True, text=True, timeout=120,
@@ -585,13 +631,68 @@ def _run_docker_ephemeral_sandbox(
                 "error": f"Docker build failed (exit {build.returncode}): {(build.stderr or build.stdout)[:300]}",
             }
 
-        # Runtime isolation: --network none blocks outbound internet, LAN, and cloud metadata
-        # (169.254.169.254). No host ports (-P / -p) are published.
+        network_flag = "none"
+        extra_env: list[str] = []
+        if enable_telemetry_sidecar:
+            net_res = subprocess.run(
+                ["docker", "network", "create", "--driver", "bridge", "--internal", net_name],
+                capture_output=True, text=True, timeout=15,
+            )
+            if net_res.returncode != 0:
+                return {
+                    "status": "execution_failed",
+                    "error": f"Failed to create internal Docker network: {(net_res.stderr or net_res.stdout)[:200]}",
+                }
+            network_flag = net_name
+            otel_tmp_dir = tempfile.mkdtemp(prefix="cscore_otel_sbx_")
+            otel_cfg_path = os.path.join(otel_tmp_dir, "otel-config.yaml")
+            otel_out_path = os.path.join(otel_tmp_dir, "traces.json")
+            with open(otel_out_path, "w", encoding="utf-8") as f_out:
+                f_out.write("")
+            with open(otel_cfg_path, "w", encoding="utf-8") as f_cfg:
+                f_cfg.write(
+                    "receivers:\n"
+                    "  otlp:\n"
+                    "    protocols:\n"
+                    "      grpc: {endpoint: 0.0.0.0:4317}\n"
+                    "      http: {endpoint: 0.0.0.0:4318}\n"
+                    "exporters:\n"
+                    "  file:\n"
+                    "    path: /otel-out/traces.json\n"
+                    "service:\n"
+                    "  pipelines:\n"
+                    "    traces:\n"
+                    "      receivers: [otlp]\n"
+                    "      exporters: [file]\n"
+                )
+            otel_run = subprocess.run(
+                [
+                    "docker", "run", "-d", "--rm",
+                    "--name", otel_name,
+                    "--network", net_name,
+                    "-v", f"{otel_tmp_dir}:/otel-out",
+                    "otel/opentelemetry-collector-contrib:0.98.0",
+                    "--config=/otel-out/otel-config.yaml",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            if otel_run.returncode != 0:
+                return {
+                    "status": "execution_failed",
+                    "error": f"OTel sidecar failed to start: {(otel_run.stderr or otel_run.stdout)[:200]}",
+                }
+            extra_env = [
+                "-e", f"OTEL_EXPORTER_OTLP_ENDPOINT=http://{otel_name}:4318",
+                "-e", "OTEL_TRACES_EXPORTER=otlp",
+            ]
+
+        # Runtime isolation: --network none or --internal bridge blocks outbound internet, LAN,
+        # and cloud metadata (169.254.169.254). No host ports (-P / -p) are published.
         run = subprocess.run(
             [
                 "docker", "run", "-d", "--rm",
                 "--name", container_name,
-                "--network", "none",
+                "--network", network_flag,
                 "--cpus", "0.5",
                 "--memory", "256m",
                 "--pids-limit", "64",
@@ -599,6 +700,7 @@ def _run_docker_ephemeral_sandbox(
                 "--security-opt", "no-new-privileges:true",
                 "--user", "65534:65534",
                 "-e", f"OTEL_SERVICE_NAME={service}",
+                *extra_env,
                 tag,
             ],
             capture_output=True, text=True, timeout=30,
@@ -672,19 +774,89 @@ def _run_docker_ephemeral_sandbox(
             }
 
         routes = _extract_routes(service_dir)
-        # Under --network none, host HTTP probing and OTel/Prometheus collection are disabled.
-        # Report container startup/healthcheck and Docker RestartCount separately from K8s pod_restarts.
+        if not enable_telemetry_sidecar:
+            # Under --network none, host HTTP probing and OTel/Prometheus collection are disabled.
+            # Report container startup/healthcheck and Docker RestartCount separately from K8s pod_restarts.
+            return {
+                "status": "ok",
+                "evidence_source": "container_health_only",
+                "spans": [],
+                "prometheus": {},
+                "docker_container_restart_count": restarts,
+                "route_coverage": {
+                    "discovered": len(routes),
+                    "tested": 0,
+                    "failed": 0,
+                    "note": "Host HTTP route probing disabled under --network none isolation.",
+                },
+            }
+
+        # Smoke-probe discovered routes from inside the isolated internal network
+        tested = 0
+        failed_5xx = 0
+        client_4xx = 0
+        target_port = os.environ.get("CSCORE_SANDBOX_PORT", "8080")
+        probe_urls = " ".join(f"http://{container_name}:{target_port}{path}" for _, path in routes)
+        probe_res = subprocess.run(
+            [
+                "docker", "run", "--rm",
+                "--name", probe_name,
+                "--network", net_name,
+                "curlimages/curl:8.7.1",
+                "sh", "-c",
+                f"for u in {probe_urls}; do curl -s -o /dev/null -w '%{{http_code}}\\n' --max-time 3 \"$u\" || echo 000; done",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        for code_str in (probe_res.stdout or "").splitlines():
+            code_str = code_str.strip()
+            if not code_str.isdigit():
+                continue
+            code = int(code_str)
+            if code > 0:
+                tested += 1
+            if code >= 500 or code == 0:
+                failed_5xx += 1
+            elif 400 <= code < 500:
+                client_4xx += 1
+
+        stats_res = subprocess.run(
+            ["docker", "stats", container_name, "--no-stream", "--format", "{{.CPUPerc}} {{.MemPerc}}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        cpu_pct, mem_pct = _parse_docker_stats(stats_res.stdout if stats_res.returncode == 0 else "")
+
+        # Allow OTel batch flush
+        time.sleep(1.0)
+        otel_out_file = os.path.join(otel_tmp_dir, "traces.json") if otel_tmp_dir else ""
+        raw_traces = open(otel_out_file, encoding="utf-8", errors="ignore").read() if otel_out_file and os.path.exists(otel_out_file) else ""
+        resource_spans = _parse_otel_file_export(raw_traces)
+
+        prom_metrics: dict[str, Any] = {
+            "total_requests": tested,
+            "http_5xx_count": failed_5xx,
+            "http_4xx_count": client_4xx,
+            "cpu_denominator": "docker_cgroup_cpu_limit_pct",
+            "mem_denominator": "docker_cgroup_mem_limit_pct",
+        }
+        if cpu_pct is not None:
+            prom_metrics["cpu_spike_pct"] = cpu_pct
+        if mem_pct is not None:
+            prom_metrics["mem_spike_pct"] = mem_pct
+
+        ev_source = "instrumented_runtime" if resource_spans else ("http_probe_only" if tested > 0 else "container_health_only")
         return {
             "status": "ok",
-            "evidence_source": "container_health_only",
+            "evidence_source": ev_source,
+            "resourceSpans": resource_spans,
             "spans": [],
-            "prometheus": {},
+            "prometheus": prom_metrics if (tested > 0 or cpu_pct is not None) else {},
             "docker_container_restart_count": restarts,
             "route_coverage": {
                 "discovered": len(routes),
-                "tested": 0,
-                "failed": 0,
-                "note": "Host HTTP route probing disabled under --network none isolation.",
+                "tested": tested,
+                "failed": failed_5xx,
+                "note": "Internal bridge network route smoke-probing with OTel sidecar.",
             },
         }
     except subprocess.TimeoutExpired as exc:
@@ -693,6 +865,12 @@ def _run_docker_ephemeral_sandbox(
         return {"status": "execution_failed", "error": f"Docker sandbox error: {exc}"}
     finally:
         subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, check=False)
+        if enable_telemetry_sidecar:
+            subprocess.run(["docker", "rm", "-f", probe_name], capture_output=True, check=False)
+            subprocess.run(["docker", "rm", "-f", otel_name], capture_output=True, check=False)
+            subprocess.run(["docker", "network", "rm", net_name], capture_output=True, check=False)
+            if otel_tmp_dir:
+                shutil.rmtree(otel_tmp_dir, ignore_errors=True)
         subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False)
 
 

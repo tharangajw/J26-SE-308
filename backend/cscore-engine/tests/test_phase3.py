@@ -357,12 +357,19 @@ def test_pipeline_phase3_skipped_and_unavailable_never_low_risk(monkeypatch):
 
     monkeypatch.setattr(pipeline, "get_phase1_features", lambda *a, **kw: {"commit_freq": 1.0, "co_deploy_rate": 0.0, "coupling_index": 0.02})
 
-    # 1. Phase 2 blast_radius > 0 -> Phase 3 skipped, stale telemetry NOT reused
+    # 1. Phase 2 blast_radius > 0 -> Phase 3 STILL runs (not skipped), stale telemetry NOT reused, guardrail -> HIGH_RISK
     monkeypatch.setattr(pipeline, "get_phase2_features", lambda *a, **kw: {"api_changes": 1, "downstream_count": 1, "blast_radius": 1, "downstream_services": ["api-gw"], "breaking_messages": ["removed"]})
-    res_skip, _, _ = pipeline.analyze_service(repo, "org/pipe-test", 1, 50, "order-service", "main", "sha50")
-    assert res_skip["phase3_status"] == "skipped_due_to_phase2_guardrail"
-    assert res_skip["phase3_evidence_source"] == "skipped"
-    assert res_skip["features"]["pod_restarts"] == 0
+    monkeypatch.setattr(pipeline, "run_ephemeral_pr_sandbox", lambda **kw: {
+        "sandbox_id": "sbx", "status": "ok", "evidence_source": "instrumented_runtime",
+        "evidence_complete": True, "features": {"max_call_depth": 1, "sync_call_count": 0, "cpu_spike_pct": 10.0, "mem_spike_pct": 20.0, "error_rate_pct": 0.0, "pod_restarts": 0},
+        "normalized_spans": [], "prometheus_metrics": {},
+    })
+    res_p2_brk, _, _ = pipeline.analyze_service(repo, "org/pipe-test", 1, 50, "order-service", "main", "sha50")
+    assert res_p2_brk["phase3_status"] == "ok"
+    assert res_p2_brk["phase3_evidence_source"] == "instrumented_runtime"
+    assert res_p2_brk["features"]["pod_restarts"] == 0
+    assert res_p2_brk["decision"] == "HIGH_RISK"
+    assert "phase2_blast_radius_guardrail" in res_p2_brk["governance_overrides"]
 
     # 2. Phase 2 blast_radius == 0 + Phase 3 unavailable -> INCOMPLETE (never LOW_RISK)
     monkeypatch.setattr(pipeline, "get_phase2_features", lambda *a, **kw: {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "downstream_services": [], "breaking_messages": []})
@@ -552,7 +559,7 @@ def test_pipeline_scoring_gate_blocks_incomplete_and_static_evidence(monkeypatch
     assert res_ok["decision"] == "LOW_RISK"
     assert len(scorer_calls) == 1
 
-    # 5. GitHub Check completes as 'neutral' on INCOMPLETE
+    # 5. GitHub Check completes as 'failure' (fail-closed) on INCOMPLETE
     monkeypatch.setattr(pipeline, "run_ephemeral_pr_sandbox", lambda **kw: {
         "sandbox_id": "sbx", "status": "ok", "evidence_source": "container_health_only",
         "evidence_complete": False, "features": {"max_call_depth": 0, "sync_call_count": 0, "cpu_spike_pct": 0.0, "mem_spike_pct": 0.0, "error_rate_pct": 0.0, "pod_restarts": 0},
@@ -563,7 +570,7 @@ def test_pipeline_scoring_gate_blocks_incomplete_and_static_evidence(monkeypatch
     conclusions = []
     monkeypatch.setattr(pipeline, "complete_check", lambda inst, fn, cid, conc, title, summary: conclusions.append((conc, title)))
     pipeline.run_pipeline(repo, 94, "sha94", "main")
-    assert conclusions[0][0] == "neutral"
+    assert conclusions[0][0] == "failure"
     assert "Incomplete" in conclusions[0][1]
 
 

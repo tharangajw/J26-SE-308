@@ -56,19 +56,31 @@ def _extract_otlp_resource_identity(payload: TelemetryIngestRequest) -> tuple[Op
 
 
 def _resolve_repo_id(req: TelemetryIngestRequest, api_key: Optional[str], otlp_repo: Optional[str] = None) -> tuple[int, bool]:
-    """Resolve repo_id safely without attaching unattributed telemetry to unrelated active repos."""
+    """Resolve repo_id safely with API-key enforcement when a repo has a configured key."""
     if api_key:
         repo = db.get_repo_by_api_key(api_key)
-        if repo:
-            return repo["id"], True
+        if not repo:
+            raise HTTPException(status_code=401, detail="Invalid X-Cscore-Api-Key.")
+        if req.repo_id and req.repo_id != repo["id"]:
+            raise HTTPException(status_code=403, detail="API key does not match requested repo_id.")
+        if req.repo and req.repo != repo["full_name"]:
+            raise HTTPException(status_code=403, detail="API key does not match requested repo.")
+        return repo["id"], True
     if req.repo_id:
-        return req.repo_id, True
+        repo = db.get_repo_by_id(req.repo_id)
+        if not repo:
+            raise HTTPException(status_code=404, detail=f"Repository id {req.repo_id} not found.")
+        if repo.get("api_key"):
+            raise HTTPException(status_code=401, detail="X-Cscore-Api-Key is required for this repository.")
+        return repo["id"], False
     repo_name = req.repo or otlp_repo
     if repo_name:
         repo = db.get_repo(repo_name)
         if repo:
-            return repo["id"], True
-        return db.add_repo(repo_name)["id"], True
+            if repo.get("api_key"):
+                raise HTTPException(status_code=401, detail="X-Cscore-Api-Key is required for this repository.")
+            return repo["id"], False
+        return db.add_repo(repo_name)["id"], False
     # Isolated local sandbox repo only; never attach to an arbitrary active repository
     return db.add_repo("local/canary-sandbox")["id"], False
 
@@ -205,8 +217,11 @@ def ingest_telemetry(
         "repo_identity_verified": repo_identity_verified,
         "sandbox_id": payload.sandbox_id,
         "cscore": result["cscore"],
+        "ml_cscore": result.get("ml_cscore"),
         "threshold": result["threshold"],
         "decision": result["decision"],
+        "ml_decision": result.get("ml_decision"),
+        "governance_overrides": result.get("governance_overrides", []),
         "gate_action": gate_action,
         "evidence_source": mapped["evidence_source"],
         "evidence_complete": mapped["evidence_complete"],

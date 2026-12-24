@@ -1,5 +1,6 @@
 """All GitHub API calls live here."""
 import re
+import threading
 import time
 
 import jwt  # PyJWT
@@ -9,6 +10,9 @@ from app.core.config import GITHUB_APP_ID, GITHUB_PRIVATE_KEY_PATH
 
 API = "https://api.github.com"
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+_TOKEN_CACHE: dict[int, tuple[str, float]] = {}
+_TOKEN_LOCK = threading.Lock()
+_TOKEN_TTL_SECONDS = 50 * 60  # GitHub installation tokens expire after 60m
 
 
 def _app_jwt():
@@ -28,13 +32,22 @@ def get_app_info():
 
 
 def get_installation_token(installation_id):
-    """Token that lets us read the client's repo / write checks."""
+    """Token that lets us read the client's repo / write checks (cached for 50 min)."""
+    now = time.monotonic()
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE.get(installation_id)
+        if cached and cached[1] > now:
+            return cached[0]
+
     headers = {"Authorization": f"Bearer {_app_jwt()}", "Accept": "application/vnd.github+json"}
     r = requests.post(
         f"{API}/app/installations/{installation_id}/access_tokens", headers=headers, timeout=20
     )
     r.raise_for_status()
-    return r.json()["token"]
+    token = r.json()["token"]
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE[installation_id] = (token, time.monotonic() + _TOKEN_TTL_SECONDS)
+    return token
 
 
 def gh_get(installation_id, path, params=None):

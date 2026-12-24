@@ -7,6 +7,7 @@ service discovery, and computes pairwise Jaccard historical co-change similarity
 Note: Historical co-change similarity measures co-evolution in Git history only;
 it does NOT establish an actual architectural or runtime dependency.
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -182,6 +183,7 @@ def get_pr_services(
     pr_number: int,
     base_branch: Optional[str] = None,
     repo_id: Optional[int] = None,
+    discovery: Optional[dict[str, Any]] = None,
 ) -> list[str]:
     """Return confirmed microservices modified in this Pull Request."""
     files, _, _ = _fetch_paginated(
@@ -191,7 +193,8 @@ def get_pr_services(
         per_page=100,
     )
     filenames = [f["filename"] for f in files if isinstance(f, dict) and f.get("filename")]
-    discovery = discover_services(installation_id, full_name, ref=base_branch, repo_id=repo_id)
+    if discovery is None:
+        discovery = discover_services(installation_id, full_name, ref=base_branch, repo_id=repo_id)
     confirmed = (
         set(discovery["confirmed_services"])
         if discovery["discovery_status"] != "unavailable"
@@ -200,41 +203,30 @@ def get_pr_services(
     return services_in_files(filenames, confirmed_services=confirmed)
 
 
-def get_phase1_features(
+def collect_repo_history(
     installation_id: int,
     full_name: str,
-    service: str,
     base_branch: Optional[str] = None,
     repo_id: Optional[int] = None,
     days: int = HISTORY_DAYS,
     now: Optional[datetime] = None,
     max_pages: int = MAX_PAGES,
+    discovery: Optional[dict[str, Any]] = None,
+    target_service: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Analyze Git evolution and historical service coupling for a repository/service.
-
-    Preserves `commit_freq`, `co_deploy_rate`, and `coupling_index` for backward
-    compatibility with the existing ML feature schema and dashboards, while adding
-    pairwise Jaccard co-change analysis and explicit evidence/reliability metadata.
-
-    Backward-compatibility note:
-      `coupling_index` = 0.5 * min(commit_freq / 24, 1.0) + 0.5 * co_deploy_rate
-      is retained only for legacy UI/advisory compatibility; it is an aggregate
-      heuristic and does not distinguish specific service pairs or prove runtime coupling.
-    """
+    """Collect and normalize repository commit history once so multi-service PRs can reuse it."""
     window_end = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     window_start = window_end - timedelta(days=days)
     errors: list[str] = []
     limitations: list[str] = []
 
-    # Step 1: Evidence-based service discovery
-    discovery = discover_services(installation_id, full_name, ref=base_branch, repo_id=repo_id)
+    if discovery is None:
+        discovery = discover_services(installation_id, full_name, ref=base_branch, repo_id=repo_id)
     confirmed_set = set(discovery["confirmed_services"])
-    if service and discovery["discovery_status"] == "unavailable":
-        # If discovery API is completely unavailable, allow target service to be evaluated
-        confirmed_set.add(service)
+    if target_service and discovery["discovery_status"] == "unavailable":
+        confirmed_set.add(target_service)
     limitations.extend(discovery["limitations"])
 
-    # Step 2: Fetch repository commit history with pagination
     commit_params: dict[str, Any] = {
         "since": window_start.isoformat(),
         "until": window_end.isoformat(),
@@ -250,8 +242,8 @@ def get_phase1_features(
     history_complete = True
 
     service_commits: dict[str, set[str]] = {s: set() for s in confirmed_set}
-    if service:
-        service_commits.setdefault(service, set())
+    if target_service:
+        service_commits.setdefault(target_service, set())
 
     raw_commits: list[dict] = []
     api_failed = False
@@ -274,8 +266,8 @@ def get_phase1_features(
         errors.append(f"Failed to fetch commit history: {exc}")
         limitations.append("Git commit history unavailable due to GitHub API error; zero counts are unconfirmed.")
 
-    # Step 3: Deduplicate, validate timestamps, and attribute commits to services
     seen_shas: set[str] = set()
+    valid_shas: list[str] = []
     commit_touched_services: dict[str, list[str]] = {}
 
     if not api_failed:
@@ -295,14 +287,35 @@ def get_phase1_features(
                 continue
             if ts < window_start or ts > window_end:
                 continue
+            valid_shas.append(sha)
 
+        def _fetch_detail(sha: str):
+            return sha, gh_get(installation_id, f"/repos/{full_name}/commits/{sha}")
+
+        details_by_sha: dict[str, Any] = {}
+        if len(valid_shas) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(valid_shas))) as pool:
+                futures = [pool.submit(_fetch_detail, s) for s in valid_shas]
+                for fut, sha in zip(futures, valid_shas):
+                    try:
+                        _, detail = fut.result()
+                        details_by_sha[sha] = detail
+                    except Exception as exc:
+                        history_complete = False
+                        errors.append(f"Failed to fetch commit detail for {sha[:7]}: {exc}")
+        elif len(valid_shas) == 1:
+            sha = valid_shas[0]
             try:
-                detail = gh_get(installation_id, f"/repos/{full_name}/commits/{sha}")
+                _, detail = _fetch_detail(sha)
+                details_by_sha[sha] = detail
             except Exception as exc:
                 history_complete = False
                 errors.append(f"Failed to fetch commit detail for {sha[:7]}: {exc}")
-                continue
 
+        for sha in valid_shas:
+            if sha not in details_by_sha:
+                continue
+            detail = details_by_sha[sha]
             commits_processed += 1
             files = detail.get("files") if isinstance(detail, dict) else []
             if files and len(files) >= 300:
@@ -327,7 +340,6 @@ def get_phase1_features(
             f"Skipped {invalid_timestamp_commits} commit(s) with missing or invalid timestamps."
         )
 
-    # Determine history completeness status
     if api_failed:
         history_status = "unavailable"
     elif commits_examined > 0 and commits_processed == 0 and invalid_timestamp_commits == commits_examined:
@@ -342,7 +354,70 @@ def get_phase1_features(
     else:
         history_status = "complete"
 
-    # Step 4: Compute target service legacy metrics + pairwise Jaccard co-change
+    all_services = sorted(set(confirmed_set) | set(service_commits.keys()))
+    all_pairwise = compute_pairwise_co_change(all_services, service_commits)
+
+    return {
+        "discovery": discovery,
+        "confirmed_set": confirmed_set,
+        "service_commits": service_commits,
+        "commit_touched_services": commit_touched_services,
+        "all_pairwise": all_pairwise,
+        "window_start": window_start,
+        "window_end": window_end,
+        "days": days,
+        "commits_examined": commits_examined,
+        "commits_processed": commits_processed,
+        "duplicate_commits_removed": duplicate_commits_removed,
+        "invalid_timestamp_commits": invalid_timestamp_commits,
+        "root_only_commits": root_only_commits,
+        "history_status": history_status,
+        "history_complete": history_complete,
+        "errors": errors,
+        "limitations": limitations,
+    }
+
+
+def get_phase1_features(
+    installation_id: int,
+    full_name: str,
+    service: str,
+    base_branch: Optional[str] = None,
+    repo_id: Optional[int] = None,
+    days: int = HISTORY_DAYS,
+    now: Optional[datetime] = None,
+    max_pages: int = MAX_PAGES,
+    history_context: Optional[dict[str, Any]] = None,
+    discovery: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Analyze Git evolution and historical service coupling for a repository/service.
+
+    Preserves `commit_freq`, `co_deploy_rate`, and `coupling_index` for backward
+    compatibility with the existing ML feature schema and dashboards, while adding
+    pairwise Jaccard co-change analysis and explicit evidence/reliability metadata.
+
+    Backward-compatibility note:
+      `coupling_index` = 0.5 * min(commit_freq / 24, 1.0) + 0.5 * co_deploy_rate
+      is retained only for legacy UI/advisory compatibility; it is an aggregate
+      heuristic and does not distinguish specific service pairs or prove runtime coupling.
+    """
+    ctx = history_context or collect_repo_history(
+        installation_id=installation_id,
+        full_name=full_name,
+        base_branch=base_branch,
+        repo_id=repo_id,
+        days=days,
+        now=now,
+        max_pages=max_pages,
+        discovery=discovery,
+        target_service=service,
+    )
+
+    service_commits = ctx["service_commits"]
+    commit_touched_services = ctx["commit_touched_services"]
+    discovery_res = ctx["discovery"]
+    all_pairwise = ctx["all_pairwise"]
+
     target_commits = service_commits.get(service, set())
     commit_freq = len(target_commits)
     co_deploy_commits = sum(
@@ -351,8 +426,6 @@ def get_phase1_features(
     co_deploy_rate = (co_deploy_commits / commit_freq) if commit_freq > 0 else 0.0
     coupling_index = round(0.5 * min(commit_freq / 24, 1.0) + 0.5 * co_deploy_rate, 3)
 
-    all_services = sorted(set(confirmed_set) | set(service_commits.keys()))
-    all_pairwise = compute_pairwise_co_change(all_services, service_commits)
     target_pairwise = [
         p for p in all_pairwise if p["service_a"] == service or p["service_b"] == service
     ]
@@ -361,27 +434,29 @@ def get_phase1_features(
         "commit_freq": round(commit_freq, 4),
         "co_deploy_rate": round(co_deploy_rate, 4),
         "coupling_index": coupling_index,
+        "advisory_coupling_index": coupling_index,
+        "ml_coupling_index": round(commit_freq * co_deploy_rate, 4),
         "pairwise_co_change": target_pairwise,
         "all_pairwise_co_change": all_pairwise,
         "service_commit_counts": {svc: len(shas) for svc, shas in sorted(service_commits.items())},
         "evidence": {
             "repository": full_name,
             "branch": base_branch or "default",
-            "time_window_days": days,
-            "window_start": window_start.isoformat(),
-            "window_end": window_end.isoformat(),
-            "commits_examined": commits_examined,
-            "commits_processed": commits_processed,
-            "duplicate_commits_removed": duplicate_commits_removed,
-            "invalid_timestamp_commits": invalid_timestamp_commits,
-            "root_only_commits": root_only_commits,
-            "discovered_services": sorted(discovery["confirmed_services"]),
-            "discovered_services_count": len(discovery["confirmed_services"]),
-            "discovery_status": discovery["discovery_status"],
-            "uncertain_directories": discovery["uncertain_directories"],
-            "history_status": history_status,
-            "history_complete": history_complete,
-            "errors": errors,
-            "limitations": limitations,
+            "time_window_days": ctx["days"],
+            "window_start": ctx["window_start"].isoformat(),
+            "window_end": ctx["window_end"].isoformat(),
+            "commits_examined": ctx["commits_examined"],
+            "commits_processed": ctx["commits_processed"],
+            "duplicate_commits_removed": ctx["duplicate_commits_removed"],
+            "invalid_timestamp_commits": ctx["invalid_timestamp_commits"],
+            "root_only_commits": ctx["root_only_commits"],
+            "discovered_services": sorted(discovery_res["confirmed_services"]),
+            "discovered_services_count": len(discovery_res["confirmed_services"]),
+            "discovery_status": discovery_res["discovery_status"],
+            "uncertain_directories": discovery_res["uncertain_directories"],
+            "history_status": ctx["history_status"],
+            "history_complete": ctx["history_complete"],
+            "errors": ctx["errors"],
+            "limitations": ctx["limitations"],
         },
     }
