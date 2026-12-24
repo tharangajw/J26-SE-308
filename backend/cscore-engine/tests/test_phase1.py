@@ -530,3 +530,65 @@ def test_all_invalid_timestamps_reports_invalid_evidence(monkeypatch):
     assert res["evidence"]["history_complete"] is False
     assert res["evidence"]["invalid_timestamp_commits"] == 2
     assert res["evidence"]["commits_processed"] == 0
+
+
+def test_compose_image_based_discovery_petclinic_and_get_pr_services(monkeypatch):
+    compose_yaml = """
+services:
+  visits-service:
+    image: springcommunity/spring-petclinic-visits-service
+  customers-service:
+    image: springcommunity/spring-petclinic-customers-service:latest
+  vets-service:
+    image: ghcr.io:5000/springcommunity/spring-petclinic-vets-service:1.2.3@sha256:abcdef123456
+  unrelated-image:
+    image: busybox:latest
+"""
+
+    def fake_gh_get(installation_id, path, params=None):
+        if path == "/repos/tharangajw/spring-petclinic-microservices/contents":
+            return [
+                {"name": "spring-petclinic-visits-service", "type": "dir"},
+                {"name": "spring-petclinic-customers-service", "type": "dir"},
+                {"name": "spring-petclinic-vets-service", "type": "dir"},
+                {"name": "generic-pkg", "type": "dir"},
+                {"name": "shared-lib", "type": "dir"},
+                {"name": "docker-compose.yml", "type": "file"},
+            ]
+        if path == "/repos/tharangajw/spring-petclinic-microservices/contents/docker-compose.yml":
+            return {"content": _b64(compose_yaml)}
+        if path == "/repos/tharangajw/spring-petclinic-microservices/contents/spring-petclinic-visits-service":
+            return [{"name": "pom.xml", "type": "file"}, {"name": "src", "type": "dir"}]
+        if path == "/repos/tharangajw/spring-petclinic-microservices/contents/spring-petclinic-customers-service":
+            return [{"name": "pom.xml", "type": "file"}, {"name": "src", "type": "dir"}]
+        if path == "/repos/tharangajw/spring-petclinic-microservices/contents/spring-petclinic-vets-service":
+            return [{"name": "pom.xml", "type": "file"}, {"name": "src", "type": "dir"}]
+        if path == "/repos/tharangajw/spring-petclinic-microservices/contents/generic-pkg":
+            return [{"name": "package.json", "type": "file"}]
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(discovery, "gh_get", fake_gh_get)
+
+    res = discovery.discover_services(1, "tharangajw/spring-petclinic-microservices")
+    assert res["confirmed_services"] == [
+        "spring-petclinic-customers-service",
+        "spring-petclinic-vets-service",
+        "spring-petclinic-visits-service",
+    ]
+    assert "docker-compose:image" in res["evidence"]["spring-petclinic-visits-service"]
+    assert "docker-compose:image" in res["evidence"]["spring-petclinic-customers-service"]
+    assert "docker-compose:image" in res["evidence"]["spring-petclinic-vets-service"]
+    assert "busybox" not in res["confirmed_services"]
+    assert res["uncertain_directories"] == ["generic-pkg"]
+    assert "shared-lib" in res["excluded_directories"]
+
+    # Verify get_pr_services returns spring-petclinic-visits-service for Visit.java PR
+    monkeypatch.setattr(
+        phase1,
+        "gh_get",
+        lambda inst, path, params=None: [
+            {"filename": "spring-petclinic-visits-service/src/main/java/org/springframework/samples/petclinic/visits/model/Visit.java"}
+        ] if path == "/repos/tharangajw/spring-petclinic-microservices/pulls/10/files" else [],
+    )
+    pr_services = phase1.get_pr_services(1, "tharangajw/spring-petclinic-microservices", 10, discovery=res)
+    assert pr_services == ["spring-petclinic-visits-service"]

@@ -143,20 +143,43 @@ def _normalize_build_path(raw_path: str) -> Optional[str]:
     return cleaned
 
 
-def _parse_compose_services(compose_text: str) -> tuple[dict[str, Optional[str]], list[str]]:
-    """Parse docker-compose YAML into ({service_name: build_path_or_none}, nested_warnings)."""
+def _extract_image_basename(image_ref: str) -> Optional[str]:
+    """Extract normalized repository basename from a Docker image reference.
+
+    Handles registry hostnames (with optional ports), namespaces, tags, and @sha256 digests:
+      'springcommunity/spring-petclinic-visits-service' -> 'spring-petclinic-visits-service'
+      'ghcr.io:5000/org/svc:latest@sha256:abc'          -> 'svc'
+    """
+    if not isinstance(image_ref, str):
+        return None
+    ref = image_ref.strip()
+    if not ref:
+        return None
+    if "@" in ref:
+        ref = ref.split("@", 1)[0]
+    last_slash = ref.rfind("/")
+    colon_idx = ref.find(":", last_slash + 1)
+    if colon_idx != -1:
+        ref = ref[:colon_idx]
+    basename = ref.rsplit("/", 1)[-1].strip()
+    return basename or None
+
+
+def _parse_compose_services(compose_text: str) -> tuple[dict[str, Optional[str]], list[str], set[str]]:
+    """Parse docker-compose YAML into ({service_name: build_path_or_none}, nested_warnings, image_basenames)."""
     try:
         data = yaml.safe_load(compose_text)
     except Exception:
-        return {}, []
+        return {}, [], set()
     if not isinstance(data, dict):
-        return {}, []
+        return {}, [], set()
     services = data.get("services")
     if not isinstance(services, dict):
-        return {}, []
+        return {}, [], set()
 
     found: dict[str, Optional[str]] = {}
     nested_warnings: list[str] = []
+    image_basenames: set[str] = set()
     for svc_name, cfg in services.items():
         if not isinstance(svc_name, str) or not isinstance(cfg, dict):
             continue
@@ -177,7 +200,10 @@ def _parse_compose_services(compose_text: str) -> tuple[dict[str, Optional[str]]
                 "which is outside top-level directory discovery scope."
             )
         found[svc_name] = build_path
-    return found, nested_warnings
+        img_name = _extract_image_basename(cfg.get("image"))
+        if img_name and not is_infra:
+            image_basenames.add(img_name)
+    return found, nested_warnings, image_basenames
 
 
 def discover_services(
@@ -236,6 +262,7 @@ def discover_services(
 
     # 2. Check Docker Compose evidence if present
     compose_services: dict[str, Optional[str]] = {}
+    compose_image_basenames: set[str] = set()
     for compose_file in COMPOSE_FILENAMES:
         if top_files and compose_file not in top_files:
             continue
@@ -244,8 +271,9 @@ def discover_services(
             if isinstance(item, dict):
                 text = _decode_github_content(item)
                 if text:
-                    parsed, nested_warnings = _parse_compose_services(text)
+                    parsed, nested_warnings, img_basenames = _parse_compose_services(text)
                     compose_services.update(parsed)
+                    compose_image_basenames.update(img_basenames)
                     limitations.extend(nested_warnings)
                     break
         except Exception:
@@ -282,13 +310,17 @@ def discover_services(
 
     # 4. Evaluate each non-excluded top-level directory
     for d in sorted(top_dirs):
-        has_compose = d in compose_top_dirs
+        has_compose_key = d in compose_top_dirs
+        has_compose_image = d in compose_image_basenames
+        has_compose = has_compose_key or has_compose_image
         has_dockerfile = False
         has_api_contract = False
         manifests_found: list[str] = []
 
-        if has_compose:
+        if has_compose_key:
             add_repo_evidence(d, "docker-compose")
+        if has_compose_image:
+            add_repo_evidence(d, "docker-compose:image")
         if d in registry_services:
             registry_evidence.setdefault(d, []).append("service_registry")
 
