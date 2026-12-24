@@ -15,21 +15,35 @@ PHASE3_KEYS = ["max_call_depth", "sync_call_count", "cpu_spike_pct",
 
 
 def analyze_service(repo, full_name, installation_id, pr_number, service, base_branch, head_sha):
-    p1 = get_phase1_features(installation_id, full_name, service)
+    p1 = get_phase1_features(
+        installation_id, full_name, service, base_branch=base_branch, repo_id=repo["id"]
+    )
+    ev = p1.get("evidence", {})
     add_log(
         "phase1",
-        f"[phase1] {service}: commit_freq={p1['commit_freq']}, co_deploy_rate={p1['co_deploy_rate']}, coupling_index={p1['coupling_index']}",
-        level="warn" if p1["coupling_index"] > 0.5 else "info",
+        f"[phase1] {service}: commit_freq={p1['commit_freq']}, co_deploy_rate={p1['co_deploy_rate']}, "
+        f"coupling_index={p1['coupling_index']} (history={ev.get('history_status', 'unknown')}, "
+        f"discovery={ev.get('discovery_status', 'unknown')})",
+        level="warn" if p1["coupling_index"] > 0.5 or not ev.get("history_complete", True) else "info",
     )
 
     p2 = get_phase2_features(installation_id, full_name, service, repo["id"], base_branch, head_sha)
+    p2_warn = (
+        p2["blast_radius"] > 0
+        or p2.get("breaking_without_known_consumers")
+        or p2.get("spec_status") in ("invalid", "fetch_error", "comparison_error")
+        or p2.get("spec_deleted")
+    )
     add_log(
         "phase2",
-        f"[phase2] {service}: oasdiff breaking_changes={p2['api_changes']}, downstream_consumers={p2['downstream_count']}, blast_radius={p2['blast_radius']}",
-        level="warn" if p2["blast_radius"] > 0 else "info",
+        f"[phase2] {service}: spec_status={p2.get('spec_status')}, oasdiff breaking_changes={p2['api_changes']}, "
+        f"direct_consumers={p2.get('direct_consumer_count', p2['downstream_count'])}, "
+        f"transitive_consumers={p2.get('transitive_consumer_count', 0)}, blast_radius={p2['blast_radius']}",
+        level="warn" if p2_warn else "info",
     )
 
-    # Phase 3: Only spin up ephemeral canary sandbox when Phase 2 Hard Guardrail passes
+    # Phase 3: Only spin up ephemeral canary sandbox when Phase 2 Hard Guardrail passes.
+    # Never reuse stale telemetry from previous PRs when skipped or unavailable.
     canary_meta = None
     if p2["blast_radius"] == 0:
         canary_meta = run_ephemeral_pr_sandbox(
@@ -41,9 +55,20 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
             service=service,
             downstream_services=p2.get("downstream_services", []),
         )
-        p3 = canary_meta["features"]
+        p3 = canary_meta.get("features") or {}
+        phase3_status = canary_meta.get("status", "ok")
+        phase3_source = canary_meta.get("evidence_source", "unavailable")
+        phase3_error = canary_meta.get("error")
     else:
-        p3 = db.get_latest_telemetry(repo["id"], service)
+        p3 = {}
+        phase3_status = "skipped_due_to_phase2_guardrail"
+        phase3_source = "skipped"
+        phase3_error = None
+        add_log(
+            "phase3",
+            f"[phase3] {service}: skipped (Phase 2 blast_radius={p2['blast_radius']} > 0)",
+            level="info",
+        )
 
     features = {
         "commit_freq": p1["commit_freq"],
@@ -54,10 +79,36 @@ def analyze_service(repo, full_name, installation_id, pr_number, service, base_b
     for key in PHASE3_KEYS:
         features[key] = p3.get(key, 0)
 
-    result = predict_cscore(features)
-    result["blast_radius"] = p2["blast_radius"]
+    if p2["blast_radius"] > 0:
+        # Phase 2 Hard Guardrail triggers regardless of Phase 3
+        result = predict_cscore(features)
+    elif phase3_status == "execution_failed":
+        # Never call ML scorer or emit LOW_RISK on Docker execution failure
+        result = {
+            "cscore": 100.0,
+            "threshold": 28.9,
+            "decision": "HIGH_RISK",
+            "coupling_warning": False,
+            "features": features,
+        }
+    elif not canary_meta or canary_meta.get("evidence_complete") is not True:
+        # Fail closed: never call ML scorer or emit LOW_RISK / HIGH_RISK from incomplete evidence
+        result = {
+            "cscore": None,
+            "threshold": 28.9,
+            "decision": "INCOMPLETE",
+            "coupling_warning": False,
+            "features": features,
+        }
+    else:
+        result = predict_cscore(features)
 
-    if canary_meta:
+    result["blast_radius"] = p2["blast_radius"]
+    result["phase3_status"] = phase3_status
+    result["phase3_evidence_source"] = phase3_source
+    result["phase3_error"] = phase3_error
+
+    if canary_meta and canary_meta.get("features") is not None:
         db.save_canary_run(
             repo_id=repo["id"],
             service_name=service,
@@ -83,7 +134,7 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
     check_id = create_check(inst, full_name, head_sha)
 
     try:
-        services = get_pr_services(inst, full_name, pr_number)
+        services = get_pr_services(inst, full_name, pr_number, base_branch=base_branch, repo_id=repo["id"])
         if not services:
             add_log("phase1", "[phase1] No microservice folder changes detected in PR.", level="info")
             add_log("phase2", "[phase2] No microservice folder changes detected in PR.", level="info")
@@ -107,7 +158,14 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
             add_log("phase1", verdict_msg, level=lvl)
             add_log("phase2", verdict_msg, level=lvl)
 
-        service, result, p1, p2 = max(analysed, key=lambda x: x[1]["cscore"])
+        # Priority: HIGH_RISK > INCOMPLETE > LOW_RISK (never let incomplete become LOW_RISK)
+        def _service_priority(item):
+            r = item[1]
+            tier = 2 if r["decision"] == "HIGH_RISK" else (1 if r["decision"] == "INCOMPLETE" else 0)
+            score_val = r["cscore"] if r["cscore"] is not None else -1.0
+            return (tier, score_val)
+
+        service, result, p1, p2 = max(analysed, key=_service_priority)
         report = build_report(service, result, p1, p2)
         set_result(service, result["cscore"], result["threshold"], result["decision"], p1, p2)
 
@@ -128,6 +186,9 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
             complete_check(inst, full_name, check_id, "failure",
                            f"High Risk - C-Score {result['cscore']}", report)
             post_pr_comment(inst, full_name, pr_number, report)
+        elif result["decision"] == "INCOMPLETE":
+            complete_check(inst, full_name, check_id, "neutral",
+                           "Incomplete Risk Assessment (Phase 3 Evidence Unavailable)", report)
         else:
             complete_check(inst, full_name, check_id, "success",
                            f"Low Risk - C-Score {result['cscore']}", report)

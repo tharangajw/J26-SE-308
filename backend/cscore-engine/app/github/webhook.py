@@ -63,13 +63,9 @@ async def github_webhook(
         repo = db.add_repo(full_name, payload["installation"]["id"])
         from app.services.live_logs import start_webhook_session
         start_webhook_session(pr["number"], full_name, pr["head"]["sha"], payload.get("action", "opened"))
-        
-        # Auto-discover architecture dependencies from repo in background
-        from app.phases.phase2 import auto_discover_dependencies
-        background_tasks.add_task(
-            auto_discover_dependencies, payload["installation"]["id"], full_name, repo["id"], pr["base"]["ref"]
-        )
-        
+
+        # Run pipeline synchronously in one ordered background task so Phase 2
+        # dependency discovery completes before downstream consumers are queried.
         background_tasks.add_task(
             run_pipeline, repo, pr["number"], pr["head"]["sha"], pr["base"]["ref"]
         )

@@ -48,16 +48,24 @@ def post_pr_comment(installation_id, full_name, pr_number, body):
 
 def build_report(service, result, p1, p2):
     """Markdown text for the check summary / PR comment."""
-    icon = "🔴 HIGH RISK" if result["decision"] == "HIGH_RISK" else "🟢 LOW RISK"
+    if result["decision"] == "HIGH_RISK":
+        icon = "🔴 HIGH RISK"
+    elif result["decision"] == "INCOMPLETE":
+        icon = "🟡 INCOMPLETE ASSESSMENT"
+    else:
+        icon = "🟢 LOW RISK"
     f = result["features"]
+    p3_source = result.get("phase3_evidence_source", "unknown")
+    p3_status = result.get("phase3_status", "unknown")
     coupling_status = (
         f"**{p1['coupling_index']}** ⚠️ *(High Coupling Advisory > 0.50)*"
         if p1["coupling_index"] > 0.5
         else f"**{p1['coupling_index']}** ✅"
     )
+    score_str = f"**{result['cscore']}**" if result.get("cscore") is not None else "**N/A (Incomplete)**"
     lines = [
         f"## C-Score Report: `{service}`",
-        f"### {icon} - C-Score **{result['cscore']}** (threshold {result['threshold']})",
+        f"### {icon} - C-Score {score_str} (threshold {result['threshold']})",
         "",
         "| Metric | Value |",
         "|---|---|",
@@ -66,11 +74,14 @@ def build_report(service, result, p1, p2):
         f"| Commit Frequency (30d) | {f['commit_freq']} |",
         f"| Co-Deploy Rate | {f['co_deploy_rate']} |",
         f"| Downstream Services | {', '.join(p2['downstream_services']) or 'none'} |",
+        f"| Phase 3 Evidence Source | `{p3_source}` ({p3_status}) |",
         f"| Max Call Depth (Phase 3) | {int(f.get('max_call_depth', 0))} hops |",
         f"| Sync Call Count (Phase 3) | {int(f.get('sync_call_count', 0))} |",
         f"| Error Rate % (Phase 3) | {f.get('error_rate_pct', 0)}% |",
         f"| Pod Restarts (Phase 3) | {int(f.get('pod_restarts', 0))} |",
     ]
+    if result.get("phase3_error"):
+        lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
     if p2["breaking_messages"]:
         lines += ["", "**Breaking API changes:**"] + [f"- {m}" for m in p2["breaking_messages"]]
     return "\n".join(lines)

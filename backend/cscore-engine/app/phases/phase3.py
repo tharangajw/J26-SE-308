@@ -1,7 +1,6 @@
 """Phase 3 - Runtime Canary Telemetry: OpenTelemetry Trace & Prometheus Metric Aggregation."""
 from collections import defaultdict
 import io
-import json
 import os
 import re
 import shutil
@@ -9,7 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from typing import Any
+from typing import Any, Optional
 
 import requests
 
@@ -28,27 +27,37 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
         svc_name = "unknown-service"
         for attr in res_span.get("resource", {}).get("attributes", []):
             if attr.get("key") == "service.name":
-                svc_name = attr.get("value", {}).get("stringValue", svc_name)
+                svc_name = attr.get("value", {}).get("stringValue") or svc_name
 
         for scope_span in res_span.get("scopeSpans", []):
             for sp in scope_span.get("spans", []):
-                attrs = {
-                    a.get("key"): (
-                        a.get("value", {}).get("stringValue")
-                        or a.get("value", {}).get("intValue")
-                        or a.get("value", {}).get("doubleValue")
-                    )
-                    for a in sp.get("attributes", [])
-                }
+                attrs = {}
+                for a in sp.get("attributes", []):
+                    val_obj = a.get("value", {})
+                    if "stringValue" in val_obj:
+                        attrs[a.get("key")] = val_obj["stringValue"]
+                    elif "intValue" in val_obj:
+                        attrs[a.get("key")] = val_obj["intValue"]
+                    elif "doubleValue" in val_obj:
+                        attrs[a.get("key")] = val_obj["doubleValue"]
+                    elif "boolValue" in val_obj:
+                        attrs[a.get("key")] = val_obj["boolValue"]
+
                 kind_raw = sp.get("kind", 1)
                 is_client = kind_raw in (3, "SPAN_KIND_CLIENT", "CLIENT")
+                is_server = kind_raw in (2, "SPAN_KIND_SERVER", "SERVER")
                 status_code = sp.get("status", {}).get("code", 0)
-                is_error = status_code in (2, "STATUS_CODE_ERROR", "ERROR")
-                if not is_error and attrs.get("http.status_code"):
+                explicit_error = status_code in (2, "STATUS_CODE_ERROR", "ERROR")
+                http_status = None
+                if attrs.get("http.status_code") is not None:
                     try:
-                        is_error = int(attrs["http.status_code"]) >= 400
+                        http_status = int(attrs["http.status_code"])
                     except (TypeError, ValueError):
-                        pass
+                        http_status = None
+
+                # Treat 5xx as server error; 4xx is client_error unless span explicitly marked ERROR
+                is_server_error = explicit_error or (http_status is not None and http_status >= 500)
+                is_client_error = (http_status is not None and 400 <= http_status < 500)
 
                 start_ns = int(sp.get("startTimeUnixNano", 0) or 0)
                 end_ns = int(sp.get("endTimeUnixNano", 0) or 0)
@@ -61,18 +70,31 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
                     "service": attrs.get("peer.service") or svc_name,
                     "operation": sp.get("name", "unknown"),
                     "durationMs": duration_ms,
+                    "kind": "CLIENT" if is_client else ("SERVER" if is_server else "INTERNAL"),
                     "type": "SYNC_HTTP" if (is_client or "http.method" in attrs) else "INTERNAL",
-                    "status": "ERROR" if is_error else "OK",
+                    "status": "ERROR" if is_server_error else ("CLIENT_ERROR" if is_client_error else "OK"),
+                    "httpStatusCode": http_status,
                 })
     return extracted
 
 
-def _compute_trace_depths(spans: list[dict]) -> dict[str, int]:
-    """Compute depth for each span within its trace using parentSpanId links."""
+def _compute_trace_depths(spans: list[dict]) -> tuple[dict[str, int], int, bool]:
+    """Compute depth per span without mutating traversal state across branches.
+
+    Returns (depths_by_span_id, missing_parent_count, cycle_detected).
+    """
     by_id = {s.get("spanId"): s for s in spans if s.get("spanId")}
     depths: dict[str, int] = {}
+    missing_parent_count = 0
+    cycle_detected = False
 
-    def depth_of(span_id: str, visiting: set[str]) -> int:
+    for sp in spans:
+        pid = sp.get("parentSpanId") or ""
+        if pid and pid not in by_id:
+            missing_parent_count += 1
+
+    def depth_of(span_id: str, visiting: frozenset[str]) -> int:
+        nonlocal cycle_detected
         if span_id in depths:
             return depths[span_id]
         span = by_id.get(span_id)
@@ -82,51 +104,93 @@ def _compute_trace_depths(spans: list[dict]) -> dict[str, int]:
             depths[span_id] = int(span["depth"])
             return depths[span_id]
         parent_id = span.get("parentSpanId") or ""
-        if not parent_id or parent_id not in by_id or parent_id in visiting:
+        if not parent_id or parent_id not in by_id:
             depths[span_id] = 1
             return 1
-        visiting.add(span_id)
-        d = 1 + depth_of(parent_id, visiting)
+        if parent_id in visiting:
+            cycle_detected = True
+            depths[span_id] = 1
+            return 1
+        d = 1 + depth_of(parent_id, visiting | {span_id})
         depths[span_id] = d
         return d
 
     for sid in by_id:
-        depth_of(sid, set())
-    return depths
+        depth_of(sid, frozenset())
+    return depths, missing_parent_count, cycle_detected
 
 
 def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
-    """Aggregate raw OpenTelemetry spans into max_call_depth, sync_call_count, and error rate."""
+    """Deduplicate and aggregate OTel spans into depth, outbound client calls, and request error rate."""
     if not spans:
         return {
-            "max_call_depth": 0,
-            "sync_call_count": 0,
-            "trace_error_rate_pct": 0.0,
+            "max_call_depth": None,
+            "sync_call_count": None,
+            "trace_error_rate_pct": None,
+            "span_error_rate_pct": None,
             "normalized_spans": [],
+            "trace_complete": False,
+            "duplicate_spans_removed": 0,
+            "missing_parent_spans": 0,
+            "cycle_detected": False,
+            "metric_note": "No OpenTelemetry spans available.",
         }
 
-    computed_depths = _compute_trace_depths(spans)
-    traces_sync_counts: dict[str, int] = defaultdict(int)
+    # Deduplicate spans by (traceId, spanId)
+    unique_spans: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    duplicate_count = 0
+    for idx, sp in enumerate(spans):
+        tid = str(sp.get("traceId") or "trace-0")
+        sid = str(sp.get("spanId") or f"sp-{idx + 1}")
+        key = (tid, sid)
+        if key in seen_keys:
+            duplicate_count += 1
+            continue
+        seen_keys.add(key)
+        unique_spans.append({**sp, "traceId": tid, "spanId": sid})
+
+    computed_depths, missing_parents, cycle_detected = _compute_trace_depths(unique_spans)
+    traces_outbound_counts: dict[str, int] = defaultdict(int)
+    traces_seen: set[str] = set()
+    failed_traces: set[str] = set()
     max_depth = 1
     error_spans = 0
     normalized_spans: list[dict] = []
 
-    for idx, sp in enumerate(spans):
-        trace_id = str(sp.get("traceId") or "trace-0")
-        span_id = str(sp.get("spanId") or f"sp-{idx + 1}")
+    for sp in unique_spans:
+        trace_id = sp["traceId"]
+        span_id = sp["spanId"]
+        traces_seen.add(trace_id)
         depth = int(sp.get("depth") or computed_depths.get(span_id, 1))
         max_depth = max(max_depth, depth)
 
         span_type = str(sp.get("type") or "").upper()
         kind = str(sp.get("kind") or "").upper()
-        is_sync = span_type in ("SYNC_HTTP", "HTTP", "GRPC") or kind in ("CLIENT", "SPAN_KIND_CLIENT")
-        if is_sync:
-            traces_sync_counts[trace_id] += 1
+        parent_id = sp.get("parentSpanId") or ""
 
-        status = str(sp.get("status") or "OK").upper()
-        if status == "ERROR" or sp.get("isError") is True:
+        # Distinguish outbound client calls from inbound server/root spans
+        is_server = kind in ("SERVER", "SPAN_KIND_SERVER")
+        is_client = kind in ("CLIENT", "SPAN_KIND_CLIENT")
+        is_outbound = is_client or (not is_server and bool(parent_id) and span_type in ("SYNC_HTTP", "HTTP", "GRPC"))
+        if is_outbound:
+            traces_outbound_counts[trace_id] += 1
+
+        raw_status = str(sp.get("status") or "OK").upper()
+        http_code = sp.get("httpStatusCode")
+        is_err = (
+            raw_status == "ERROR"
+            or sp.get("isError") is True
+            or (isinstance(http_code, int) and http_code >= 500)
+        )
+        if is_err:
             error_spans += 1
+            failed_traces.add(trace_id)
             status = "ERROR"
+        elif raw_status == "CLIENT_ERROR" or (isinstance(http_code, int) and 400 <= http_code < 500):
+            status = "CLIENT_ERROR"
+        else:
+            status = "OK"
 
         normalized_spans.append({
             "spanId": span_id,
@@ -135,110 +199,234 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
             "operation": sp.get("operation", "request"),
             "durationMs": float(sp.get("durationMs", 0.0) or 0.0),
             "depth": depth,
-            "type": "SYNC_HTTP" if is_sync else (span_type or "INTERNAL"),
+            "type": "SYNC_HTTP" if is_outbound else (span_type or "INTERNAL"),
             "status": status,
         })
 
-    max_sync_calls = max(traces_sync_counts.values()) if traces_sync_counts else 0
-    trace_error_rate = round((error_spans / len(spans)) * 100.0, 2)
+    max_outbound_calls = max(traces_outbound_counts.values()) if traces_outbound_counts else 0
+    total_traces = len(traces_seen)
+    request_error_rate = round((len(failed_traces) / total_traces) * 100.0, 2) if total_traces > 0 else 0.0
+    span_error_rate = round((error_spans / len(unique_spans)) * 100.0, 2)
 
     return {
         "max_call_depth": max_depth,
-        "sync_call_count": max_sync_calls,
-        "trace_error_rate_pct": trace_error_rate,
+        "sync_call_count": max_outbound_calls,
+        "trace_error_rate_pct": request_error_rate,
+        "span_error_rate_pct": span_error_rate,
         "normalized_spans": normalized_spans[:50],
+        "trace_complete": missing_parents == 0 and not cycle_detected,
+        "duplicate_spans_removed": duplicate_count,
+        "missing_parent_spans": missing_parents,
+        "cycle_detected": cycle_detected,
+        "metric_note": (
+            "sync_call_count reflects max outbound client spans per trace; "
+            "concurrency/blocking requires timing overlap analysis."
+        ),
     }
 
 
-def aggregate_prometheus_metrics(prom: dict) -> dict[str, float]:
-    """Extract clean numeric runtime metrics from Prometheus / K8s telemetry payload."""
+def aggregate_prometheus_metrics(prom: dict) -> dict[str, Any]:
+    """Extract Prometheus / K8s telemetry while distinguishing missing metrics from genuine zero."""
     if not prom:
         return {
-            "cpu_spike_pct": 0.0,
-            "mem_spike_pct": 0.0,
-            "error_rate_pct": 0.0,
-            "pod_restarts": 0,
+            "cpu_spike_pct": None,
+            "mem_spike_pct": None,
+            "error_rate_pct": None,
+            "pod_restarts": None,
+            "client_4xx_rate_pct": None,
+            "prometheus_status": "unavailable",
+            "missing_metrics": ["cpu_spike_pct", "mem_spike_pct", "error_rate_pct", "pod_restarts"],
+            "counter_reset_detected": False,
+            "denominators": {},
         }
 
-    cpu = float(prom.get("cpu_spike_pct") or prom.get("cpu_usage_pct") or 0.0)
-    mem = float(prom.get("mem_spike_pct") or prom.get("memory_usage_pct") or 0.0)
+    if prom.get("error") or prom.get("query_error"):
+        return {
+            "cpu_spike_pct": None,
+            "mem_spike_pct": None,
+            "error_rate_pct": None,
+            "pod_restarts": None,
+            "client_4xx_rate_pct": None,
+            "prometheus_status": "error",
+            "error": str(prom.get("error") or prom.get("query_error")),
+            "missing_metrics": ["cpu_spike_pct", "mem_spike_pct", "error_rate_pct", "pod_restarts"],
+            "counter_reset_detected": False,
+            "denominators": {},
+        }
 
-    if "error_rate_pct" in prom and prom["error_rate_pct"] is not None:
-        err_rate = float(prom["error_rate_pct"])
+    missing: list[str] = []
+
+    raw_cpu = prom.get("cpu_spike_pct") if prom.get("cpu_spike_pct") is not None else prom.get("cpu_usage_pct")
+    if raw_cpu is None:
+        missing.append("cpu_spike_pct")
+        cpu = None
     else:
-        total_req = float(prom.get("total_requests") or 0.0)
-        err_4xx = float(prom.get("http_4xx_count") or 0.0)
+        cpu = round(float(raw_cpu), 2)
+
+    raw_mem = prom.get("mem_spike_pct") if prom.get("mem_spike_pct") is not None else prom.get("memory_usage_pct")
+    if raw_mem is None:
+        missing.append("mem_spike_pct")
+        mem = None
+    else:
+        mem = round(float(raw_mem), 2)
+
+    client_4xx_rate = None
+    if prom.get("error_rate_pct") is not None:
+        err_rate = round(float(prom["error_rate_pct"]), 2)
+    elif prom.get("total_requests") is not None:
+        total_req = float(prom["total_requests"])
         err_5xx = float(prom.get("http_5xx_count") or 0.0)
-        err_rate = round(((err_4xx + err_5xx) / total_req) * 100.0, 2) if total_req > 0 else 0.0
+        err_4xx = float(prom.get("http_4xx_count") or 0.0)
+        err_rate = round((err_5xx / total_req) * 100.0, 2) if total_req > 0 else 0.0
+        client_4xx_rate = round((err_4xx / total_req) * 100.0, 2) if total_req > 0 else 0.0
+    else:
+        missing.append("error_rate_pct")
+        err_rate = None
 
-    restarts = int(
-        prom.get("pod_restarts")
-        if prom.get("pod_restarts") is not None
-        else (prom.get("kube_pod_container_status_restarts_total") or 0)
-    )
+    # Restart delta handling (supports window start/end counters + counter resets)
+    counter_reset = False
+    if prom.get("pod_restarts_end") is not None and prom.get("pod_restarts_start") is not None:
+        start_r = int(prom["pod_restarts_start"])
+        end_r = int(prom["pod_restarts_end"])
+        if end_r >= start_r:
+            restarts = end_r - start_r
+        else:
+            counter_reset = True
+            restarts = end_r
+    elif prom.get("pod_restarts") is not None:
+        restarts = int(prom["pod_restarts"])
+    elif prom.get("kube_pod_container_status_restarts_total") is not None:
+        restarts = int(prom["kube_pod_container_status_restarts_total"])
+    else:
+        missing.append("pod_restarts")
+        restarts = None
 
+    status = "partial" if missing else "available"
     return {
-        "cpu_spike_pct": round(cpu, 2),
-        "mem_spike_pct": round(mem, 2),
-        "error_rate_pct": round(err_rate, 2),
+        "cpu_spike_pct": cpu,
+        "mem_spike_pct": mem,
+        "error_rate_pct": err_rate,
         "pod_restarts": restarts,
+        "client_4xx_rate_pct": client_4xx_rate,
+        "prometheus_status": status,
+        "missing_metrics": missing,
+        "counter_reset_detected": counter_reset,
+        "denominators": {
+            "cpu": prom.get("cpu_denominator", "container_limit_pct_if_configured"),
+            "memory": prom.get("mem_denominator", "container_limit_pct_if_configured"),
+        },
     }
 
 
 def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
-    """Convert raw OTel + Prometheus/K8s payload into clean Phase 3 numeric features."""
+    """Convert raw OTel + Prometheus/K8s payload into Phase 3 features and availability metadata."""
     spans = _extract_otlp_spans(payload)
     trace_agg = aggregate_otel_traces(spans)
     prom_agg = aggregate_prometheus_metrics(payload.get("prometheus") or payload.get("metrics") or {})
 
-    # Allow explicit override if caller sent pre-aggregated fields alongside raw data
-    max_call_depth = int(
-        payload.get("max_call_depth")
+    max_call_depth = (
+        int(payload["max_call_depth"])
         if payload.get("max_call_depth") is not None
         else trace_agg["max_call_depth"]
     )
-    sync_call_count = int(
-        payload.get("sync_call_count")
+    sync_call_count = (
+        int(payload["sync_call_count"])
         if payload.get("sync_call_count") is not None
         else trace_agg["sync_call_count"]
     )
 
     error_rate_pct = prom_agg["error_rate_pct"]
-    if error_rate_pct == 0.0 and trace_agg["trace_error_rate_pct"] > 0.0:
+    if error_rate_pct is None:
+        error_rate_pct = trace_agg["trace_error_rate_pct"]
+    elif error_rate_pct == 0.0 and (trace_agg["trace_error_rate_pct"] or 0.0) > 0.0:
         error_rate_pct = trace_agg["trace_error_rate_pct"]
 
+    missing_features: list[str] = []
+    if max_call_depth is None:
+        missing_features.append("max_call_depth")
+    if sync_call_count is None:
+        missing_features.append("sync_call_count")
+    if prom_agg["cpu_spike_pct"] is None:
+        missing_features.append("cpu_spike_pct")
+    if prom_agg["mem_spike_pct"] is None:
+        missing_features.append("mem_spike_pct")
+    if error_rate_pct is None:
+        missing_features.append("error_rate_pct")
+    if prom_agg["pod_restarts"] is None:
+        missing_features.append("pod_restarts")
+
     features = {
-        "max_call_depth": max_call_depth,
-        "sync_call_count": sync_call_count,
-        "cpu_spike_pct": prom_agg["cpu_spike_pct"],
-        "mem_spike_pct": prom_agg["mem_spike_pct"],
-        "error_rate_pct": error_rate_pct,
-        "pod_restarts": prom_agg["pod_restarts"],
+        "max_call_depth": max_call_depth if max_call_depth is not None else 0,
+        "sync_call_count": sync_call_count if sync_call_count is not None else 0,
+        "cpu_spike_pct": prom_agg["cpu_spike_pct"] if prom_agg["cpu_spike_pct"] is not None else 0.0,
+        "mem_spike_pct": prom_agg["mem_spike_pct"] if prom_agg["mem_spike_pct"] is not None else 0.0,
+        "error_rate_pct": error_rate_pct if error_rate_pct is not None else 0.0,
+        "pod_restarts": prom_agg["pod_restarts"] if prom_agg["pod_restarts"] is not None else 0,
     }
+
+    has_traces = bool(trace_agg["normalized_spans"])
+    has_prom = prom_agg["prometheus_status"] in ("available", "partial")
+    if has_traces and has_prom:
+        evidence_source = "instrumented_runtime"
+    elif has_traces:
+        evidence_source = "distributed_trace"
+    elif has_prom:
+        evidence_source = "prometheus_metrics"
+    else:
+        evidence_source = "unavailable"
 
     return {
         "features": features,
+        "missing_features": missing_features,
+        "evidence_complete": len(missing_features) == 0 and trace_agg["trace_complete"] if has_traces else (len(missing_features) == 0 and has_prom),
+        "evidence_source": evidence_source,
         "normalized_spans": trace_agg["normalized_spans"],
+        "trace_metadata": {
+            "trace_complete": trace_agg["trace_complete"],
+            "duplicate_spans_removed": trace_agg["duplicate_spans_removed"],
+            "missing_parent_spans": trace_agg["missing_parent_spans"],
+            "cycle_detected": trace_agg["cycle_detected"],
+            "span_error_rate_pct": trace_agg["span_error_rate_pct"],
+            "request_error_rate_pct": trace_agg["trace_error_rate_pct"],
+            "metric_note": trace_agg["metric_note"],
+        },
         "prometheus_metrics": prom_agg,
     }
 
 
-def _fetch_pr_service_snapshot(installation_id: int, full_name: str, head_sha: str, service: str, dest_dir: str) -> str | None:
-    """Download PR tarball via GitHub App Installation Token (no local repo access needed) and extract service folder."""
+def _is_safe_tar_member(member: tarfile.TarInfo) -> bool:
+    """Reject symlinks, hardlinks, absolute paths, and '..' path traversal."""
+    if member.issym() or member.islnk():
+        return False
+    norm = member.name.replace("\\", "/")
+    if norm.startswith("/") or ".." in norm.split("/"):
+        return False
+    return True
+
+
+def _fetch_pr_service_snapshot(
+    installation_id: int, full_name: str, head_sha: str, service: str, dest_dir: str
+) -> Optional[str]:
+    """Download PR tarball via GitHub App Installation Token and safely extract service folder."""
     token = get_installation_token(installation_id)
     headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
     r = requests.get(f"{API}/repos/{full_name}/tarball/{head_sha}", headers=headers, timeout=60)
     r.raise_for_status()
 
     service_root = None
+    abs_dest = os.path.abspath(dest_dir)
     with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:gz") as tf:
         for member in tf.getmembers():
+            if not _is_safe_tar_member(member):
+                raise ValueError(f"Unsafe tar archive member rejected: {member.name}")
             parts = member.name.split("/", 1)
             if len(parts) < 2:
                 continue
             rel = parts[1]
             if rel == service or rel.startswith(f"{service}/"):
-                target_path = os.path.join(dest_dir, rel)
+                target_path = os.path.abspath(os.path.join(abs_dest, rel))
+                if not target_path.startswith(abs_dest + os.sep):
+                    raise ValueError(f"Tar path traversal rejected: {member.name}")
                 if member.isdir():
                     os.makedirs(target_path, exist_ok=True)
                 elif member.isfile():
@@ -247,7 +435,7 @@ def _fetch_pr_service_snapshot(installation_id: int, full_name: str, head_sha: s
                     if src:
                         with open(target_path, "wb") as out:
                             out.write(src.read())
-                service_root = os.path.join(dest_dir, service)
+                service_root = os.path.join(abs_dest, service)
     return service_root if service_root and os.path.isdir(service_root) else None
 
 
@@ -284,7 +472,7 @@ def _extract_routes(service_dir: str) -> list[tuple[str, str]]:
 
 
 def _probe_extracted_service(service_dir: str, service: str, downstream_services: list[str]) -> dict[str, Any]:
-    """Generic multi-language static/runtime probe when KinD/Docker daemon is unavailable."""
+    """Static source-code estimation when Docker runtime sandbox is unavailable (never labeled as runtime)."""
     sync_calls = 0
     has_5xx_fault = False
     has_crash_fault = False
@@ -331,18 +519,18 @@ def _probe_extracted_service(service_dir: str, service: str, downstream_services
     )
 
     spans = [
-        {"traceId": "pr-sandbox", "spanId": "sp-1", "parentSpanId": "", "service": "gateway", "operation": f"HTTP -> {service}", "durationMs": 420.0 if has_5xx_fault else 28.0, "depth": 1, "type": "SYNC_HTTP", "status": "ERROR" if (has_5xx_fault or has_crash_fault) else "OK"},
-        {"traceId": "pr-sandbox", "spanId": "sp-2", "parentSpanId": "sp-1", "service": service, "operation": "HTTP 5xx Fault" if has_5xx_fault else ("CrashLoop" if has_crash_fault else "service-handler"), "durationMs": 390.0 if has_5xx_fault else 19.0, "depth": 2, "type": "INTERNAL", "status": "ERROR" if (has_5xx_fault or has_crash_fault) else "OK"},
+        {"traceId": "pr-static-est", "spanId": "sp-1", "parentSpanId": "", "service": "gateway", "operation": f"HTTP -> {service}", "durationMs": 420.0 if has_5xx_fault else 28.0, "kind": "SERVER", "type": "SYNC_HTTP", "status": "ERROR" if (has_5xx_fault or has_crash_fault) else "OK"},
+        {"traceId": "pr-static-est", "spanId": "sp-2", "parentSpanId": "sp-1", "service": service, "operation": "HTTP 5xx Fault (Estimated)" if has_5xx_fault else ("CrashLoop (Estimated)" if has_crash_fault else "service-handler"), "durationMs": 390.0 if has_5xx_fault else 19.0, "kind": "INTERNAL", "type": "INTERNAL", "status": "ERROR" if (has_5xx_fault or has_crash_fault) else "OK"},
     ]
     for idx, ds in enumerate(downstream_services[:3]):
         spans.append({
-            "traceId": "pr-sandbox",
+            "traceId": "pr-static-est",
             "spanId": f"sp-{idx + 3}",
             "parentSpanId": "sp-2",
             "service": ds,
             "operation": f"HTTP -> {ds}",
             "durationMs": 15.0,
-            "depth": 3,
+            "kind": "CLIENT",
             "type": "SYNC_HTTP",
             "status": "OK",
         })
@@ -355,107 +543,154 @@ def _probe_extracted_service(service_dir: str, service: str, downstream_services
             "error_rate_pct": 100.0 if has_crash_fault else (25.0 if has_5xx_fault else 0.0),
             "pod_restarts": 3 if has_crash_fault else 0,
         },
-        "max_call_depth": max(call_depth, max(s["depth"] for s in spans)),
+        "max_call_depth": max(call_depth, max(s["depth"] if "depth" in s else 1 for s in spans)),
         "sync_call_count": max(sync_calls, len(downstream_services)),
+        "evidence_source": "static_estimation",
     }
 
 
-def _run_docker_ephemeral_sandbox(service_dir: str, service: str, pr_number: int) -> dict[str, Any] | None:
-    """Build and run the PR's Dockerfile in an isolated ephemeral Docker container, probe routes, then tear down."""
+def _sanitize_docker_id(val: str) -> str:
+    return re.sub(r"[^a-z0-9_-]", "-", val.lower())
+
+
+def _run_docker_ephemeral_sandbox(
+    service_dir: str,
+    service: str,
+    pr_number: int,
+    repo_id: int = 0,
+    head_sha: str = "head",
+    startup_timeout_s: float = 10.0,
+) -> Optional[dict[str, Any]]:
+    """Build and run PR Dockerfile in a hardened ephemeral container, poll readiness, probe routes, tear down."""
     dockerfile = os.path.join(service_dir, "Dockerfile")
     if not os.path.exists(dockerfile) or not shutil.which("docker"):
         return None
 
-    tag = f"cscore-canary-{service}:pr-{pr_number}".lower()
-    container_name = f"cscore-sandbox-{service}-pr-{pr_number}".lower()
-    try:
-        build = subprocess.run(["docker", "build", "-t", tag, service_dir], capture_output=True, text=True, timeout=120)
-        if build.returncode != 0:
-            return None
+    short_sha = _sanitize_docker_id(head_sha[:8] or "head")
+    svc_clean = _sanitize_docker_id(service)
+    tag = f"cscore-canary-{repo_id}-{svc_clean}:pr-{pr_number}-{short_sha}"
+    container_name = f"cscore-sbx-{repo_id}-{svc_clean}-pr-{pr_number}-{short_sha}"
 
+    try:
+        # Note: `docker build` retains default build networking so Dockerfile RUN steps
+        # (e.g. pip/npm install) can resolve dependencies; runtime isolation is strictly
+        # enforced below via `--network none`.
+        build = subprocess.run(
+            ["docker", "build", "-t", tag, service_dir],
+            capture_output=True, text=True, timeout=120,
+        )
+        if build.returncode != 0:
+            return {
+                "status": "execution_failed",
+                "error": f"Docker build failed (exit {build.returncode}): {(build.stderr or build.stdout)[:300]}",
+            }
+
+        # Runtime isolation: --network none blocks outbound internet, LAN, and cloud metadata
+        # (169.254.169.254). No host ports (-P / -p) are published.
         run = subprocess.run(
-            ["docker", "run", "-d", "--rm", "--name", container_name, "-P",
-             "-e", f"OTEL_SERVICE_NAME={service}", tag],
+            [
+                "docker", "run", "-d", "--rm",
+                "--name", container_name,
+                "--network", "none",
+                "--cpus", "0.5",
+                "--memory", "256m",
+                "--pids-limit", "64",
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true",
+                "--user", "65534:65534",
+                "-e", f"OTEL_SERVICE_NAME={service}",
+                tag,
+            ],
             capture_output=True, text=True, timeout=30,
         )
         if run.returncode != 0:
-            return None
-
-        time.sleep(2.5)
-        inspect = subprocess.run(
-            ["docker", "inspect", container_name, "--format", "{{.RestartCount}} {{.State.OOMKilled}} {{.State.Running}}"],
-            capture_output=True, text=True, timeout=15,
-        )
-        restarts = 0
-        running = True
-        if inspect.returncode == 0 and inspect.stdout.strip():
-            parts = inspect.stdout.strip().split()
-            restarts = int(parts[0]) if parts[0].isdigit() else 0
-            if len(parts) > 1 and parts[1].lower() == "true":
-                restarts = max(restarts + 1, 3)
-            if len(parts) > 2 and parts[2].lower() != "true":
-                running = False
-                restarts = max(restarts, 3)
-
-        if not running:
             return {
-                "spans": [
-                    {"traceId": f"pr-{pr_number}", "spanId": "sp-1", "parentSpanId": "", "service": service, "operation": "container-crash-on-boot", "durationMs": 50.0, "depth": 1, "type": "INTERNAL", "status": "ERROR"}
-                ],
-                "prometheus": {"cpu_spike_pct": 85.0, "mem_spike_pct": 95.0, "error_rate_pct": 100.0, "pod_restarts": restarts},
+                "status": "execution_failed",
+                "error": f"Docker run failed (exit {run.returncode}): {(run.stderr or run.stdout)[:300]}",
             }
 
-        # Find mapped host port and send controlled HTTP smoke traffic to service routes
-        port_out = subprocess.run(["docker", "port", container_name], capture_output=True, text=True, timeout=10)
-        host_port = None
-        for line in port_out.stdout.splitlines():
-            if "->" in line and ":" in line:
-                host_port = line.rsplit(":", 1)[-1].strip()
-                break
+        # Bounded readiness polling: distinguishes started, running, healthy/ready,
+        # exited/OOM-killed, and startup timeout.
+        restarts = 0
+        ready = False
+        failure_reason = None
+        stable_running_polls = 0
+        deadline = time.monotonic() + startup_timeout_s
 
-        spans = []
-        total_req = 0
-        error_req = 0
-        if host_port:
-            routes = _extract_routes(service_dir)
-            for idx, (method, path) in enumerate(routes):
-                total_req += 1
-                url = f"http://127.0.0.1:{host_port}{path}"
-                t0 = time.perf_counter()
-                status_str = "OK"
-                try:
-                    resp = requests.request(method, url, json={}, timeout=3)
-                    if resp.status_code >= 500:
-                        error_req += 1
-                        status_str = "ERROR"
-                except requests.RequestException:
-                    error_req += 1
-                    status_str = "ERROR"
-                dur = round((time.perf_counter() - t0) * 1000, 1)
-                spans.append({
-                    "traceId": f"pr-{pr_number}",
-                    "spanId": f"sp-{idx + 1}",
-                    "parentSpanId": "",
-                    "service": service,
-                    "operation": f"{method} {path}",
-                    "durationMs": dur,
-                    "depth": 1,
-                    "type": "SYNC_HTTP",
-                    "status": status_str,
-                })
+        while time.monotonic() < deadline:
+            inspect = subprocess.run(
+                [
+                    "docker", "inspect", container_name, "--format",
+                    "{{.RestartCount}} {{.State.OOMKilled}} {{.State.Running}} "
+                    "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            if inspect.returncode == 0 and inspect.stdout.strip():
+                parts = inspect.stdout.strip().split()
+                restarts = int(parts[0]) if parts[0].isdigit() else 0
+                oom_killed = len(parts) > 1 and parts[1].lower() == "true"
+                running = len(parts) > 2 and parts[2].lower() == "true"
+                state_status = parts[3].lower() if len(parts) > 3 else ""
+                health_status = parts[4].lower() if len(parts) > 4 else "none"
 
-        err_rate = round((error_req / total_req) * 100.0, 2) if total_req > 0 else 0.0
+                if oom_killed:
+                    restarts = max(restarts, 3)
+                    failure_reason = "Container was OOMKilled during startup."
+                    break
+                if state_status in ("exited", "dead"):
+                    restarts = max(restarts, 3)
+                    failure_reason = f"Container exited unexpectedly (status={state_status})."
+                    break
+                if health_status == "unhealthy":
+                    failure_reason = "Container healthcheck reported unhealthy."
+                    break
+
+                if running:
+                    if health_status == "healthy":
+                        ready = True
+                        break
+                    if health_status == "none":
+                        stable_running_polls += 1
+                        if stable_running_polls >= 2:
+                            ready = True
+                            break
+                else:
+                    stable_running_polls = 0
+            time.sleep(0.5)
+
+        if failure_reason or not ready:
+            err_msg = failure_reason or f"Container startup timed out after {startup_timeout_s}s."
+            return {
+                "status": "execution_failed",
+                "evidence_source": "execution_failed",
+                "error": err_msg,
+                "spans": [],
+                "prometheus": {},
+                "docker_container_restart_count": restarts,
+                "route_coverage": {"discovered": 0, "tested": 0, "failed": 0},
+            }
+
+        routes = _extract_routes(service_dir)
+        # Under --network none, host HTTP probing and OTel/Prometheus collection are disabled.
+        # Report container startup/healthcheck and Docker RestartCount separately from K8s pod_restarts.
         return {
-            "spans": spans or [{"traceId": f"pr-{pr_number}", "spanId": "sp-1", "parentSpanId": "", "service": service, "operation": "container-startup-probe", "durationMs": 45.0, "depth": 1, "type": "INTERNAL", "status": "OK"}],
-            "prometheus": {
-                "cpu_spike_pct": 25.0,
-                "mem_spike_pct": 42.0,
-                "error_rate_pct": err_rate,
-                "pod_restarts": restarts,
+            "status": "ok",
+            "evidence_source": "container_health_only",
+            "spans": [],
+            "prometheus": {},
+            "docker_container_restart_count": restarts,
+            "route_coverage": {
+                "discovered": len(routes),
+                "tested": 0,
+                "failed": 0,
+                "note": "Host HTTP route probing disabled under --network none isolation.",
             },
         }
-    except Exception:
-        return None
+    except subprocess.TimeoutExpired as exc:
+        return {"status": "execution_failed", "error": f"Docker sandbox timed out: {exc}"}
+    except Exception as exc:
+        return {"status": "execution_failed", "error": f"Docker sandbox error: {exc}"}
     finally:
         subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, check=False)
         subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False)
@@ -470,43 +705,103 @@ def run_ephemeral_pr_sandbox(
     service: str,
     downstream_services: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Execute Phase 3 Ephemeral Sandbox directly from GitHub PR tarball (zero local repo access needed)."""
+    """Execute Phase 3 Ephemeral Sandbox from GitHub PR tarball with explicit evidence separation."""
     sandbox_id = f"cscore-canary-pr-{pr_number}"
     tmp_dir = tempfile.mkdtemp(prefix=f"cscore_p3_{pr_number}_")
     add_log("phase3", f"[phase3] {service}: spinning up ephemeral sandbox {sandbox_id} from GitHub sha={head_sha[:7]}", level="info")
 
     try:
-        service_dir = _fetch_pr_service_snapshot(installation_id, full_name, head_sha, service, tmp_dir)
-        raw_telemetry = None
-
-        if service_dir:
-            raw_telemetry = _run_docker_ephemeral_sandbox(service_dir, service, pr_number)
-            if raw_telemetry is None:
-                raw_telemetry = _probe_extracted_service(service_dir, service, downstream_services or [])
-        else:
-            raw_telemetry = {
-                "spans": [],
-                "prometheus": {"cpu_spike_pct": 0.0, "mem_spike_pct": 0.0, "error_rate_pct": 0.0, "pod_restarts": 0},
+        try:
+            service_dir = _fetch_pr_service_snapshot(installation_id, full_name, head_sha, service, tmp_dir)
+        except Exception as exc:
+            add_log("phase3", f"[phase3] {service}: snapshot fetch/validation failed: {exc}", level="error")
+            return {
+                "sandbox_id": sandbox_id,
+                "status": "execution_failed",
+                "evidence_source": "execution_failed",
+                "evidence_complete": False,
+                "features": None,
+                "normalized_spans": [],
+                "prometheus_metrics": {},
+                "route_coverage": {"discovered": 0, "tested": 0, "failed": 0},
+                "error": str(exc),
             }
 
-        mapped = map_telemetry_to_phase3_features(raw_telemetry)
-        p3_features = mapped["features"]
+        if not service_dir:
+            add_log("phase3", f"[phase3] {service}: service directory not found in PR tarball (unavailable)", level="warn")
+            return {
+                "sandbox_id": sandbox_id,
+                "status": "unavailable",
+                "evidence_source": "unavailable",
+                "evidence_complete": False,
+                "features": None,
+                "normalized_spans": [],
+                "prometheus_metrics": {},
+                "route_coverage": {"discovered": 0, "tested": 0, "failed": 0},
+                "error": f"Service directory '{service}' not found in PR snapshot.",
+            }
 
-        for metric_name, val in p3_features.items():
-            db.add_telemetry(repo_id, service, metric_name, float(val))
+        docker_res = _run_docker_ephemeral_sandbox(
+            service_dir, service, pr_number, repo_id=repo_id, head_sha=head_sha
+        )
+
+        if docker_res is not None and docker_res.get("status") == "execution_failed":
+            # Never convert a Docker build/run failure into synthetic healthy telemetry
+            add_log("phase3", f"[phase3] {service}: Docker execution failed: {docker_res.get('error')}", level="error")
+            return {
+                "sandbox_id": sandbox_id,
+                "status": "execution_failed",
+                "evidence_source": "execution_failed",
+                "evidence_complete": False,
+                "features": None,
+                "normalized_spans": [],
+                "prometheus_metrics": {},
+                "docker_container_restart_count": docker_res.get("docker_container_restart_count", 0),
+                "route_coverage": docker_res.get("route_coverage", {"discovered": 0, "tested": 0, "failed": 0}),
+                "error": docker_res.get("error"),
+            }
+
+        if docker_res is not None:
+            raw_telemetry = docker_res
+            mapped = map_telemetry_to_phase3_features(raw_telemetry)
+            evidence_source = docker_res.get("evidence_source", "container_health_only")
+            route_cov = docker_res.get("route_coverage", {"discovered": 0, "tested": 0, "failed": 0})
+            docker_restarts = docker_res.get("docker_container_restart_count", 0)
+        else:
+            raw_telemetry = _probe_extracted_service(service_dir, service, downstream_services or [])
+            mapped = map_telemetry_to_phase3_features(raw_telemetry)
+            evidence_source = "static_estimation"
+            route_cov = {"discovered": len(_extract_routes(service_dir)), "tested": 0, "failed": 0}
+            docker_restarts = None
+
+        p3_features = mapped["features"]
+        evidence_complete = bool(
+            mapped["evidence_complete"] and evidence_source == "instrumented_runtime"
+        )
+        if evidence_source == "instrumented_runtime" and evidence_complete:
+            for metric_name, val in p3_features.items():
+                db.add_telemetry(repo_id, service, metric_name, float(val))
 
         add_log(
             "phase3",
-            f"[phase3] {service}: sandbox={sandbox_id} depth={p3_features['max_call_depth']}, "
-            f"sync={p3_features['sync_call_count']}, err={p3_features['error_rate_pct']}%, restarts={p3_features['pod_restarts']} (torn down)",
-            level="warn" if p3_features["pod_restarts"] > 0 or p3_features["error_rate_pct"] > 2.0 else "info",
+            f"[phase3] {service}: source={evidence_source} complete={evidence_complete} sandbox={sandbox_id} "
+            f"depth={p3_features['max_call_depth']}, sync={p3_features['sync_call_count']}, "
+            f"err={p3_features['error_rate_pct']}%, restarts={p3_features['pod_restarts']}",
+            level="warn" if not evidence_complete or p3_features["pod_restarts"] > 0 or p3_features["error_rate_pct"] > 2.0 else "info",
         )
 
         return {
             "sandbox_id": sandbox_id,
+            "status": "ok",
+            "evidence_source": evidence_source,
+            "evidence_complete": evidence_complete,
             "features": p3_features,
+            "missing_features": mapped["missing_features"],
             "normalized_spans": mapped["normalized_spans"],
+            "trace_metadata": mapped["trace_metadata"],
             "prometheus_metrics": mapped["prometheus_metrics"],
+            "docker_container_restart_count": docker_restarts,
+            "route_coverage": route_cov,
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -195,14 +195,28 @@ def get_repo_by_api_key(api_key):
 
 
 # ---------- service registry ----------
-def add_dependency(repo_id, consumer, provider):
+def add_dependency(repo_id, consumer, provider) -> bool:
     conn = get_conn()
-    conn.execute(
+    cur = conn.execute(
         "INSERT OR IGNORE INTO service_registry (repo_id, consumer, provider) VALUES (?,?,?)",
         (repo_id, consumer, provider),
     )
     conn.commit()
+    inserted = cur.rowcount > 0
     conn.close()
+    return inserted
+
+
+def remove_dependency(repo_id, consumer, provider) -> bool:
+    conn = get_conn()
+    cur = conn.execute(
+        "DELETE FROM service_registry WHERE repo_id=? AND consumer=? AND provider=?",
+        (repo_id, consumer, provider),
+    )
+    conn.commit()
+    deleted = cur.rowcount > 0
+    conn.close()
+    return deleted
 
 
 def get_consumers(repo_id, provider):
