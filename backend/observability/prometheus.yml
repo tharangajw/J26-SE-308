@@ -26,29 +26,7 @@ scrape_configs:
       - source_labels: [__meta_docker_container_label_com_docker_compose_project]
         target_label: namespace
 
-  - job_name: gateway-1
-    static_configs:
-      - targets: ['gateway:3000']
-        labels:
-          application: rp-core-product
-
-  - job_name: book-service-1
-    static_configs:
-      - targets: ['book-service:3001']
-        labels:
-          application: rp-core-product
-
-  - job_name: user-service-1
-    static_configs:
-      - targets: ['user-service:3002']
-        labels:
-          application: rp-core-product
-
-  - job_name: order-service-1
-    static_configs:
-      - targets: ['order-service:3003']
-        labels:
-          application: rp-core-product
+  
 
   # Add application targets here when services expose /metrics.
   # Kubernetes uses the equivalent scrape annotations in k8s/performance-stack.yaml.

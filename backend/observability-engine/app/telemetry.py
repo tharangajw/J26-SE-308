@@ -351,7 +351,7 @@ def collect_telemetry() -> dict:
 
     # 4. Fetch Prometheus, Loki, and Jaeger independently in parallel.
     # [STEP 1 / SOURCES]
-    # Concurrent requests keep collection fast without touching application source code.
+    # Send concurrent requests to Prometheus, Loki, and Jaeger
     with ThreadPoolExecutor(max_workers=24) as executor:
         query_futures = {
             (key, query): executor.submit(

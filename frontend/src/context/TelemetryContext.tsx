@@ -1,4 +1,4 @@
-// Shared two-second polling context keeps dashboard views on one live snapshot.
+// Shared polling context keeps dashboard views on one live telemetry snapshot.
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { TelemetryService } from '../services/telemetry';
 import type { TelemetryData } from '../services/telemetry';
@@ -27,6 +27,7 @@ interface TelemetryContextProps {
 const TelemetryContext = createContext<TelemetryContextProps | undefined>(undefined);
 
 export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  // Store the latest API snapshot and the calculated values used by dashboard components.
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [oScore, setOScore] = useState<number>(0);
   const [cciIndex, setCciIndex] = useState<number>(0);
@@ -34,7 +35,9 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [calculation, setCalculation] = useState<TelemetryData['calculation'] | null>(null);
 
   useEffect(() => {
+    // Prevent state updates after the provider has unmounted.
     let disposed = false;
+    // Avoid overlapping requests when a refresh takes longer than the polling interval.
     let requestInFlight = false;
     const fetchData = async () => {
       if (disposed || requestInFlight) return;
@@ -42,10 +45,14 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const data = await TelemetryService.getCombinedTelemetry();
         if (disposed) return;
+
+        // Keep the raw snapshot and its derived dashboard values synchronized.
         setTelemetry(data);
         setOScore(data.calculation.oScore);
         setCciIndex(data.calculation.cciIndex);
         setCalculation(data.calculation);
+
+        // Convert API history records into the format expected by chart components.
         setHistory(data.history.map(record => ({
           date: record.timestamp,
           oscore: record.oscore,
@@ -59,15 +66,19 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           status: data.calculation.status,
         })));
       } catch (error) {
+        // Keep the previous snapshot visible when a refresh fails.
         console.warn('Live observability refresh failed; retaining the last snapshot.', error);
       } finally {
         requestInFlight = false;
       }
     };
     
+    // Fetch immediately, then refresh periodically.
     fetchData();
-    const interval = setInterval(fetchData, 2000);
+    // Aligned with Prometheus scrape_interval (30s) to avoid redundant polling & observer overhead.
+    const interval = setInterval(fetchData, 30_000);
     return () => {
+      // Stop pending updates and remove the polling timer when the provider unmounts.
       disposed = true;
       clearInterval(interval);
     };
