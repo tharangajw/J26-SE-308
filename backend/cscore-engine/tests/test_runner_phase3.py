@@ -508,3 +508,113 @@ def test_controlled_pod_restart_count_progression_and_missing_metrics(monkeypatc
     monkeypatch.setattr(rp3.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "error: Metrics API not available"))
     cpu, mem, method = rp3.sample_k8s_pod_metrics("ns", "svc", observation_timeout_s=40.0, poll_interval_s=5.0)
     assert cpu is None and mem is None and method == "insufficient_fresh_metrics_timestamps"
+
+
+def test_java_readiness_probe_spring_env_and_bounded_memory(tmp_path):
+    # 1. With spring-boot-starter-actuator -> /actuator/health readinessProbe
+    act_dir = tmp_path / "svc_act"
+    act_dir.mkdir()
+    (act_dir / "pom.xml").write_text("<project><dependency><artifactId>spring-boot-starter-actuator</artifactId></dependency></project>", encoding="utf-8")
+    a_act = rp3.detect_technology(act_dir, "svc_act")
+    assert a_act.health_paths[0] == "/actuator/health"
+
+    # 2. Without actuator -> '/' readinessProbe (never assumes Actuator)
+    no_act_dir = tmp_path / "svc_no_act"
+    no_act_dir.mkdir()
+    (no_act_dir / "pom.xml").write_text("<project/>", encoding="utf-8")
+    a_no = rp3.detect_technology(no_act_dir, "svc_no_act")
+    assert a_no.health_paths[0] == "/"
+
+    manifest = rp3._build_controlled_k8s_manifests("ns1", "visits-service", "img:1", 8080, readiness_path="/actuator/health", is_java=True)
+    assert "readinessProbe:" in manifest
+    assert "path: /actuator/health" in manifest
+    assert 'memory: "1024Mi"' in manifest and 'cpu: "1000m"' in manifest
+    assert "SPRING_CLOUD_CONFIG_ENABLED" in manifest
+    assert "SPRING_CLOUD_CONFIG_IMPORT_CHECK_ENABLED" in manifest
+    assert "EUREKA_CLIENT_ENABLED" in manifest
+    assert "SPRING_BOOT_ADMIN_CLIENT_ENABLED" in manifest
+
+
+def test_restart_diagnostics_redaction_and_probe_connection_failure_counting(monkeypatch, tmp_path):
+    # 1. Diagnostics collect terminated reason/exit code and redact tokens
+    monkeypatch.setattr(rp3.shutil, "which", lambda cmd: "/usr/bin/kubectl" if cmd == "kubectl" else None)
+
+    def fake_diag_run(cmd, **kw):
+        if cmd[:3] == ["kubectl", "get", "pods"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "items": [{
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady"}],
+                        "containerStatuses": [{"lastState": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}}],
+                    }
+                }]
+            }), "")
+        if cmd[:3] == ["kubectl", "get", "events"]:
+            return subprocess.CompletedProcess(cmd, 0, "BackOff Back-off restarting failed container", "")
+        if cmd[:2] == ["kubectl", "logs"] and "--previous" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "Authorization: Bearer supersecrettoken12345\nghp_abcdefghij123456\nOutOfMemoryError", "")
+        return subprocess.CompletedProcess(cmd, 0, "Starting JVM...", "")
+
+    monkeypatch.setattr(rp3.subprocess, "run", fake_diag_run)
+    diag = rp3.collect_k8s_runtime_diagnostics("ns1", "visits-service")
+    assert diag["last_terminated_reason"] == "OOMKilled"
+    assert diag["last_exit_code"] == 137
+    assert "supersecrettoken12345" not in diag["previous_logs"]
+    assert "ghp_abcdefghij123456" not in diag["previous_logs"]
+    assert "[REDACTED]" in diag["previous_logs"] and "[REDACTED_TOKEN]" in diag["previous_logs"]
+
+    # 2. Connection-refused probe (000 once per URL) -> tested=0, http_5xx_count=0, connection_failures=2
+    repo_dir = tmp_path / "repo"
+    svc_dir = repo_dir / "svc"
+    svc_dir.mkdir(parents=True)
+    (svc_dir / "pom.xml").write_text("<project/>", encoding="utf-8")
+    monkeypatch.setattr(rp3.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("pack", "kubectl", "kind") else None)
+    monkeypatch.setattr(rp3.time, "sleep", lambda _: None)
+
+    def fake_conn_refused_run(cmd, **kw):
+        if cmd[0] == "pack":
+            return subprocess.CompletedProcess(cmd, 0, "OK", "")
+        if cmd[:2] == ["kubectl", "run"]:
+            # Each attempted request produces ONE 000 line (not two)
+            return subprocess.CompletedProcess(cmd, 0, "000\n000\n", "")
+        if cmd[:3] == ["kubectl", "get", "pods"] and "-l" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"items": [{"metadata": {"name": "svc-1", "labels": {"app": "svc"}}, "status": {"containerStatuses": [{"restartCount": 0}]}}]}), "")
+        if cmd[:3] == ["kubectl", "get", "--raw"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    clock = iter([0.0, 5.0, 45.0])
+    monkeypatch.setattr(rp3.time, "monotonic", lambda: next(clock, 50.0))
+    monkeypatch.setattr(rp3.subprocess, "run", fake_conn_refused_run)
+    ev = rp3.run_runner_phase3(
+        job_id="j-conn-0", external_repo="o/r", pr_number=1, expected_sha="a" * 40,
+        workflow_run_id=10, service_name="svc", repo_dir=repo_dir, actual_sha="a" * 40,
+    )
+    probes = ev["telemetry"]["http_probes"]
+    assert probes["tested"] == 0
+    assert probes["http_5xx_count"] == 0
+    assert probes["connection_failures"] == 2
+    assert probes["probe_error_rate_pct"] is None
+
+
+def test_complete_runner_job_persists_real_evidence_source_in_check_report(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "ev_src.db"))
+    db.init_db()
+    repo = db.add_repo("owner/client-repo", installation_id=77)
+    db.create_runner_job(
+        job_id="j-src-1", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=77, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="orders-service", check_id=901, central_repo="org/cscore",
+        workflow_file="cscore-runner-phase3.yml", status="dispatched",
+    )
+    monkeypatch.setattr(backend_rp3, "get_phase1_features", lambda *a, **kw: {"commit_freq": 2.0, "co_deploy_rate": 0.1, "coupling_index": 0.09})
+    monkeypatch.setattr(backend_rp3, "get_phase2_features", lambda *a, **kw: {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "breaking_messages": [], "downstream_services": []})
+
+    check_reports = []
+    monkeypatch.setattr(backend_rp3, "complete_check", lambda *a, **kw: check_reports.append(a))
+
+    res = backend_rp3.complete_runner_phase3_job("j-src-1", _make_sample_evidence("j-src-1"))
+    assert res["phase3_evidence_source"] == "instrumented_runtime"
+    assert res["phase3_status"] == "running"
+    assert "| Phase 3 Evidence Source | `instrumented_runtime` (running) |" in check_reports[0][5]
+    assert "Phase 3 Evidence Source | `unknown`" not in check_reports[0][5]

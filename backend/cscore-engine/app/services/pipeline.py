@@ -258,14 +258,17 @@ def analyze_service(
             workflow_file=CENTRAL_WORKFLOW_FILE,
             status="pending",
         )
-        ok_disp, disp_err = dispatch_central_runner_workflow(
-            installation_id=installation_id,
-            job_id=job_id,
-            external_repo=full_name,
-            pr_number=pr_number,
-            head_sha=head_sha,
-            service_name=service,
-        )
+        try:
+            ok_disp, disp_err = dispatch_central_runner_workflow(
+                installation_id=installation_id,
+                job_id=job_id,
+                external_repo=full_name,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                service_name=service,
+            )
+        except Exception as exc:
+            ok_disp, disp_err = False, _sanitize_github_error(str(exc))
         if ok_disp:
             db.update_runner_job(job_id, status="dispatched")
             result["runner_dispatched"] = True

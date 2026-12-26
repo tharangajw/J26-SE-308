@@ -74,6 +74,37 @@ def detect_service_port(service_dir: Path, default_port: int = 8080) -> int:
     return default_port
 
 
+def detect_java_readiness_path(service_dir: Path) -> str:
+    """Select HTTP readiness path from Spring Boot configuration without assuming Actuator."""
+    pom_path = service_dir / "pom.xml"
+    gradle_paths = [service_dir / "build.gradle", service_dir / "build.gradle.kts"]
+    build_text = ""
+    if pom_path.is_file():
+        build_text = pom_path.read_text(encoding="utf-8", errors="ignore")
+    else:
+        for gp in gradle_paths:
+            if gp.is_file():
+                build_text = gp.read_text(encoding="utf-8", errors="ignore")
+                break
+    if "spring-boot-starter-actuator" in build_text:
+        disabled = False
+        for cfg_name in ("application.yml", "application.yaml", "application.properties"):
+            for p in service_dir.rglob(cfg_name):
+                if "target" in p.parts or "build" in p.parts:
+                    continue
+                low = p.read_text(encoding="utf-8", errors="ignore").lower()
+                if (
+                    "management.endpoint.health.enabled: false" in low
+                    or "management.endpoint.health.enabled=false" in low
+                    or "management.endpoints.enabled-by-default: false" in low
+                    or "management.endpoints.enabled-by-default=false" in low
+                ):
+                    disabled = True
+        if not disabled:
+            return "/actuator/health"
+    return "/"
+
+
 def detect_technology(service_dir: Path, service_name: str = "", workspace_root: Optional[Path] = None) -> Optional[TechAdapter]:
     """Detect technology and Paketo build configuration; return None if unsupported/ambiguous."""
     if not service_dir.is_dir():
@@ -82,21 +113,25 @@ def detect_technology(service_dir: Path, service_name: str = "", workspace_root:
 
     # 1. Java: Maven or Gradle
     if (service_dir / "pom.xml").is_file():
+        rdy_path = detect_java_readiness_path(service_dir)
+        health_paths = (rdy_path, "/health", "/") if rdy_path == "/actuator/health" else ("/", "/health")
         bp_env = {"BP_JVM_VERSION": "17", "BP_OPENTELEMETRY_ENABLED": "true"}
         if workspace_root and (workspace_root / "pom.xml").is_file() and workspace_root != service_dir:
             bp_env["BP_MAVEN_BUILT_MODULE"] = service_name or service_dir.name
         return TechAdapter(
             name="java-maven",
             port=port,
-            health_paths=("/actuator/health", "/health", "/"),
+            health_paths=health_paths,
             buildpack_env=bp_env,
         )
 
     if (service_dir / "build.gradle").is_file() or (service_dir / "build.gradle.kts").is_file():
+        rdy_path = detect_java_readiness_path(service_dir)
+        health_paths = (rdy_path, "/health", "/") if rdy_path == "/actuator/health" else ("/", "/health")
         return TechAdapter(
             name="java-gradle",
             port=port,
-            health_paths=("/actuator/health", "/health", "/"),
+            health_paths=health_paths,
             buildpack_env={"BP_JVM_VERSION": "17", "BP_OPENTELEMETRY_ENABLED": "true"},
         )
 
@@ -421,10 +456,86 @@ def _parse_otel_file_export(raw_jsonl: str) -> list[dict]:
     return resource_spans
 
 
+def _sanitize_diagnostic_text(raw: str, max_len: int = 1200) -> str:
+    """Redact potential tokens/secrets from Kubernetes diagnostic logs."""
+    cleaned = re.sub(r"(?i)\b(bearer|token)\s+[A-Za-z0-9._\-+/=]{8,}", r"\1 [REDACTED]", raw or "")
+    cleaned = re.sub(r"\b(?:ghp|ghs|gho|ghu|github_pat)_[A-Za-z0-9_]{8,}\b", "[REDACTED_TOKEN]", cleaned)
+    return cleaned[-max_len:]
+
+
+def collect_k8s_runtime_diagnostics(namespace: str, service_name: str) -> dict[str, Any]:
+    """Collect Pod conditions, termination reason, exit code, events, and logs without secrets."""
+    diag: dict[str, Any] = {
+        "pod_conditions": [],
+        "last_terminated_reason": None,
+        "last_exit_code": None,
+        "events": "",
+        "previous_logs": "",
+        "current_logs": "",
+    }
+    if not shutil.which("kubectl"):
+        return diag
+    pods_raw = subprocess.run(
+        ["kubectl", "get", "pods", "-n", namespace, "-l", f"app={service_name}", "-o", "json"],
+        capture_output=True, text=True, timeout=10, check=False,
+    ).stdout or ""
+    try:
+        items = (json.loads(pods_raw) if pods_raw.strip() else {}).get("items") or []
+        if items:
+            st = items[0].get("status") or {}
+            diag["pod_conditions"] = [
+                {"type": c.get("type"), "status": c.get("status"), "reason": c.get("reason")}
+                for c in (st.get("conditions") or [])
+            ]
+            for cs in st.get("containerStatuses") or []:
+                term = (cs.get("lastState") or {}).get("terminated")
+                if term:
+                    diag["last_terminated_reason"] = term.get("reason")
+                    diag["last_exit_code"] = term.get("exitCode")
+    except json.JSONDecodeError:
+        pass
+    ev_out = subprocess.run(
+        ["kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp"],
+        capture_output=True, text=True, timeout=10, check=False,
+    ).stdout or ""
+    prev_out = subprocess.run(
+        ["kubectl", "logs", "-n", namespace, f"deployment/{service_name}", "--previous", "--tail=30"],
+        capture_output=True, text=True, timeout=10, check=False,
+    ).stdout or ""
+    curr_out = subprocess.run(
+        ["kubectl", "logs", "-n", namespace, f"deployment/{service_name}", "--tail=30"],
+        capture_output=True, text=True, timeout=10, check=False,
+    ).stdout or ""
+    diag["events"] = _sanitize_diagnostic_text(ev_out)
+    diag["previous_logs"] = _sanitize_diagnostic_text(prev_out)
+    diag["current_logs"] = _sanitize_diagnostic_text(curr_out)
+    return diag
+
+
 def _build_controlled_k8s_manifests(
-    namespace: str, service_name: str, image_tag: str, port: int
+    namespace: str,
+    service_name: str,
+    image_tag: str,
+    port: int,
+    readiness_path: str = "/",
+    is_java: bool = False,
 ) -> str:
     """Generate hardened, non-privileged Kubernetes manifests controlled by C-Score."""
+    cpu_req = "200m" if is_java else "100m"
+    cpu_lim = "1000m" if is_java else "500m"
+    mem_req = "384Mi" if is_java else "256Mi"
+    mem_lim = "1024Mi" if is_java else "512Mi"
+    spring_env = ""
+    if is_java:
+        spring_env = """
+            - name: SPRING_CLOUD_CONFIG_ENABLED
+              value: "false"
+            - name: SPRING_CLOUD_CONFIG_IMPORT_CHECK_ENABLED
+              value: "false"
+            - name: EUREKA_CLIENT_ENABLED
+              value: "false"
+            - name: SPRING_BOOT_ADMIN_CLIENT_ENABLED
+              value: "false\""""
     return f"""apiVersion: v1
 kind: Namespace
 metadata:
@@ -530,11 +641,19 @@ spec:
               drop: ["ALL"]
           resources:
             requests:
-              cpu: "100m"
-              memory: "256Mi"
+              cpu: "{cpu_req}"
+              memory: "{mem_req}"
             limits:
-              cpu: "500m"
-              memory: "512Mi"
+              cpu: "{cpu_lim}"
+              memory: "{mem_lim}"
+          readinessProbe:
+            httpGet:
+              path: {readiness_path}
+              port: {port}
+            initialDelaySeconds: 10
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 20
           env:
             - name: PORT
               value: "{port}"
@@ -555,7 +674,7 @@ spec:
             - name: OTEL_METRICS_EXPORTER
               value: "none"
             - name: OTEL_BSP_SCHEDULE_DELAY
-              value: "500"
+              value: "500"{spring_env}
           ports:
             - containerPort: {port}
 ---
@@ -616,6 +735,7 @@ def run_runner_phase3(
                 "tested": 0,
                 "http_5xx_count": 0,
                 "http_4xx_count": 0,
+                "connection_failures": 0,
                 "probe_error_rate_pct": None,
                 "scope": "probe_derived",
             },
@@ -624,6 +744,7 @@ def run_runner_phase3(
             "sampling_method": None,
         },
         "missing_dependencies": [],
+        "runtime_diagnostics": None,
         "kubernetes_available": False,
         "pod_restarts": None,
         "pod_restarts_source": "unavailable",
@@ -692,18 +813,28 @@ def run_runner_phase3(
     if shutil.which("kind"):
         subprocess.run(["kind", "load", "docker-image", image_tag, "--name", cluster_name], capture_output=True, text=True, timeout=120, check=False)
 
+    is_java = adapter.name in ("java-maven", "java-gradle")
+    readiness_path = adapter.health_paths[0] if adapter.health_paths else "/"
+    cpu_lim_m = 1000.0 if is_java else 500.0
+    mem_lim_mi = 1024.0 if is_java else 512.0
+
     manifest_path = Path(tempfile.gettempdir()) / f"{ns}.yaml"
     try:
-        manifest_path.write_text(_build_controlled_k8s_manifests(ns, service_name, image_tag, adapter.port), encoding="utf-8")
+        manifest_path.write_text(
+            _build_controlled_k8s_manifests(ns, service_name, image_tag, adapter.port, readiness_path=readiness_path, is_java=is_java),
+            encoding="utf-8",
+        )
         subprocess.run(["kubectl", "apply", "-f", str(manifest_path)], capture_output=True, text=True, timeout=30, check=True)
         subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", "deployment/otel-collector", "--timeout=60s"], capture_output=True, text=True, timeout=70, check=False)
         wait_app = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", f"deployment/{service_name}", f"--timeout={int(startup_timeout_s)}s"], capture_output=True, text=True, timeout=int(startup_timeout_s) + 15, check=False)
 
         if wait_app.returncode != 0:
             evidence["runtime_status"] = "startup_timeout"
-            logs = subprocess.run(["kubectl", "logs", "-n", ns, f"deployment/{service_name}", "--tail=40"], capture_output=True, text=True, timeout=10, check=False).stdout or ""
+            diag = collect_k8s_runtime_diagnostics(ns, service_name)
+            evidence["runtime_diagnostics"] = diag
+            combined = f"{diag.get('previous_logs', '')}\n{diag.get('current_logs', '')}"
             for marker in ("Connection refused", "ECONNREFUSED", "UnknownHostException", "CrashLoopBackOff"):
-                if marker.lower() in logs.lower():
+                if marker.lower() in combined.lower():
                     evidence["missing_dependencies"].append(marker)
             evidence["missing_evidence_reasons"].append("kubernetes_deployment_not_ready")
             pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(service_name, namespace=ns)
@@ -719,23 +850,27 @@ def run_runner_phase3(
             [
                 "kubectl", "run", "cscore-probe", "-n", ns, "--rm", "-i", "--restart=Never",
                 "--image=curlimages/curl:8.7.1", "--", "sh", "-c",
-                f"for u in {probe_urls}; do curl -s -o /dev/null -w '%{{http_code}}\\n' --max-time 3 \"$u\" || echo 000; done",
+                f"for u in {probe_urls}; do code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 \"$u\" || true); echo \"${{code:-000}}\"; done",
             ],
             capture_output=True, text=True, timeout=45, check=False,
         )
-        tested = err_5xx = err_4xx = 0
+        tested = err_5xx = err_4xx = conn_failed = 0
         for line in (probe_res.stdout or "").splitlines():
             s = line.strip()
             if s.isdigit():
                 code = int(s)
-                if code > 0:
+                if code == 0:
+                    conn_failed += 1
+                elif code >= 500:
                     tested += 1
-                if code >= 500 or code == 0:
                     err_5xx += 1
                 elif 400 <= code < 500:
+                    tested += 1
                     err_4xx += 1
+                else:
+                    tested += 1
 
-        cpu_pct, mem_pct, samp_method = sample_k8s_pod_metrics(ns, service_name)
+        cpu_pct, mem_pct, samp_method = sample_k8s_pod_metrics(ns, service_name, cpu_limit_m=cpu_lim_m, mem_limit_mi=mem_lim_mi)
         evidence["telemetry"]["cpu_spike_pct"] = cpu_pct
         evidence["telemetry"]["mem_spike_pct"] = mem_pct
         evidence["telemetry"]["sampling_method"] = samp_method
@@ -743,6 +878,7 @@ def run_runner_phase3(
             "tested": tested,
             "http_5xx_count": err_5xx,
             "http_4xx_count": err_4xx,
+            "connection_failures": conn_failed,
             "probe_error_rate_pct": round((err_5xx / tested) * 100.0, 2) if tested > 0 else None,
             "scope": "probe_derived",
         }
@@ -752,6 +888,8 @@ def run_runner_phase3(
         evidence["pod_restarts"] = pod_r
         evidence["pod_restarts_source"] = pod_src
         evidence["pod_restarts_collected_at"] = pod_ts
+        if (pod_r and pod_r > 0) or tested == 0:
+            evidence["runtime_diagnostics"] = collect_k8s_runtime_diagnostics(ns, service_name)
 
         time.sleep(1.5)
         raw_traces = subprocess.run(

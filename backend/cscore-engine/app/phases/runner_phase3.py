@@ -328,6 +328,9 @@ def complete_runner_phase3_job(
         "cscore": result["cscore"],
         "threshold": THRESHOLD,
         "features": result.get("features", full_features),
+        "phase3_evidence_source": result["phase3_evidence_source"],
+        "phase3_status": result["phase3_status"],
+        "phase3_error": result["phase3_error"],
         "evidence_complete": evidence_complete,
         "missing_features": missing,
     }
