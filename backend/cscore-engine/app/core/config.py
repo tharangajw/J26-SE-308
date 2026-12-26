@@ -57,6 +57,12 @@ CENTRAL_WORKFLOW_REF = os.environ.get("CSCORE_CENTRAL_WORKFLOW_REF", "main")
 RUNNER_CALLBACK_SECRET = os.environ.get("CSCORE_RUNNER_CALLBACK_SECRET", "")
 RUNNER_JOB_TIMEOUT_SECONDS = int(os.environ.get("CSCORE_RUNNER_JOB_TIMEOUT_SECONDS", 900))
 
+# Strict Shadow Mode for candidate research models (disabled by default; never alters production decisions)
+SHADOW_MODELS_ENABLED = os.environ.get("CSCORE_SHADOW_MODELS_ENABLED", "").lower() == "true"
+SHADOW_MODEL_DIR = os.environ.get(
+    "CSCORE_SHADOW_MODEL_DIR", os.path.join(BASE_DIR, "research", "model-evaluation")
+)
+
 # EXACT 10 raw features persisted in feature_runs & accepted by /score.
 # Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they govern Phase 3 SLO checks.
 FEATURE_NAMES = [

@@ -8,6 +8,7 @@ import xgboost as xgb
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
+from app.core import config
 from app.core.config import (MODEL_PATH, SCALER_PATH, MODEL_FEATURES,
                         FEATURE_NAMES, THRESHOLD, compute_advisory_coupling_index)
 
@@ -104,7 +105,7 @@ def predict_cscore(features: dict) -> dict:
 
     cscore = round(probability * 100, 2)
     high_risk = cscore > THRESHOLD
-    return {
+    out = {
         "cscore": cscore,
         "ml_cscore": ml_cscore,
         "threshold": THRESHOLD,
@@ -119,3 +120,10 @@ def predict_cscore(features: dict) -> dict:
         "ml_margin_bias": margin_bias,
         "features": dict(zip(FEATURE_NAMES, row)),
     }
+    if config.SHADOW_MODELS_ENABLED:
+        try:
+            from app.ml.shadow import predict_shadow_models
+            out["shadow_predictions"] = predict_shadow_models(model_row)
+        except Exception:
+            pass
+    return out
