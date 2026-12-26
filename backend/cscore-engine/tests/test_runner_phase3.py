@@ -169,7 +169,7 @@ def test_kind_execution_paketo_build_real_otel_and_cleanup(monkeypatch, tmp_path
             }), "")
         if cmd[:2] == ["kubectl", "run"]:
             return subprocess.CompletedProcess(cmd, 0, "200\n200\n200\n", "")
-        if cmd[:2] == ["kubectl", "exec"]:
+        if cmd[:2] == ["kubectl", "exec"] and "-c" in cmd and "trace-reader" in cmd:
             return subprocess.CompletedProcess(cmd, 0, sample_otlp + "\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -618,3 +618,37 @@ def test_complete_runner_job_persists_real_evidence_source_in_check_report(monke
     assert res["phase3_status"] == "running"
     assert "| Phase 3 Evidence Source | `instrumented_runtime` (running) |" in check_reports[0][5]
     assert "Phase 3 Evidence Source | `unknown`" not in check_reports[0][5]
+
+
+def test_otel_sidecar_volume_trace_retrieval_and_java_buildpack_fallback(monkeypatch, tmp_path):
+    # 1. Manifest uses shared emptyDir /otel-out and busybox trace-reader sidecar (not scratch cat)
+    manifest = rp3._build_controlled_k8s_manifests("ns-otel", "visits-service", "img:1", 8080, "/actuator/health", is_java=True)
+    assert "mountPath: /otel-out" in manifest
+    assert "path: /otel-out/traces.json" in manifest
+    assert "name: trace-reader" in manifest
+    assert "image: busybox:1.36" in manifest
+    assert "fsGroup: 10001" in manifest
+
+    # 2. If default pack build omits opentelemetry layer for Java, retries with explicit buildpacks
+    svc_dir = tmp_path / "svc_java"
+    svc_dir.mkdir()
+    (svc_dir / "pom.xml").write_text("<project/>", encoding="utf-8")
+    adapter = rp3.detect_technology(svc_dir, "svc_java")
+    monkeypatch.setattr(rp3.shutil, "which", lambda cmd: "/usr/bin/pack" if cmd == "pack" else None)
+
+    pack_cmds = []
+    def fake_pack(cmd, **kw):
+        pack_cmds.append(cmd)
+        if len(pack_cmds) == 1:
+            return subprocess.CompletedProcess(cmd, 0, "Successfully built without otel", "")
+        return subprocess.CompletedProcess(cmd, 0, "paketo-buildpacks/opentelemetry contributed", "")
+
+    monkeypatch.setattr(rp3.subprocess, "run", fake_pack)
+    ok, err = rp3.build_paketo_image(svc_dir, "img:1", adapter)
+    assert ok and err is None
+    assert len(pack_cmds) == 2
+    assert "paketo-buildpacks/opentelemetry" in pack_cmds[1]
+
+    # 3. Empty or failing trace-reader exec records diagnostics and keeps resourceSpans=[]
+    spans_bad, errs = rp3._parse_otel_file_export("{bad-json\n")
+    assert spans_bad == [] and errs == 1

@@ -272,15 +272,27 @@ def build_paketo_image(
     if not shutil.which("pack"):
         return False, "pack CLI is not installed on runner"
     build_path = workspace_root if (adapter.name == "java-maven" and "BP_MAVEN_BUILT_MODULE" in adapter.buildpack_env and workspace_root) else service_dir
-    cmd = ["pack", "build", image_tag, "--path", str(build_path), "--builder", PAKETO_BUILDER]
+    base_cmd = ["pack", "build", image_tag, "--path", str(build_path), "--builder", PAKETO_BUILDER]
     for k, v in adapter.buildpack_env.items():
-        cmd.extend(["--env", f"{k}={v}"])
+        base_cmd.extend(["--env", f"{k}={v}"])
     try:
         res = subprocess.run(
-            cmd, env=_scrubbed_env(), capture_output=True, text=True, timeout=timeout_s, check=False,
+            base_cmd, env=_scrubbed_env(), capture_output=True, text=True, timeout=timeout_s, check=False,
         )
         if res.returncode != 0:
             return False, f"pack build failed (exit {res.returncode}): {(res.stderr or res.stdout)[:240]}"
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        if adapter.name in ("java-maven", "java-gradle") and adapter.otel_supported and "opentelemetry" not in combined.lower():
+            retry_cmd = [
+                *base_cmd,
+                "--buildpack", "paketo-buildpacks/java",
+                "--buildpack", "paketo-buildpacks/opentelemetry",
+            ]
+            res2 = subprocess.run(
+                retry_cmd, env=_scrubbed_env(), capture_output=True, text=True, timeout=timeout_s, check=False,
+            )
+            if res2.returncode != 0:
+                return False, f"pack OTel build failed (exit {res2.returncode}): {(res2.stderr or res2.stdout)[:240]}"
         return True, None
     except subprocess.TimeoutExpired:
         return False, "pack_build_timeout"
@@ -440,9 +452,10 @@ def sample_process_tree_cpu_mem(
     )
 
 
-def _parse_otel_file_export(raw_jsonl: str) -> list[dict]:
-    """Parse newline-delimited OTLP JSON export lines into resourceSpans."""
+def _parse_otel_file_export(raw_jsonl: str) -> tuple[list[dict], int]:
+    """Parse newline-delimited OTLP JSON export lines into (resourceSpans, json_errors)."""
     resource_spans: list[dict] = []
+    json_errors = 0
     for line in (raw_jsonl or "").splitlines():
         line = line.strip()
         if not line:
@@ -452,8 +465,9 @@ def _parse_otel_file_export(raw_jsonl: str) -> list[dict]:
             if isinstance(obj, dict) and isinstance(obj.get("resourceSpans"), list):
                 resource_spans.extend(obj["resourceSpans"])
         except json.JSONDecodeError:
+            json_errors += 1
             continue
-    return resource_spans
+    return resource_spans, json_errors
 
 
 def _sanitize_diagnostic_text(raw: str, max_len: int = 1200) -> str:
@@ -555,7 +569,7 @@ data:
           http: {{endpoint: 0.0.0.0:4318}}
     exporters:
       file:
-        path: /tmp/otel-traces.json
+        path: /otel-out/traces.json
     service:
       pipelines:
         traces:
@@ -577,6 +591,10 @@ spec:
       labels:
         app: otel-collector
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: otel-collector
           image: {OTEL_COLLECTOR_IMAGE}
@@ -592,10 +610,27 @@ spec:
           volumeMounts:
             - name: conf
               mountPath: /conf
+            - name: otel-out
+              mountPath: /otel-out
+        - name: trace-reader
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep 3600"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: otel-out
+              mountPath: /otel-out
+              readOnly: true
       volumes:
         - name: conf
           configMap:
             name: otel-collector-conf
+        - name: otel-out
+          emptyDir: {{}}
 ---
 apiVersion: v1
 kind: Service
@@ -825,7 +860,11 @@ def run_runner_phase3(
             encoding="utf-8",
         )
         subprocess.run(["kubectl", "apply", "-f", str(manifest_path)], capture_output=True, text=True, timeout=30, check=True)
-        subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", "deployment/otel-collector", "--timeout=60s"], capture_output=True, text=True, timeout=70, check=False)
+        wait_otel = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", "deployment/otel-collector", "--timeout=60s"], capture_output=True, text=True, timeout=70, check=False)
+        if wait_otel.returncode != 0:
+            evidence["missing_evidence_reasons"].append(
+                f"otel_collector_not_ready: {(wait_otel.stderr or wait_otel.stdout)[:200]}"
+            )
         wait_app = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", f"deployment/{service_name}", f"--timeout={int(startup_timeout_s)}s"], capture_output=True, text=True, timeout=int(startup_timeout_s) + 15, check=False)
 
         if wait_app.returncode != 0:
@@ -891,12 +930,29 @@ def run_runner_phase3(
         if (pod_r and pod_r > 0) or tested == 0:
             evidence["runtime_diagnostics"] = collect_k8s_runtime_diagnostics(ns, service_name)
 
-        time.sleep(1.5)
-        raw_traces = subprocess.run(
-            ["kubectl", "exec", "-n", ns, "deployment/otel-collector", "--", "cat", "/tmp/otel-traces.json"],
+        time.sleep(2.0)
+        trace_exec = subprocess.run(
+            ["kubectl", "exec", "-n", ns, "deployment/otel-collector", "-c", "trace-reader", "--", "sh", "-c", "test -r /otel-out/traces.json && cat /otel-out/traces.json"],
             capture_output=True, text=True, timeout=15, check=False,
-        ).stdout or ""
-        evidence["telemetry"]["resourceSpans"] = _parse_otel_file_export(raw_traces)
+        )
+        raw_traces = trace_exec.stdout or ""
+        parsed_spans, json_errs = _parse_otel_file_export(raw_traces) if trace_exec.returncode == 0 else ([], 0)
+        evidence["telemetry"]["resourceSpans"] = parsed_spans
+        if trace_exec.returncode != 0 or not parsed_spans or json_errs > 0:
+            diag = evidence["runtime_diagnostics"] or {}
+            diag["otel_retrieval"] = {
+                "exec_returncode": trace_exec.returncode,
+                "exec_stderr": _sanitize_diagnostic_text(trace_exec.stderr or "", max_len=300),
+                "raw_bytes": len(raw_traces),
+                "json_errors": json_errs,
+            }
+            if is_java:
+                jvm_env = subprocess.run(
+                    ["kubectl", "exec", "-n", ns, f"deployment/{service_name}", "--", "printenv", "JAVA_TOOL_OPTIONS"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                diag["java_tool_options"] = _sanitize_diagnostic_text(jvm_env.stdout or jvm_env.stderr or "", max_len=300)
+            evidence["runtime_diagnostics"] = diag
         return _finalize(evidence)
     finally:
         subprocess.run(["kubectl", "delete", "namespace", ns, "--ignore-not-found=true", "--wait=false"], capture_output=True, check=False)
