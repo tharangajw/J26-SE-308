@@ -4,9 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "predev": "docker compose -f ../docker-compose.yml up --build -d observability-engine performance-engine telemetry-collector alloy",
+    "predev": "docker compose -f ../docker-compose.yml up --build -d observability-engine performance-engine resilience-engine telemetry-collector alloy",
     "dev": "vite",
-    "dev:docker": "docker compose -f ../docker-compose.yml up --build -d observability-engine performance-engine telemetry-collector alloy && vite",
+    "dev:docker": "docker compose -f ../docker-compose.yml up --build -d observability-engine performance-engine resilience-engine telemetry-collector alloy && vite",
     "dev:fast": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",

@@ -97,10 +97,10 @@ export const TraceWaterfallModal: React.FC<TraceWaterfallModalProps> = ({
   const bottleneckPct = Math.round((criticalSpan.durationMs / totalDurationMs) * 100);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="relative flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl border border-border bg-surface shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#05070B]/80 p-4 sm:p-6 backdrop-blur-md animate-in fade-in duration-200">
+      <div className="relative flex max-h-[90vh] w-full max-w-4xl flex-col rounded-[28px] border border-white/[0.1] bg-[#101520] shadow-[0_32px_90px_-20px_rgba(0,0,0,0.85)] overflow-hidden">
         {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-border/80 bg-surface-secondary/40 px-6 py-4">
+        <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#141A27]/80 px-7 py-5">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/15 text-sky-400 border border-sky-500/30">
               <GitBranch className="h-5 w-5" />
@@ -242,7 +242,7 @@ export const TraceWaterfallModal: React.FC<TraceWaterfallModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="flex items-center justify-between border-t border-border/80 bg-surface-secondary/40 px-6 py-4">
+        <div className="flex items-center justify-between border-t border-white/[0.08] bg-[#141A27]/70 px-7 py-5">
           <span className="text-xs font-mono text-text-muted">
             Trace Source: OpenTelemetry OTLP Exporter → Jaeger Engine (:16686)
           </span>

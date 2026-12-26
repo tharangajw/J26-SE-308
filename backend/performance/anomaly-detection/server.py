@@ -349,29 +349,32 @@ def run_python_telemetry_pipeline(
     return pipeline_engine.process_service_pipeline(service_id, imputation)
 
 
-# Computes cluster-wide P-Scores, validates AHP consistency, and generates optimization recommendations.
+# Computes cluster-wide 5-component P-Scores, validates 5x5 AHP consistency, and generates optimization recommendations.
 @app.get("/pscore/evaluate")
 def evaluate_composite_pscore(
     services: Optional[str] = Query(
         None, description="Comma-separated list of services to evaluate"
     ),
-    w_drift: float = Query(0.40, description="AHP weight for Historical Latency Drift"),
-    w_fanout: float = Query(0.40, description="AHP weight for Call-Tree Fan-Out"),
-    w_anomaly: float = Query(0.20, description="AHP weight for ML Anomaly"),
-    a12: Optional[float] = Query(
-        None, description="Optional Saaty 1-9 pairwise judgment: Drift vs FanOut"
-    ),
-    a13: Optional[float] = Query(
-        None, description="Optional Saaty 1-9 pairwise judgment: Drift vs Anomaly"
-    ),
-    a23: Optional[float] = Query(
-        None, description="Optional Saaty 1-9 pairwise judgment: FanOut vs Anomaly"
-    ),
+    w_drift: float = Query(4.0 / 15.0, description="AHP weight for Historical Latency Drift (4% / 15%)"),
+    w_fanout: float = Query(3.0 / 15.0, description="AHP weight for Call-Tree Fan-Out (3% / 15%)"),
+    w_throughput: float = Query(3.0 / 15.0, description="AHP weight for Throughput Efficiency (3% / 15%)"),
+    w_resource: float = Query(2.0 / 15.0, description="AHP weight for Resource Efficiency (2% / 15%)"),
+    w_anomaly: float = Query(3.0 / 15.0, description="AHP weight for ML Anomaly Detection (3% / 15%)"),
+    a12: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs FanOut"),
+    a13: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs Throughput"),
+    a14: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs Resource"),
+    a15: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Drift vs Anomaly"),
+    a23: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: FanOut vs Throughput"),
+    a24: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: FanOut vs Resource"),
+    a25: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: FanOut vs Anomaly"),
+    a34: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Throughput vs Resource"),
+    a35: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Throughput vs Anomaly"),
+    a45: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Resource vs Anomaly"),
 ):
     """
-    Phase 4 & 5 Python Composite P-Score, AHP Validator, Apdex & Context-Aware Recommendation Engine:
-    Computes P-Score = 100 * (1 - (w_drift*Drift + w_fanout*FanOut + w_anomaly*Anomaly)),
-    validates AHP Consistency Ratio (CR < 0.10), computes Apdex & Tail-Latency ratio,
+    Phase 4 & 5 Python 5-Component Composite P-Score, 5x5 AHP Validator, Apdex & Recommendation Engine:
+    Computes P-Score = 100 * (1 - [w_drift*Drift + w_fanout*FanOut + w_throughput*Throughput + w_resource*Resource + w_anomaly*Anomaly]),
+    validates 5x5 AHP Consistency Ratio (CR < 0.10, RI = 1.12), computes Apdex & Tail-Latency ratio,
     and generates closed-loop remediation projections.
     """
     req_list = (
@@ -379,10 +382,26 @@ def evaluate_composite_pscore(
         if services
         else discover_live_cluster_services()
     )
-    custom_weights = {"drift": w_drift, "fanout": w_fanout, "anomaly": w_anomaly}
-    pairwise_judgments = None
-    if a12 is not None and a13 is not None and a23 is not None:
-        pairwise_judgments = {"a12": a12, "a13": a13, "a23": a23}
+    custom_weights = {
+        "drift": w_drift,
+        "fanout": w_fanout,
+        "throughput": w_throughput,
+        "resource": w_resource,
+        "anomaly": w_anomaly,
+    }
+    raw_pairs = {
+        "a12": a12,
+        "a13": a13,
+        "a14": a14,
+        "a15": a15,
+        "a23": a23,
+        "a24": a24,
+        "a25": a25,
+        "a34": a34,
+        "a35": a35,
+        "a45": a45,
+    }
+    pairwise_judgments = raw_pairs if any(v is not None for v in raw_pairs.values()) else None
     return pscore_engine.evaluate_cluster_pscore(
         req_list, latest_telemetry, custom_weights, pairwise_judgments
     )
@@ -652,6 +671,8 @@ def get_multi_pillar_maturity(
         "pScoreBreakdown": {
             "driftScore": signals.get("driftScore", 0.0),
             "fanOutScore": signals.get("fanOutScore", 0.0),
+            "throughputScore": signals.get("throughputScore", 0.0),
+            "resourceScore": signals.get("resourceScore", 0.0),
             "anomalyScore": signals.get("anomalyScore", 0.0),
             "recommendationsCount": len(cluster_eval.get("recommendations", [])),
         },
@@ -710,6 +731,12 @@ def export_research_benchmarks(
             "FanOut_Score",
             "Max_Call_Depth",
             "Direct_FanOut_Count",
+            "Throughput_Score",
+            "Observed_RPS",
+            "Baseline_RPS",
+            "Resource_Score",
+            "CPU_Per_Req_m",
+            "Memory_Per_Req_MB",
             "Anomaly_Score",
             "Is_Anomaly",
             "Prefiltered",
@@ -745,6 +772,12 @@ def export_research_benchmarks(
                 sig.get("fanOutScore", 0.0),
                 sig.get("maxDependencyDepth", 1),
                 sig.get("directFanOutCount", 0),
+                sig.get("throughputScore", 0.0),
+                sig.get("observedRps", raw.get("rps", 0.0)),
+                sig.get("baselineRps", 0.0),
+                sig.get("resourceScore", 0.0),
+                sig.get("cpuPerRequestMillicores", 0.0),
+                sig.get("memoryPerRequestMB", 0.0),
                 sig.get("anomalyScore", 0.0),
                 sig.get("isAnomaly", False),
                 sig.get("prefiltered", False),

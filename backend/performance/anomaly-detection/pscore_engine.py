@@ -40,17 +40,35 @@ logger = logging.getLogger(__name__)
 
 
 # Quantizes an arbitrary continuous importance ratio to the closest discrete
-# value on Saaty's 1-9 fundamental Analytic Hierarchy Process (AHP) scale.
+# value on Saaty's 1-9 fundamental Analytic Hierarchy Process (AHP) scale
+# using log-space distance so snapping is strictly reciprocal: snap(a/b) = 1/snap(b/a).
 def _snap_to_saaty_scale(ratio: float) -> float:
-    idx = int(np.argmin(np.abs(SAATY_SCALE_VALUES - ratio)))
+    safe_ratio = float(np.clip(ratio, 1.0 / 9.0, 9.0))
+    idx = int(np.argmin(np.abs(np.log(SAATY_SCALE_VALUES) - np.log(safe_ratio))))
     return float(SAATY_SCALE_VALUES[idx])
 
 
-# Core evaluation engine that calculates composite P-Scores, validates AHP consistency,
-# evaluates Apdex and tail-latency ratios, and simulates remediation impact projections.
+# Performance (15%) + Scalability (20%) = 35% Operational Performance (OP) Assessment Rubric
+PERF_RUBRIC_WEIGHTS = {
+    "drift": 4.0,       # 4% of overall maturity -> 4/15 (26.7%) of P-Score
+    "fanout": 3.0,      # 3% of overall maturity -> 3/15 (20.0%) of P-Score
+    "throughput": 3.0,  # 3% of overall maturity -> 3/15 (20.0%) of P-Score
+    "resource": 2.0,    # 2% of overall maturity -> 2/15 (13.3%) of P-Score
+    "anomaly": 3.0,     # 3% of overall maturity -> 3/15 (20.0%) of P-Score
+}
+SCALABILITY_RUBRIC_WEIGHTS = {
+    "scalingResponsiveness": 7.0,
+    "resourceElasticity": 6.0,
+    "scalingStability": 7.0,
+}
+
+
+# Core evaluation engine that calculates 5-component composite P-Scores, validates 5x5 AHP consistency,
+# evaluates throughput & resource efficiency, Apdex & tail-latency ratios, and remediation projections.
 class PScoreAndRecommendationEngine:
-    # Initializes scoring weights (drift 0.4, fan-out 0.4, anomaly 0.2), links the ML anomaly
-    # detector, and loads historical P-Score evaluations for trend visualization.
+    # Initializes 5-component scoring weights derived from the 15% Performance rubric
+    # (Drift 4%, Fan-Out 3%, Throughput Efficiency 3%, Resource Efficiency 2%, ML Anomaly 3%),
+    # links the ML anomaly detector, and loads historical P-Score evaluations.
     def __init__(
         self,
         detector: AnomalyDetectionService,
@@ -60,10 +78,9 @@ class PScoreAndRecommendationEngine:
     ):
         self.detector = detector
         self.collector_url = collector_url
+        total_rubric = sum(PERF_RUBRIC_WEIGHTS.values())
         self.default_weights = {
-            "drift": 0.40,
-            "fanout": 0.40,
-            "anomaly": 0.20,
+            k: round(v / total_rubric, 4) for k, v in PERF_RUBRIC_WEIGHTS.items()
         }
         self.sync_to_collector = (
             bool(sync_to_collector)
@@ -80,6 +97,7 @@ class PScoreAndRecommendationEngine:
         self.max_history_points = MATURITY_TIER_MAX_POINTS
         self._last_recorded_ts = 0.0
         self.anomaly_sample_windows: Dict[str, List[Dict[str, Any]]] = {}
+        self.throughput_baselines: Dict[str, float] = {}
         self._load_pscore_history()
 
     # Loads the recent sliding history of cluster P-Score snapshots from MongoDB (with JSON fallback).
@@ -137,6 +155,8 @@ class PScoreAndRecommendationEngine:
         fanout_health: float,
         anomaly_health: float,
         cluster_apdex: float,
+        throughput_health: float = 100.0,
+        resource_health: float = 100.0,
     ) -> List[Dict[str, Any]]:
         if overall_pscore <= 0:
             return self.pscore_history
@@ -152,6 +172,8 @@ class PScoreAndRecommendationEngine:
                 "overallPScore": round(overall_pscore, 1),
                 "driftHealthScore": round(drift_health, 1),
                 "fanOutHealthScore": round(fanout_health, 1),
+                "throughputHealthScore": round(throughput_health, 1),
+                "resourceHealthScore": round(resource_health, 1),
                 "anomalyHealthScore": round(anomaly_health, 1),
                 "apdexScore": round(cluster_apdex * 100.0, 1),
             }
@@ -251,80 +273,106 @@ class PScoreAndRecommendationEngine:
             1,
         )
 
-    # Validates weighting matrix mathematically via Saaty's Analytic Hierarchy Process (AHP),
-    # verifying that the Consistency Ratio (CR) remains below the strict 0.10 threshold.
+    # Validates 5-component weighting matrix mathematically via Saaty's Analytic Hierarchy Process (AHP),
+    # verifying that the Consistency Ratio (CR) remains below the strict 0.10 threshold (RI = 1.12 for n = 5).
     @staticmethod
     def compute_ahp_validation(
-        w_drift: float = 0.40,
-        w_fanout: float = 0.40,
-        w_anomaly: float = 0.20,
+        w_drift: float = 4.0 / 15.0,
+        w_fanout: float = 3.0 / 15.0,
+        w_throughput: float = 3.0 / 15.0,
+        w_resource: float = 2.0 / 15.0,
+        w_anomaly: float = 3.0 / 15.0,
         a12: Optional[float] = None,
         a13: Optional[float] = None,
+        a14: Optional[float] = None,
+        a15: Optional[float] = None,
         a23: Optional[float] = None,
+        a24: Optional[float] = None,
+        a25: Optional[float] = None,
+        a34: Optional[float] = None,
+        a35: Optional[float] = None,
+        a45: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Computes Saaty's Analytic Hierarchy Process (AHP) 3x3 Pairwise Comparison Matrix,
+        Computes Saaty's Analytic Hierarchy Process (AHP) 5x5 Pairwise Comparison Matrix,
         Principal Eigenvector priority weights, Principal Eigenvalue (lambda_max),
-        Consistency Index (CI), and Consistency Ratio (CR < 0.10).
-        Supports explicit Saaty 1-9 pairwise judgments (a12, a13, a23) or quantizes target weight ratios
-        onto Saaty's discrete fundamental scale.
+        Consistency Index (CI), and Consistency Ratio (CR < 0.10, RI = 1.12 for n=5).
+        Criteria order:
+          C1: Historical Latency Drift (4% / 15%)
+          C2: Call-Tree Fan-Out (3% / 15%)
+          C3: Throughput Efficiency (3% / 15%)
+          C4: Resource Efficiency (2% / 15%)
+          C5: ML Anomaly Detection (3% / 15%)
         """
-        total = max(1e-6, w_drift + w_fanout + w_anomaly)
-        target_w = np.array(
-            [w_drift / total, w_fanout / total, w_anomaly / total], dtype=float
+        raw_w = np.array(
+            [w_drift, w_fanout, w_throughput, w_resource, w_anomaly], dtype=float
         )
+        raw_w = np.maximum(0.0, raw_w)
+        total = max(1e-6, float(np.sum(raw_w)))
+        target_w = raw_w / total
 
-        val_12 = (
-            float(np.clip(a12, 1.0 / 9.0, 9.0))
-            if a12 is not None
-            else _snap_to_saaty_scale(target_w[0] / max(1e-4, target_w[1]))
-        )
-        val_13 = (
-            float(np.clip(a13, 1.0 / 9.0, 9.0))
-            if a13 is not None
-            else _snap_to_saaty_scale(target_w[0] / max(1e-4, target_w[2]))
-        )
-        val_23 = (
-            float(np.clip(a23, 1.0 / 9.0, 9.0))
-            if a23 is not None
-            else _snap_to_saaty_scale(target_w[1] / max(1e-4, target_w[2]))
-        )
+        explicit_pairs = {
+            (0, 1): a12,
+            (0, 2): a13,
+            (0, 3): a14,
+            (0, 4): a15,
+            (1, 2): a23,
+            (1, 3): a24,
+            (1, 4): a25,
+            (2, 3): a34,
+            (2, 4): a35,
+            (3, 4): a45,
+        }
+        has_explicit = any(val is not None for val in explicit_pairs.values())
 
-        matrix = np.array(
-            [
-                [1.0, round(val_12, 3), round(val_13, 3)],
-                [round(1.0 / val_12, 3), 1.0, round(val_23, 3)],
-                [round(1.0 / val_13, 3), round(1.0 / val_23, 3), 1.0],
-            ],
-            dtype=float,
-        )
+        n = 5
+        matrix = np.ones((n, n), dtype=float)
+        judgments_out: Dict[str, float] = {}
+        for i in range(n):
+            for j in range(i + 1, n):
+                override_val = explicit_pairs.get((i, j))
+                if override_val is not None:
+                    val = float(np.clip(override_val, 1.0 / 9.0, 9.0))
+                else:
+                    val = _snap_to_saaty_scale(target_w[i] / max(1e-4, target_w[j]))
+                matrix[i, j] = round(val, 3)
+                matrix[j, i] = round(1.0 / val, 3)
+                judgments_out[f"a{i + 1}{j + 1}"] = round(val, 3)
 
         eigvals, eigvecs = np.linalg.eig(matrix)
         max_idx = int(np.argmax(np.real(eigvals)))
         lambda_max = float(np.real(eigvals[max_idx]))
 
-        # If explicit pairwise judgments were provided, derive priority weights from the principal eigenvector
-        if a12 is not None or a13 is not None or a23 is not None:
+        if has_explicit:
             principal_vec = np.abs(np.real(eigvecs[:, max_idx]))
             vec_sum = float(np.sum(principal_vec))
             w = principal_vec / vec_sum if vec_sum > 0 else target_w
         else:
             w = target_w
 
-        n = 3
         ci = max(0.0, (lambda_max - n) / (n - 1))
-        ri_3 = 0.58  # Saaty Random Index for n=3
-        cr = ci / ri_3
+        ri_5 = 1.12  # Saaty Random Index for n=5
+        cr = ci / ri_5
+
+        # Normalize rounded weights so they sum cleanly to 1.000
+        rounded = [round(float(val), 4) for val in w]
+        drift_w, fanout_w, throughput_w, resource_w, anomaly_w = rounded
+        diff = round(1.0 - sum(rounded), 4)
+        drift_w = round(drift_w + diff, 4)
 
         norm_weights = {
-            "drift": round(float(w[0]), 3),
-            "fanout": round(float(w[1]), 3),
-            "anomaly": round(float(w[2]), 3),
+            "drift": drift_w,
+            "fanout": fanout_w,
+            "throughput": throughput_w,
+            "resource": resource_w,
+            "anomaly": anomaly_w,
         }
         criteria_labels = [
-            "Historical Latency Drift (C1)",
-            "Call-Tree Fan-Out Amplification (C2)",
-            "Isolation Forest ML Anomaly (C3)",
+            "Historical Latency Drift (C1 · 4%)",
+            "Call-Tree Fan-Out (C2 · 3%)",
+            "Throughput Efficiency (C3 · 3%)",
+            "Resource Efficiency (C4 · 2%)",
+            "Isolation Forest ML Anomaly (C5 · 3%)",
         ]
 
         return {
@@ -332,21 +380,118 @@ class PScoreAndRecommendationEngine:
             "labels": criteria_labels,
             "normalizedWeights": norm_weights,
             "weights": norm_weights,
-            "pairwiseJudgments": {
-                "a12": round(val_12, 3),
-                "a13": round(val_13, 3),
-                "a23": round(val_23, 3),
+            "rubricPercentOfOverall": {
+                k: round(v * 15.0, 2) for k, v in norm_weights.items()
             },
+            "pairwiseJudgments": judgments_out,
             "pairwiseMatrix": matrix.tolist(),
             "lambdaMax": round(lambda_max, 4),
             "consistencyIndexCI": round(ci, 4),
             "consistencyIndex": round(ci, 4),
-            "randomIndexRI": ri_3,
-            "randomIndex": ri_3,
+            "randomIndexRI": ri_5,
+            "randomIndex": ri_5,
             "consistencyRatioCR": round(cr, 4),
             "consistencyRatio": round(cr, 4),
             "isConsistent": bool(cr < 0.10),
             "threshold": 0.10,
+        }
+
+    # Sub-Component 3: Throughput Efficiency (3% of OP / 20% of P-Score)
+    # Evaluates current request processing capacity & error-adjusted successful RPS vs baseline RPS.
+    # Deliberately excludes latency metrics to prevent overlap with Latency Drift.
+    @staticmethod
+    def compute_throughput_efficiency(
+        observed_rps: float,
+        baseline_rps: float,
+        error_rate: float = 0.0,
+    ) -> Dict[str, Any]:
+        safe_rps = max(0.0, float(observed_rps))
+        safe_err = min(1.0, max(0.0, float(error_rate)))
+        successful_rps = safe_rps * (1.0 - safe_err)
+        effective_baseline = max(0.0, float(baseline_rps))
+
+        if safe_rps <= 0.0 and effective_baseline <= 0.0:
+            penalty = min(1.0, safe_err) if safe_err > 0.0 else 0.0
+            retention_ratio = 1.0 - penalty
+        elif effective_baseline <= 0.0:
+            penalty = safe_err
+            retention_ratio = 1.0 - penalty
+        else:
+            retention_ratio = min(1.0, successful_rps / effective_baseline)
+            penalty = min(1.0, max(0.0, (effective_baseline - successful_rps) / effective_baseline))
+
+        penalty = round(penalty, 3)
+        if penalty >= 0.70:
+            level = "CRITICAL_DROP"
+        elif penalty >= 0.40:
+            level = "DEGRADED"
+        elif penalty >= 0.15:
+            level = "MODERATE_DROP"
+        else:
+            level = "OPTIMAL"
+
+        return {
+            "throughputScore": penalty,
+            "throughputLevel": level,
+            "observedRps": round(safe_rps, 2),
+            "successfulRps": round(successful_rps, 2),
+            "baselineRps": round(effective_baseline, 2),
+            "errorRate": round(safe_err, 4),
+            "capacityRetentionPct": round(retention_ratio * 100.0, 1),
+        }
+
+    # Sub-Component 4: Resource Efficiency (2% of OP / 13.3% of P-Score)
+    # Evaluates current CPU & memory utilization efficiency and per-request resource cost
+    # (distinct from Scalability's Resource Elasticity which measures HPA adaptation to load growth).
+    @staticmethod
+    def compute_resource_efficiency(
+        cpu_millicores: float,
+        memory_mb: float,
+        observed_rps: float,
+        cpu_limit_millicores: float = 1000.0,
+        memory_limit_mb: float = 512.0,
+    ) -> Dict[str, Any]:
+        safe_cpu = max(0.0, float(cpu_millicores))
+        safe_mem = max(0.0, float(memory_mb))
+        safe_rps = max(0.0, float(observed_rps))
+
+        cpu_util = min(1.0, safe_cpu / max(1.0, float(cpu_limit_millicores)))
+        mem_util = min(1.0, safe_mem / max(1.0, float(memory_limit_mb)))
+        util_penalty = 0.5 * cpu_util + 0.5 * mem_util
+
+        if safe_rps > 0.0:
+            cpu_per_req = safe_cpu / safe_rps  # millicores per RPS
+            mem_per_req = safe_mem / safe_rps  # MB per RPS
+            # Budget reference: 10.0m CPU/RPS and 5.0MB RAM/RPS represent saturated per-request cost
+            cpu_cost_norm = min(1.0, cpu_per_req / 10.0)
+            mem_cost_norm = min(1.0, mem_per_req / 5.0)
+            cost_penalty = 0.5 * cpu_cost_norm + 0.5 * mem_cost_norm
+            penalty = min(1.0, max(0.0, 0.5 * util_penalty + 0.5 * cost_penalty))
+        else:
+            cpu_per_req = 0.0
+            mem_per_req = 0.0
+            cost_penalty = 0.0
+            penalty = min(1.0, max(0.0, util_penalty))
+
+        penalty = round(penalty, 3)
+        if penalty >= 0.70:
+            level = "SATURATED"
+        elif penalty >= 0.45:
+            level = "INEFFICIENT"
+        elif penalty >= 0.20:
+            level = "MODERATE"
+        else:
+            level = "EFFICIENT"
+
+        return {
+            "resourceScore": penalty,
+            "resourceLevel": level,
+            "cpuUtilizationPct": round(cpu_util * 100.0, 1),
+            "memoryUtilizationPct": round(mem_util * 100.0, 1),
+            "cpuPerRequestMillicores": round(cpu_per_req, 3),
+            "memoryPerRequestMB": round(mem_per_req, 3),
+            "utilizationPenalty": round(util_penalty, 3),
+            "perRequestCostPenalty": round(cost_penalty, 3),
         }
 
     # Computes Tail-Latency amplification (P99/P95) and Application Performance Index (Apdex)
@@ -449,6 +594,8 @@ class PScoreAndRecommendationEngine:
         prom_metrics: Dict[str, Any],
         weights: Dict[str, float],
         active_service_count: int,
+        throughput_info: Optional[Dict[str, Any]] = None,
+        resource_info: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         recommendations: List[Dict[str, Any]] = []
 
@@ -586,6 +733,66 @@ class PScoreAndRecommendationEngine:
                 }
             )
 
+        # Rule 4: Throughput Efficiency & Concurrency Pipeline Tuning
+        thru_score = float((throughput_info or {}).get("throughputScore") or 0.0)
+        obs_rps = float((throughput_info or {}).get("observedRps") or 0.0)
+        base_rps = float((throughput_info or {}).get("baselineRps") or 0.0)
+        if thru_score >= 0.15:
+            svc_gain = round(thru_score * 0.65 * weights.get("throughput", 0.20) * 100.0, 2)
+            svc_gain = max(1.5, svc_gain)
+            cluster_gain = round(svc_gain / n_svcs, 2)
+            recommendations.append(
+                {
+                    "id": f"{service_id}-REC-THRU-04",
+                    "ruleId": "REC-THRU-04",
+                    "serviceId": service_id,
+                    "category": "THROUGHPUT_OPTIMIZATION",
+                    "title": f"Increase Worker Concurrency & Keep-Alive Pooling on {service_id}",
+                    "impact": "HIGH" if thru_score >= 0.40 else "MEDIUM",
+                    "effort": "LOW",
+                    "description": (
+                        f"Effective successful throughput dropped to {obs_rps:.1f} RPS against baseline {base_rps:.1f} RPS "
+                        f"(Throughput Penalty={thru_score:.3f}). Tuning HTTP keep-alive pools, async worker concurrency, and backpressure queues restores capacity."
+                    ),
+                    "expectedPScoreImprovement": f"+{svc_gain:.1f} pts on {service_id}",
+                    "projectedServiceDeltaPts": svc_gain,
+                    "projectedClusterDeltaPts": cluster_gain,
+                    "triggerEvidence": (
+                        f"Live RPS: {obs_rps:.1f} | Baseline RPS: {base_rps:.1f} | ThroughputScore: {thru_score:.3f}"
+                    ),
+                }
+            )
+
+        # Rule 5: Per-Request CPU & Memory Resource Efficiency
+        res_score = float((resource_info or {}).get("resourceScore") or 0.0)
+        cpu_per_req = float((resource_info or {}).get("cpuPerRequestMillicores") or 0.0)
+        mem_per_req = float((resource_info or {}).get("memoryPerRequestMB") or 0.0)
+        if res_score >= 0.35:
+            svc_gain = round(res_score * 0.60 * weights.get("resource", 0.1333) * 100.0, 2)
+            svc_gain = max(1.0, svc_gain)
+            cluster_gain = round(svc_gain / n_svcs, 2)
+            recommendations.append(
+                {
+                    "id": f"{service_id}-REC-RES-05",
+                    "ruleId": "REC-RES-05",
+                    "serviceId": service_id,
+                    "category": "RESOURCE_EFFICIENCY",
+                    "title": f"Reduce Per-Request CPU & Memory Footprint on {service_id}",
+                    "impact": "HIGH" if res_score >= 0.60 else "MEDIUM",
+                    "effort": "MEDIUM",
+                    "description": (
+                        f"Resource efficiency penalty is {res_score:.3f} ({cpu_per_req:.2f}m CPU/RPS, {mem_per_req:.2f}MB RAM/RPS). "
+                        "Profiling hot serialization paths, pooling buffers, and right-sizing container limits improves throughput-per-core efficiency."
+                    ),
+                    "expectedPScoreImprovement": f"+{svc_gain:.1f} pts on {service_id}",
+                    "projectedServiceDeltaPts": svc_gain,
+                    "projectedClusterDeltaPts": cluster_gain,
+                    "triggerEvidence": (
+                        f"CPU/Req: {cpu_per_req:.2f}m | RAM/Req: {mem_per_req:.2f}MB | ResourceScore: {res_score:.3f}"
+                    ),
+                }
+            )
+
         return recommendations
 
     # Executes end-to-end cluster performance evaluation: aggregates drift, fan-out, and anomaly
@@ -604,15 +811,26 @@ class PScoreAndRecommendationEngine:
 
         w_drift = float((custom_weights or {}).get("drift", self.default_weights["drift"]))
         w_fanout = float((custom_weights or {}).get("fanout", self.default_weights["fanout"]))
+        w_throughput = float((custom_weights or {}).get("throughput", self.default_weights["throughput"]))
+        w_resource = float((custom_weights or {}).get("resource", self.default_weights["resource"]))
         w_anomaly = float((custom_weights or {}).get("anomaly", self.default_weights["anomaly"]))
         pw = pairwise_judgments or {}
         ahp_info = self.compute_ahp_validation(
             w_drift,
             w_fanout,
+            w_throughput,
+            w_resource,
             w_anomaly,
             a12=pw.get("a12"),
             a13=pw.get("a13"),
+            a14=pw.get("a14"),
+            a15=pw.get("a15"),
             a23=pw.get("a23"),
+            a24=pw.get("a24"),
+            a25=pw.get("a25"),
+            a34=pw.get("a34"),
+            a35=pw.get("a35"),
+            a45=pw.get("a45"),
         )
         weights = ahp_info["normalizedWeights"]
 
@@ -741,10 +959,59 @@ class PScoreAndRecommendationEngine:
                 min(1.0, max(0.0, float(anom_res.get("anomaly_score") or 0.0))), 3
             )
 
+            # Sub-Component 3: Throughput Efficiency (3% / 15% -> 20% of P-Score)
+            obs_rps = float(prom.get("rps") or 0.0)
+            if override and isinstance(override.get("prediction"), dict):
+                obs_rps = max(obs_rps, float(override["prediction"].get("live_rps") or 0.0))
+            loki_err_cnt = float(loki.get("errorCount") or 0.0)
+            loki_tot_cnt = float(loki.get("totalCount") or 0.0)
+            live_err_rate = min(
+                1.0,
+                max(
+                    0.0,
+                    (loki_err_cnt / loki_tot_cnt)
+                    if loki_tot_cnt > 0
+                    else (loki_err_cnt / 10.0),
+                ),
+            )
+            if override and isinstance(override.get("feature_vector"), list) and len(override["feature_vector"]) == 4:
+                live_err_rate = max(live_err_rate, float(override["feature_vector"][3]))
+
+            prev_base_rps = self.throughput_baselines.get(svc_id, 0.0)
+            if obs_rps > 0.0:
+                if prev_base_rps <= 0.0:
+                    self.throughput_baselines[svc_id] = obs_rps
+                elif live_err_rate < 0.05 and obs_rps > prev_base_rps:
+                    self.throughput_baselines[svc_id] = obs_rps
+            baseline_rps = self.throughput_baselines.get(svc_id, obs_rps)
+            throughput_info = self.compute_throughput_efficiency(
+                obs_rps, baseline_rps, live_err_rate
+            )
+            throughput_score = float(throughput_info["throughputScore"])
+
+            # Sub-Component 4: Resource Efficiency (2% / 15% -> 13.3% of P-Score)
+            cpu_m_val = float(prom.get("cpuUsageMillicores") or 0.0)
+            mem_mb_val = float(prom.get("memoryUsageMB") or 0.0)
+            if override and isinstance(override.get("feature_vector"), list) and len(override["feature_vector"]) == 4:
+                cpu_m_val = max(cpu_m_val, float(override["feature_vector"][0]) * 1000.0)
+                mem_mb_val = max(mem_mb_val, float(override["feature_vector"][1]) * 512.0)
+            resource_info = self.compute_resource_efficiency(
+                cpu_m_val, mem_mb_val, obs_rps
+            )
+            resource_score = float(resource_info["resourceScore"])
+
             drift_penalty = drift_score * weights["drift"]
             fanout_penalty = fanout_score * weights["fanout"]
+            throughput_penalty = throughput_score * weights["throughput"]
+            resource_penalty = resource_score * weights["resource"]
             anomaly_penalty = anomaly_score * weights["anomaly"]
-            total_penalty = drift_penalty + fanout_penalty + anomaly_penalty
+            total_penalty = (
+                drift_penalty
+                + fanout_penalty
+                + throughput_penalty
+                + resource_penalty
+                + anomaly_penalty
+            )
 
             p_score = round(max(0.0, min(100.0, 100.0 * (1.0 - total_penalty))), 1)
             tier_info = self.map_score_to_tier(p_score)
@@ -763,6 +1030,8 @@ class PScoreAndRecommendationEngine:
                 prom,
                 weights,
                 active_count,
+                throughput_info=throughput_info,
+                resource_info=resource_info,
             )
             all_recommendations.extend(recs)
 
@@ -807,6 +1076,18 @@ class PScoreAndRecommendationEngine:
                         "attenuationFactor": float(
                             fanout_info.get("attenuationFactor") or 1.0
                         ),
+                        "throughputScore": throughput_score,
+                        "throughputLevel": throughput_info["throughputLevel"],
+                        "observedRps": throughput_info["observedRps"],
+                        "successfulRps": throughput_info["successfulRps"],
+                        "baselineRps": throughput_info["baselineRps"],
+                        "capacityRetentionPct": throughput_info["capacityRetentionPct"],
+                        "resourceScore": resource_score,
+                        "resourceLevel": resource_info["resourceLevel"],
+                        "cpuUtilizationPct": resource_info["cpuUtilizationPct"],
+                        "memoryUtilizationPct": resource_info["memoryUtilizationPct"],
+                        "cpuPerRequestMillicores": resource_info["cpuPerRequestMillicores"],
+                        "memoryPerRequestMB": resource_info["memoryPerRequestMB"],
                         "anomalyScore": anomaly_score,
                         "isAnomaly": bool(anom_res.get("is_anomaly")),
                         "prefiltered": bool(anom_res.get("prefiltered")),
@@ -815,18 +1096,18 @@ class PScoreAndRecommendationEngine:
                     "penalties": {
                         "driftPenaltyPts": round(drift_penalty * 100.0, 2),
                         "fanOutPenaltyPts": round(fanout_penalty * 100.0, 2),
+                        "throughputPenaltyPts": round(throughput_penalty * 100.0, 2),
+                        "resourcePenaltyPts": round(resource_penalty * 100.0, 2),
                         "anomalyPenaltyPts": round(anomaly_penalty * 100.0, 2),
                         "totalPenaltyPts": round(total_penalty * 100.0, 2),
                     },
                     "rawMetrics": {
-                        "cpuUsageMillicores": float(
-                            prom.get("cpuUsageMillicores") or 0.0
-                        ),
-                        "memoryUsageMB": float(prom.get("memoryUsageMB") or 0.0),
+                        "cpuUsageMillicores": cpu_m_val,
+                        "memoryUsageMB": mem_mb_val,
                         "avgResponseTimeMs": avg_lat,
                         "p95LatencyMs": p95_lat,
                         "p99LatencyMs": p99_lat,
-                        "rps": float(prom.get("rps") or 0.0),
+                        "rps": obs_rps,
                         "uptimeSeconds": round(uptime_sec, 1),
                     },
                 }
@@ -844,6 +1125,16 @@ class PScoreAndRecommendationEngine:
             )
             avg_fanout_score = round(
                 sum(e["signals"]["fanOutScore"] for e in active_evals)
+                / len(active_evals),
+                3,
+            )
+            avg_throughput_score = round(
+                sum(e["signals"]["throughputScore"] for e in active_evals)
+                / len(active_evals),
+                3,
+            )
+            avg_resource_score = round(
+                sum(e["signals"]["resourceScore"] for e in active_evals)
                 / len(active_evals),
                 3,
             )
@@ -866,12 +1157,16 @@ class PScoreAndRecommendationEngine:
             overall_p_score = 0.0
             avg_drift_score = 0.0
             avg_fanout_score = 0.0
+            avg_throughput_score = 0.0
+            avg_resource_score = 0.0
             avg_anomaly_score = 0.0
             cluster_apdex = 0.0
             cluster_tail_ratio = 1.0
 
         drift_health = round(100.0 * (1.0 - avg_drift_score), 1)
         fanout_health = round(100.0 * (1.0 - avg_fanout_score), 1)
+        throughput_health = round(100.0 * (1.0 - avg_throughput_score), 1)
+        resource_health = round(100.0 * (1.0 - avg_resource_score), 1)
         anomaly_health = round(100.0 * (1.0 - avg_anomaly_score), 1)
 
         history_records = self._record_pscore_snapshot(
@@ -880,19 +1175,28 @@ class PScoreAndRecommendationEngine:
             fanout_health,
             anomaly_health,
             cluster_apdex,
+            throughput_health=throughput_health,
+            resource_health=resource_health,
         )
         maturity_score = self._maturity_score_from_history(history_records)
 
         eval_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
 
         return {
-            "engine": "Python 3.11 FastAPI Composite P-Score, AHP & XAI Recommendation Engine",
+            "engine": "Python 3.11 FastAPI 5-Component Composite P-Score, AHP & XAI Recommendation Engine",
             "evaluatedAt": int(time.time() * 1000),
             "evaluationLatencyMs": eval_ms,
             "overallPScore": overall_p_score,
             "maturityScore": maturity_score,
             "maturityTier": self.map_score_to_tier(maturity_score),
             "weights": weights,
+            "opAssessmentRubric": {
+                "performanceTotalPct": sum(PERF_RUBRIC_WEIGHTS.values()),
+                "scalabilityTotalPct": sum(SCALABILITY_RUBRIC_WEIGHTS.values()),
+                "combinedTotalPct": sum(PERF_RUBRIC_WEIGHTS.values()) + sum(SCALABILITY_RUBRIC_WEIGHTS.values()),
+                "performanceSubComponents": PERF_RUBRIC_WEIGHTS,
+                "scalabilitySubComponents": SCALABILITY_RUBRIC_WEIGHTS,
+            },
             "ahpValidation": ahp_info,
             "clusterApdex": {
                 "apdexScore": cluster_apdex,
@@ -908,9 +1212,13 @@ class PScoreAndRecommendationEngine:
             "clusterSubScores": {
                 "driftHealthScore": drift_health,
                 "fanOutHealthScore": fanout_health,
+                "throughputHealthScore": throughput_health,
+                "resourceHealthScore": resource_health,
                 "anomalyHealthScore": anomaly_health,
                 "avgDriftPenalty": avg_drift_score,
                 "avgFanOutPenalty": avg_fanout_score,
+                "avgThroughputPenalty": avg_throughput_score,
+                "avgResourcePenalty": avg_resource_score,
                 "avgAnomalyPenalty": avg_anomaly_score,
                 "avgApdexScore": cluster_apdex,
                 "avgTailLatencyRatio": cluster_tail_ratio,

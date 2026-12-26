@@ -57,6 +57,8 @@ function runScalabilityAndPScoreTests() {
     serviceId: 'auth-svc',
     driftScore: 0,
     fanOutScore: 0,
+    throughputScore: 0,
+    resourceScore: 0,
     anomalyScore: 0,
   });
   assert.equal(pZero.pScore, 100);
@@ -78,6 +80,8 @@ function runScalabilityAndPScoreTests() {
     serviceId: 'auth-svc',
     driftScore: 1,
     fanOutScore: 1,
+    throughputScore: 1,
+    resourceScore: 1,
     anomalyScore: 1,
   });
   assert.equal(pOne.pScore, 0);
@@ -140,9 +144,11 @@ function runScalabilityAndPScoreTests() {
     serviceId: 'billing-svc',
     driftScore: 0,
     fanOutScore: Number.POSITIVE_INFINITY,
+    throughputScore: 0,
+    resourceScore: 0,
     anomalyScore: 0,
   });
-  assert.equal(pInf.componentScores.fanOutContribution, 40);
+  assert.equal(pInf.componentScores.fanOutContribution, 20);
   assert.equal(pInf.gateApplied, true);
   assert.equal(pInf.pScore, 50);
 
@@ -213,19 +219,23 @@ function runScalabilityAndPScoreTests() {
   assert.deepEqual(normPRes.componentScores, {
     latencyDriftContribution: 20,
     fanOutContribution: 20,
+    throughputContribution: 0,
+    resourceContribution: 0,
     anomalyContribution: 10,
   });
   assert.equal(normPRes.pScore, 50);
 
-  // Ensure default constants match expected splits
+  // Ensure default constants match expected 15% Performance (4/3/3/2/3) & 20% Scalability (7/6/7) splits
   assert.deepEqual(DEFAULT_SCALABILITY_WEIGHTS, {
     elasticityWeight: 0.35,
     statefulnessWeight: 0.30,
     loadCapacityWeight: 0.35,
   });
   assert.deepEqual(DEFAULT_PERFORMANCE_WEIGHTS, {
-    latencyDriftWeight: 0.4,
-    fanOutWeight: 0.4,
+    latencyDriftWeight: 0.2667,
+    fanOutWeight: 0.2,
+    throughputWeight: 0.2,
+    resourceWeight: 0.1333,
     anomalyWeight: 0.2,
   });
 

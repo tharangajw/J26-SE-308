@@ -368,18 +368,18 @@ export const DeploymentHistoryModal: React.FC<DeploymentHistoryModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-sm animate-in fade-in duration-150"
+      className="fixed inset-0 z-50 flex justify-end bg-[#05070B]/80 backdrop-blur-md animate-in fade-in duration-150"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="deployment-history-title"
     >
       <div
-        className="relative flex h-full w-full max-w-4xl flex-col border-l border-border bg-surface shadow-2xl"
+        className="relative flex h-full w-full max-w-4xl flex-col border-l border-white/[0.1] bg-[#101520] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drawer Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 bg-surface-secondary/40 px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#141A27]/80 px-7 py-5">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/15 text-sky-400">
               <History className="h-5 w-5" />
