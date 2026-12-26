@@ -22,7 +22,8 @@ test_client = TestClient(app)
 
 
 def test_ml_scorer_explainability_and_slo_override():
-    # Low-risk ML baseline overridden by Phase 3 CPU SLO breach (>=90%)
+    # Low-risk ML baseline overridden by Phase 3 pod_restarts SLO breach (>=2);
+    # CPU/memory remain reporting-only and do not trigger SLO escalation.
     res = predict_cscore({
         "commit_freq": 1.0,
         "co_deploy_rate": 0.0,
@@ -33,7 +34,7 @@ def test_ml_scorer_explainability_and_slo_override():
         "cpu_spike_pct": 95.0,
         "mem_spike_pct": 40.0,
         "error_rate_pct": 0.0,
-        "pod_restarts": 0,
+        "pod_restarts": 3,
     })
     assert res["ml_decision"] == "LOW_RISK"
     assert res["ml_cscore"] <= THRESHOLD

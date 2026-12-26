@@ -496,9 +496,9 @@ def test_docker_health_only_classification_and_restart_semantics(monkeypatch, tm
     assert res["normalized_spans"] == []  # no synthetic span
     assert res["docker_container_restart_count"] == 2
     assert "pod_restarts" in res["missing_features"]
-    assert "cpu_spike_pct" in res["missing_features"]
-    assert "mem_spike_pct" in res["missing_features"]
     assert "error_rate_pct" in res["missing_features"]
+    assert "cpu_spike_pct" in res["prometheus_metrics"]["missing_metrics"]
+    assert "mem_spike_pct" in res["prometheus_metrics"]["missing_metrics"]
     assert res["route_coverage"]["tested"] == 0
 
 
@@ -701,3 +701,29 @@ def test_unsupported_project_without_dockerfile_returns_incomplete(monkeypatch, 
     assert res["status"] == "ok"
     assert res["evidence_source"] == "static_estimation"
     assert res["evidence_complete"] is False
+
+
+def test_missing_cpu_memory_alone_does_not_mark_phase3_incomplete():
+    from app.phases.phase3 import map_telemetry_to_phase3_features
+
+    # D: CPU and memory missing, all other required Phase 3 evidence present -> complete
+    res_complete = map_telemetry_to_phase3_features({
+        "spans": [
+            {"traceId": "t1", "spanId": "s1", "name": "GET /health", "kind": "SERVER", "startTimeUnixNano": 1000, "endTimeUnixNano": 2000},
+        ],
+        "prometheus": {"error_rate_pct": 0.0, "pod_restarts": 0},
+    })
+    assert res_complete["evidence_complete"] is True
+    assert res_complete["missing_features"] == []
+    assert "cpu_spike_pct" in res_complete["prometheus_metrics"]["missing_metrics"]
+    assert "mem_spike_pct" in res_complete["prometheus_metrics"]["missing_metrics"]
+
+    # E: Unrelated required feature missing (pod_restarts) -> INCOMPLETE
+    res_incomplete = map_telemetry_to_phase3_features({
+        "spans": [
+            {"traceId": "t1", "spanId": "s1", "name": "GET /health", "kind": "SERVER", "startTimeUnixNano": 1000, "endTimeUnixNano": 2000},
+        ],
+        "prometheus": {"cpu_spike_pct": 25.0, "mem_spike_pct": 30.0, "error_rate_pct": 0.0},
+    })
+    assert res_incomplete["evidence_complete"] is False
+    assert "pod_restarts" in res_incomplete["missing_features"]

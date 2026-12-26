@@ -42,7 +42,7 @@ def predict_cscore(features: dict) -> dict:
     # Model inputs: derived features are computed exactly as in the trained artifact:
     # - Model 'coupling_index' = commit_freq * co_deploy_rate (unbounded interaction, scaler max=25.306)
     # - Model 'blast_radius'   = api_changes * downstream_count
-    # Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they govern Phase 3 SLO checks below.
+    # Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they are reporting-only Phase 3 telemetry.
     f = dict(zip(FEATURE_NAMES, row))
     f["coupling_index"] = f["commit_freq"] * f["co_deploy_rate"]
     f["blast_radius"] = f["api_changes"] * f["downstream_count"]
@@ -72,30 +72,24 @@ def predict_cscore(features: dict) -> dict:
 
     # --- Dynamic Risk Synthesis: Phase 3 Canary Runtime Telemetry ---
     # Scales continuously with observed runtime severity when any SLO boundary is breached,
-    # blended with the XGBoost model probability (includes cpu_spike_pct and mem_spike_pct).
+    # blended with the XGBoost model probability (cpu_spike_pct and mem_spike_pct are reporting-only).
     slo_breached = (
         f["pod_restarts"] >= 2
         or f["error_rate_pct"] > 5.0
         or f["max_call_depth"] > 3
         or f["sync_call_count"] > 4
-        or f.get("cpu_spike_pct", 0) >= 90.0
-        or f.get("mem_spike_pct", 0) >= 90.0
     )
     if slo_breached:
         restart_sev = min(f["pod_restarts"] / 5.0, 1.0)
         error_sev = min(f["error_rate_pct"] / 100.0, 1.0)
         depth_sev = min(max(f["max_call_depth"] - 2.0, 0.0) / 6.0, 1.0)
         sync_sev = min(max(f["sync_call_count"] - 2.0, 0.0) / 12.0, 1.0)
-        cpu_sev = min(max(f.get("cpu_spike_pct", 0) - 50.0, 0.0) / 50.0, 1.0)
-        mem_sev = min(max(f.get("mem_spike_pct", 0) - 50.0, 0.0) / 50.0, 1.0)
-        resource_sev = max(cpu_sev, mem_sev)
 
         weighted_severity = (
             0.35 * restart_sev
             + 0.30 * error_sev
             + 0.15 * depth_sev
             + 0.10 * sync_sev
-            + 0.10 * resource_sev
         )
         dynamic_risk = 0.30 + 0.66 * min(weighted_severity * 1.4, 1.0) + (0.25 * ml_probability)
         if dynamic_risk > probability:

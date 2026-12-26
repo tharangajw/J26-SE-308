@@ -84,3 +84,71 @@ def test_score_and_dashboards_preserve_advisory_coupling_and_ml_interaction(monk
 
     p3_dash = client.get("/api/phase3/dashboard").json()
     assert p3_dash["latest"]["featureVector"]["couplingIndex"] == expected_advisory
+    assert cicd["runs"][0]["phase3"]["cpuSpikePct"] == 20.0
+    assert cicd["runs"][0]["phase3"]["memSpikePct"] == 30.0
+    assert p3_dash["services"][0]["cpuSpikePct"] == 20.0
+    assert p3_dash["services"][0]["memSpikePct"] == 30.0
+    assert score_res["features"]["cpu_spike_pct"] == 20.0
+    assert score_res["features"]["mem_spike_pct"] == 30.0
+
+
+def test_cpu_memory_reporting_only_does_not_influence_low_risk_or_high_risk():
+    base_low = {
+        "commit_freq": 1.0,
+        "co_deploy_rate": 0.0,
+        "api_changes": 0.0,
+        "downstream_count": 0.0,
+        "max_call_depth": 2.0,
+        "sync_call_count": 1.0,
+        "error_rate_pct": 0.0,
+        "pod_restarts": 0.0,
+    }
+    # A: CPU = 100%, memory = 35%, ML LOW_RISK -> remains LOW_RISK
+    res_a = predict_cscore({**base_low, "cpu_spike_pct": 100.0, "mem_spike_pct": 35.0})
+    assert res_a["ml_decision"] == "LOW_RISK"
+    assert res_a["decision"] == "LOW_RISK"
+    assert "phase3_slo_breach_synthesis" not in res_a["governance_overrides"]
+    assert res_a["features"]["cpu_spike_pct"] == 100.0
+    assert res_a["features"]["mem_spike_pct"] == 35.0
+
+    # B: CPU = 20%, memory = 20%, same ML inputs -> identical decision & cscore to A
+    res_b = predict_cscore({**base_low, "cpu_spike_pct": 20.0, "mem_spike_pct": 20.0})
+    assert res_b["decision"] == res_a["decision"] == "LOW_RISK"
+    assert res_b["cscore"] == res_a["cscore"]
+    assert res_b["ml_cscore"] == res_a["ml_cscore"]
+    assert res_b["governance_overrides"] == res_a["governance_overrides"]
+
+    # C: CPU = 100%, memory = 100%, ML HIGH_RISK -> identical to CPU = 20%, memory = 20%
+    res_c_high = predict_cscore({**HIGH, "cpu_spike_pct": 100.0, "mem_spike_pct": 100.0})
+    res_c_low_res = predict_cscore({**HIGH, "cpu_spike_pct": 20.0, "mem_spike_pct": 20.0})
+    assert res_c_high["decision"] == "HIGH_RISK"
+    assert res_c_high["cscore"] == res_c_low_res["cscore"]
+    assert res_c_high["ml_cscore"] == res_c_low_res["ml_cscore"]
+    assert res_c_high["governance_overrides"] == res_c_low_res["governance_overrides"]
+
+
+def test_unrelated_governance_rules_preserved():
+    # Phase 2 blast_radius guardrail
+    p2_res = predict_cscore({
+        "commit_freq": 0.5, "co_deploy_rate": 0.0, "api_changes": 1.0, "downstream_count": 2.0,
+        "max_call_depth": 1.0, "sync_call_count": 0.0, "cpu_spike_pct": 10.0, "mem_spike_pct": 10.0,
+        "error_rate_pct": 0.0, "pod_restarts": 0.0,
+    })
+    assert p2_res["decision"] == "HIGH_RISK"
+    assert p2_res["cscore"] >= 98.0
+    assert "phase2_blast_radius_guardrail" in p2_res["governance_overrides"]
+
+    # Phase 3 non-CPU/mem SLO triggers (pod_restarts >= 2, error_rate_pct > 5.0, max_call_depth > 3, sync_call_count > 4)
+    for override_fields in (
+        {"pod_restarts": 2.0},
+        {"error_rate_pct": 6.0},
+        {"max_call_depth": 4.0},
+        {"sync_call_count": 5.0},
+    ):
+        slo_res = predict_cscore({
+            "commit_freq": 1.0, "co_deploy_rate": 0.0, "api_changes": 0.0, "downstream_count": 0.0,
+            "max_call_depth": 1.0, "sync_call_count": 0.0, "cpu_spike_pct": 15.0, "mem_spike_pct": 20.0,
+            "error_rate_pct": 0.0, "pod_restarts": 0.0, **override_fields,
+        })
+        assert slo_res["decision"] == "HIGH_RISK"
+        assert "phase3_slo_breach_synthesis" in slo_res["governance_overrides"]

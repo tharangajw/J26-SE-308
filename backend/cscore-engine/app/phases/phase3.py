@@ -347,10 +347,6 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
         missing_features.append("max_call_depth")
     if sync_call_count is None:
         missing_features.append("sync_call_count")
-    if prom_agg["cpu_spike_pct"] is None:
-        missing_features.append("cpu_spike_pct")
-    if prom_agg["mem_spike_pct"] is None:
-        missing_features.append("mem_spike_pct")
     if error_rate_pct is None:
         missing_features.append("error_rate_pct")
     if prom_agg["pod_restarts"] is None:
