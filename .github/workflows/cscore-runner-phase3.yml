@@ -62,7 +62,21 @@ jobs:
             {"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--metric-resolution=15s"}
           ]'
           kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
-          kubectl get --raw /apis/metrics.k8s.io/v1beta1/pods >/dev/null
+          kubectl wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=90s || true
+          METRICS_READY=false
+          for i in $(seq 1 10); do
+            if kubectl get --raw /apis/metrics.k8s.io/v1beta1/pods >/dev/null 2>&1; then
+              METRICS_READY=true
+              break
+            fi
+            sleep 3
+          done
+          if [ "${METRICS_READY}" != "true" ]; then
+            kubectl describe apiservice v1beta1.metrics.k8s.io || true
+            kubectl get pods -n kube-system -l k8s-app=metrics-server -o wide || true
+            kubectl logs -n kube-system deployment/metrics-server --tail=50 || true
+            exit 1
+          fi
 
       - name: Fetch External PR Commit Snapshot
         env:
