@@ -103,10 +103,33 @@ def init_db():
             decision TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+
+        -- Phase 3: Pending Dockerfile-less runner-native GitHub Actions jobs
+        CREATE TABLE IF NOT EXISTS phase3_runner_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT UNIQUE NOT NULL,
+            batch_id TEXT,
+            repo_id INTEGER NOT NULL,
+            repo_full_name TEXT NOT NULL,
+            installation_id INTEGER,
+            pr_number INTEGER NOT NULL,
+            head_sha TEXT NOT NULL,
+            base_branch TEXT DEFAULT 'main',
+            service_name TEXT NOT NULL,
+            check_id INTEGER,
+            central_repo TEXT,
+            workflow_file TEXT,
+            workflow_run_id INTEGER,
+            status TEXT DEFAULT 'pending',
+            result_json TEXT,
+            error TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         """
     )
     conn.commit()
-    # Safe migration for existing databases missing is_active or source columns
+    # Safe migration for existing databases missing is_active, source, or runner job columns
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(repos)").fetchall()]
     if "is_active" not in cols:
         conn.execute("ALTER TABLE repos ADD COLUMN is_active INTEGER DEFAULT 1")
@@ -115,6 +138,15 @@ def init_db():
     if "source" not in reg_cols:
         conn.execute("ALTER TABLE service_registry ADD COLUMN source TEXT DEFAULT 'manual'")
         conn.commit()
+    rj_cols = [r["name"] for r in conn.execute("PRAGMA table_info(phase3_runner_jobs)").fetchall()]
+    for col_name, col_def in (
+        ("batch_id", "TEXT"),
+        ("base_branch", "TEXT DEFAULT 'main'"),
+        ("result_json", "TEXT"),
+    ):
+        if col_name not in rj_cols:
+            conn.execute(f"ALTER TABLE phase3_runner_jobs ADD COLUMN {col_name} {col_def}")
+            conn.commit()
     conn.close()
 
 
@@ -373,4 +405,92 @@ def get_runs(repo_id=None, limit=50):
                    ORDER BY f.id DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------- Phase 3 runner-native pending jobs ----------
+def create_runner_job(
+    job_id: str,
+    repo_id: int,
+    repo_full_name: str,
+    installation_id: int | None,
+    pr_number: int,
+    head_sha: str,
+    service_name: str,
+    base_branch: str = "main",
+    batch_id: str | None = None,
+    check_id: int | None = None,
+    central_repo: str = "",
+    workflow_file: str = "",
+    status: str = "pending",
+) -> dict:
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """INSERT INTO phase3_runner_jobs
+               (job_id, batch_id, repo_id, repo_full_name, installation_id, pr_number, head_sha,
+                base_branch, service_name, check_id, central_repo, workflow_file, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                job_id, batch_id, repo_id, repo_full_name, installation_id, pr_number,
+                head_sha, base_branch or "main", service_name, check_id, central_repo, workflow_file, status,
+            ),
+        )
+        row = conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone()
+    return dict(row)
+
+
+def update_runner_job(
+    job_id: str,
+    status: str | None = None,
+    workflow_run_id: int | None = None,
+    check_id: int | None = None,
+    result_json: str | None = None,
+    error: str | None = None,
+):
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """UPDATE phase3_runner_jobs SET
+                 status = COALESCE(?, status),
+                 workflow_run_id = COALESCE(?, workflow_run_id),
+                 check_id = COALESCE(?, check_id),
+                 result_json = COALESCE(?, result_json),
+                 error = COALESCE(?, error),
+                 updated_at = CURRENT_TIMESTAMP
+               WHERE job_id = ?""",
+            (status, workflow_run_id, check_id, result_json, error, job_id),
+        )
+
+
+def get_runner_job(job_id: str) -> dict | None:
+    with _db_session() as conn:
+        row = conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def find_runner_job_by_run_id(workflow_run_id: int) -> dict | None:
+    with _db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM phase3_runner_jobs WHERE workflow_run_id=? ORDER BY id DESC LIMIT 1",
+            (workflow_run_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_runner_jobs_by_batch(batch_id: str) -> list[dict]:
+    with _db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM phase3_runner_jobs WHERE batch_id=? ORDER BY id ASC",
+            (batch_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_stale_runner_jobs(max_age_seconds: int = 900) -> list[dict]:
+    with _db_session() as conn:
+        rows = conn.execute(
+            """SELECT * FROM phase3_runner_jobs
+               WHERE status IN ('pending', 'dispatched')
+                 AND created_at <= datetime('now', ?)""",
+            (f"-{int(max_age_seconds)} seconds",),
+        ).fetchall()
     return [dict(r) for r in rows]

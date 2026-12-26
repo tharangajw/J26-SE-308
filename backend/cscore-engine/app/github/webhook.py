@@ -73,4 +73,13 @@ async def github_webhook(
             run_pipeline, repo, pr["number"], pr["head"]["sha"], pr["base"]["ref"]
         )
 
+    elif x_github_event == "workflow_run" and payload.get("action") == "completed":
+        wf_run = payload.get("workflow_run") or {}
+        run_id = wf_run.get("id")
+        central_repo = (payload.get("repository") or {}).get("full_name", "")
+        if isinstance(run_id, int) and central_repo:
+            from app.phases.runner_phase3 import correlate_workflow_run_completion
+
+            background_tasks.add_task(correlate_workflow_run_completion, central_repo, run_id)
+
     return {"received": True}

@@ -1,0 +1,113 @@
+name: C-Score Runner-Native Phase 3 (Ephemeral KinD)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Backend pending-job correlation ID"
+        required: true
+        type: string
+      external_repo:
+        description: "External repository (owner/repo)"
+        required: true
+        type: string
+      pr_number:
+        description: "Pull Request number"
+        required: true
+        type: string
+      expected_sha:
+        description: "Exact expected PR head commit SHA"
+        required: true
+        type: string
+      service_name:
+        description: "Target microservice folder name"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  runner-native-phase3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout C-Score Runner Harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: cscore-harness
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Paketo Buildpacks CLI (pack)
+        run: |
+          curl -sSL "https://github.com/buildpacks/pack/releases/download/v0.35.1/pack-v0.35.1-linux.tgz" | sudo tar -C /usr/local/bin --no-same-owner -xzv pack
+
+      - name: Create Ephemeral KinD Cluster
+        uses: helm/kind-action@v1.10.0
+        with:
+          version: v0.23.0
+          kubectl_version: v1.30.2
+          cluster_name: cscore-kind-${{ inputs.job_id }}
+
+      - name: Install & Verify Kubernetes Metrics Server (v0.7.2)
+        run: |
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+          kubectl patch deployment metrics-server -n kube-system --type='json' -p='[
+            {"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"},
+            {"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--metric-resolution=15s"}
+          ]'
+          kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
+          kubectl get --raw /apis/metrics.k8s.io/v1beta1/pods >/dev/null
+
+      - name: Fetch External PR Commit Snapshot
+        env:
+          EXTERNAL_READ_TOKEN: ${{ secrets.CSCORE_EXTERNAL_READ_TOKEN }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/target"
+          if [ -n "${EXTERNAL_READ_TOKEN}" ]; then
+            git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${EXTERNAL_READ_TOKEN}" | base64 -w0)" \
+              clone --no-checkout "https://github.com/${{ inputs.external_repo }}.git" "${RUNNER_TEMP}/target"
+            git -C "${RUNNER_TEMP}/target" -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${EXTERNAL_READ_TOKEN}" | base64 -w0)" \
+              fetch --depth 1 origin "${{ inputs.expected_sha }}"
+          else
+            git clone --no-checkout "https://github.com/${{ inputs.external_repo }}.git" "${RUNNER_TEMP}/target"
+            git -C "${RUNNER_TEMP}/target" fetch --depth 1 origin "${{ inputs.expected_sha }}"
+          fi
+          git -C "${RUNNER_TEMP}/target" checkout --detach "${{ inputs.expected_sha }}"
+          ACTUAL_SHA="$(git -C "${RUNNER_TEMP}/target" rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${{ inputs.expected_sha }}" ]; then
+            echo "SHA mismatch: expected=${{ inputs.expected_sha }} actual=${ACTUAL_SHA}"
+            exit 1
+          fi
+
+      - name: Run KinD Phase 3 Collector (Scrubbed Env)
+        run: |
+          python3 cscore-harness/backend/cscore-engine/phase3_sandbox/runner_phase3.py \
+            --job-id "${{ inputs.job_id }}" \
+            --external-repo "${{ inputs.external_repo }}" \
+            --pr-number "${{ inputs.pr_number }}" \
+            --expected-sha "${{ inputs.expected_sha }}" \
+            --workflow-run-id "${{ github.run_id }}" \
+            --service "${{ inputs.service_name }}" \
+            --repo-dir "${RUNNER_TEMP}/target" \
+            --kind-cluster "cscore-kind-${{ inputs.job_id }}" \
+            --output "${RUNNER_TEMP}/evidence.json"
+
+      - name: Upload Phase 3 Evidence Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cscore-phase3-evidence-${{ inputs.job_id }}
+          path: ${{ runner.temp }}/evidence.json
+          retention-days: 1
+
+      - name: Unconditional KinD & Workspace Cleanup
+        if: always()
+        run: |
+          kind delete cluster --name "cscore-kind-${{ inputs.job_id }}" || true
+          rm -rf "${RUNNER_TEMP}/target" "${RUNNER_TEMP}/evidence.json"

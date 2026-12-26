@@ -7,6 +7,7 @@
 - GET /api/phase3/dashboard: Serves live persisted canary runs & runtime telemetry
   for the Phase 3 Runtime Topology & Infrastructure Monitor.
 """
+import hmac
 import json
 from typing import Any, Optional
 
@@ -14,7 +15,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core import db
-from app.core.config import THRESHOLD, compute_advisory_coupling_index
+from app.core.config import RUNNER_CALLBACK_SECRET, THRESHOLD, compute_advisory_coupling_index
 from app.ml.scorer import predict_cscore
 from app.phases.phase3 import map_telemetry_to_phase3_features
 from app.services.live_logs import add_log, get_live_logs
@@ -390,3 +391,49 @@ def get_phase3_dashboard():
         },
         "liveLogs": get_live_logs("phase3"),
     }
+
+
+class RunnerCompletionRequest(BaseModel):
+    job_id: str
+    workflow_run_id: Optional[int] = None
+    evidence: dict[str, Any]
+    complete_github_check: bool = True
+
+
+@router.post("/api/phase3/runner/complete")
+def complete_runner_job_endpoint(
+    payload: RunnerCompletionRequest,
+    x_cscore_api_key: Optional[str] = Header(default=None),
+    x_cscore_runner_secret: Optional[str] = Header(default=None),
+):
+    """Correlate and finalize a pending runner-native Phase 3 job with mandatory auth."""
+    job = db.get_runner_job(payload.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Runner job '{payload.job_id}' not found.")
+    repo = db.get_repo_by_id(job["repo_id"])
+    repo_key = repo.get("api_key") if repo else None
+
+    if not RUNNER_CALLBACK_SECRET and not repo_key:
+        raise HTTPException(status_code=503, detail="Runner callback authentication is not configured (fail-closed).")
+
+    secret_ok = bool(
+        RUNNER_CALLBACK_SECRET
+        and x_cscore_runner_secret
+        and hmac.compare_digest(x_cscore_runner_secret, RUNNER_CALLBACK_SECRET)
+    )
+    api_key_ok = bool(
+        repo_key
+        and x_cscore_api_key
+        and hmac.compare_digest(x_cscore_api_key, repo_key)
+    )
+    if not (secret_ok or api_key_ok):
+        raise HTTPException(status_code=401, detail="Invalid or missing runner callback authentication.")
+
+    from app.phases.runner_phase3 import complete_runner_phase3_job
+
+    return complete_runner_phase3_job(
+        payload.job_id,
+        payload.evidence,
+        workflow_run_id=payload.workflow_run_id,
+        complete_github_check=payload.complete_github_check,
+    )

@@ -4,11 +4,17 @@ import re
 import time
 import traceback
 from typing import Optional
+import uuid
 
 import requests
 
 from app.core import db
-from app.core.config import THRESHOLD
+from app.core.config import (
+    CENTRAL_WORKFLOW_FILE,
+    CENTRAL_WORKFLOW_REPO,
+    RUNNER_PHASE3_ENABLED,
+    THRESHOLD,
+)
 from app.github.checks import (
     build_report,
     complete_check,
@@ -107,6 +113,7 @@ def analyze_service(
     head_sha,
     history_context=None,
     discovery=None,
+    batch_id=None,
 ):
     p1 = get_phase1_features(
         installation_id,
@@ -227,6 +234,47 @@ def analyze_service(
     result["phase3_evidence_source"] = phase3_source
     result["phase3_error"] = phase3_error
     result["docker_container_restart_count"] = canary_meta.get("docker_container_restart_count")
+    result["runner_dispatched"] = False
+
+    if (
+        RUNNER_PHASE3_ENABLED
+        and phase3_source == "static_estimation"
+        and p2["blast_radius"] == 0
+    ):
+        from app.phases.runner_phase3 import dispatch_central_runner_workflow
+
+        job_id = f"p3-{repo['id']}-{pr_number}-{uuid.uuid4().hex[:8]}"
+        db.create_runner_job(
+            job_id=job_id,
+            repo_id=repo["id"],
+            repo_full_name=full_name,
+            installation_id=installation_id,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            service_name=service,
+            base_branch=base_branch,
+            batch_id=batch_id,
+            central_repo=CENTRAL_WORKFLOW_REPO,
+            workflow_file=CENTRAL_WORKFLOW_FILE,
+            status="pending",
+        )
+        ok_disp, disp_err = dispatch_central_runner_workflow(
+            installation_id=installation_id,
+            job_id=job_id,
+            external_repo=full_name,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            service_name=service,
+        )
+        if ok_disp:
+            db.update_runner_job(job_id, status="dispatched")
+            result["runner_dispatched"] = True
+            result["runner_job_id"] = job_id
+            result["phase3_status"] = "pending_runner"
+            add_log("phase3", f"[phase3] {service}: dispatched runner-native job={job_id}", level="info")
+            return result, p1, p2
+        db.update_runner_job(job_id, status="failed", error=disp_err)
+        result["phase3_error"] = disp_err
 
     if canary_meta and canary_meta.get("features") is not None:
         db.save_canary_run(
@@ -364,13 +412,15 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
         )
 
         # Analyse each changed service, report the riskiest one
+        batch_id = f"batch-{repo['id']}-{pr_number}-{uuid.uuid4().hex[:8]}"
         analysed = []
         for service in services:
             result, p1, p2 = analyze_service(
                 repo, full_name, inst, pr_number, service, base_branch, head_sha,
-                history_context=history_context, discovery=discovery,
+                history_context=history_context, discovery=discovery, batch_id=batch_id,
             )
-            db.save_run(repo["id"], pr_number, head_sha, service, result)
+            if not result.get("runner_dispatched"):
+                db.save_run(repo["id"], pr_number, head_sha, service, result)
             analysed.append((service, result, p1, p2))
             verdict_msg = f"[pipeline] {service}: C-Score={result['cscore']} -> {result['decision']}"
             print(verdict_msg)
@@ -385,7 +435,16 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
             score_val = r["cscore"] if r["cscore"] is not None else -1.0
             return (tier, score_val)
 
+        dispatched_jobs = [r["runner_job_id"] for _, r, _, _ in analysed if r.get("runner_dispatched") and r.get("runner_job_id")]
+        if dispatched_jobs:
+            for jid in dispatched_jobs:
+                if check_id is not None:
+                    db.update_runner_job(jid, check_id=check_id)
+            github_status = "pending"
+            return
+
         service, result, p1, p2 = max(analysed, key=_service_priority)
+
         report = build_report(service, result, p1, p2)
         set_result(service, result["cscore"], result["threshold"], result["decision"], p1, p2)
 

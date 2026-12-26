@@ -49,6 +49,14 @@ CORS_ORIGINS = [
     if o.strip()
 ]
 
+# Dockerfile-less runner-native Phase 3 (central GitHub Actions workflow + ephemeral KinD)
+RUNNER_PHASE3_ENABLED = os.environ.get("CSCORE_RUNNER_PHASE3_ENABLED", "").lower() == "true"
+CENTRAL_WORKFLOW_REPO = os.environ.get("CSCORE_CENTRAL_WORKFLOW_REPO", "")
+CENTRAL_WORKFLOW_FILE = os.environ.get("CSCORE_CENTRAL_WORKFLOW_FILE", "cscore-runner-phase3.yml")
+CENTRAL_WORKFLOW_REF = os.environ.get("CSCORE_CENTRAL_WORKFLOW_REF", "main")
+RUNNER_CALLBACK_SECRET = os.environ.get("CSCORE_RUNNER_CALLBACK_SECRET", "")
+RUNNER_JOB_TIMEOUT_SECONDS = int(os.environ.get("CSCORE_RUNNER_JOB_TIMEOUT_SECONDS", 900))
+
 # EXACT 10 raw features persisted in feature_runs & accepted by /score.
 # Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they govern Phase 3 SLO checks.
 FEATURE_NAMES = [

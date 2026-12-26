@@ -1,0 +1,799 @@
+"""Dockerfile-less Phase 3 Runner Using Ephemeral KinD Kubernetes & Paketo Buildpacks.
+
+Executes on an ephemeral GitHub-hosted Ubuntu Actions runner (Python 3.12 stdlib only):
+  1. Verifies exact checked-out commit SHA against expected PR head SHA.
+  2. Detects technology & port from repository files (no Dockerfile generation).
+  3. Builds container image via Cloud Native Buildpacks (Paketo) with OTel enabled.
+  4. Loads image into an ephemeral KinD Kubernetes cluster and deploys controlled
+     non-privileged manifests alongside an OTel Collector (http/protobuf).
+  5. Probes HTTP endpoints, samples time-series CPU/memory, collects actual Kubernetes
+     containerStatuses[].restartCount, and extracts real OTLP spans.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Optional
+
+SCHEMA_VERSION = "1.0"
+ADAPTER_VERSION = "2.0.0"
+PAKETO_BUILDER = "paketobuildpacks/builder-jammy-base"
+OTEL_COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.98.0"
+
+_SECRET_ENV_PREFIXES = ("GITHUB_", "ACTIONS_", "RUNNER_", "CSCORE_CENTRAL_", "AWS_", "AZURE_")
+_SECRET_ENV_EXACT = {"GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN", "PYPI_TOKEN", "NUGET_API_KEY"}
+
+
+@dataclass(frozen=True)
+class TechAdapter:
+    name: str
+    port: int
+    health_paths: tuple[str, ...]
+    buildpack_env: dict[str, str]
+    otel_supported: bool = True
+    otel_unsupported_reason: Optional[str] = None
+
+
+def _scrubbed_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Return a clean environment without GitHub/CI secrets for untrusted PR builds."""
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _SECRET_ENV_EXACT or any(k.startswith(p) for p in _SECRET_ENV_PREFIXES):
+            continue
+        clean[k] = v
+    if extra:
+        clean.update(extra)
+    return clean
+
+
+def detect_service_port(service_dir: Path, default_port: int = 8080) -> int:
+    """Detect configured listening port from repo files without blindly assuming 8080."""
+    for cfg_name in ("application.properties", "application.yml", "application.yaml"):
+        for p in service_dir.rglob(cfg_name):
+            if "target" in p.parts or "build" in p.parts:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"(?:server\.port\s*[:=]\s*|port:\s*)(\d{2,5})", txt)
+            if m:
+                return int(m.group(1))
+    launch = service_dir / "Properties" / "launchSettings.json"
+    if launch.is_file():
+        m = re.search(r"http://[^:]+:(\d{2,5})", launch.read_text(encoding="utf-8", errors="ignore"))
+        if m:
+            return int(m.group(1))
+    return default_port
+
+
+def detect_technology(service_dir: Path, service_name: str = "", workspace_root: Optional[Path] = None) -> Optional[TechAdapter]:
+    """Detect technology and Paketo build configuration; return None if unsupported/ambiguous."""
+    if not service_dir.is_dir():
+        return None
+    port = detect_service_port(service_dir)
+
+    # 1. Java: Maven or Gradle
+    if (service_dir / "pom.xml").is_file():
+        bp_env = {"BP_JVM_VERSION": "17", "BP_OPENTELEMETRY_ENABLED": "true"}
+        if workspace_root and (workspace_root / "pom.xml").is_file() and workspace_root != service_dir:
+            bp_env["BP_MAVEN_BUILT_MODULE"] = service_name or service_dir.name
+        return TechAdapter(
+            name="java-maven",
+            port=port,
+            health_paths=("/actuator/health", "/health", "/"),
+            buildpack_env=bp_env,
+        )
+
+    if (service_dir / "build.gradle").is_file() or (service_dir / "build.gradle.kts").is_file():
+        return TechAdapter(
+            name="java-gradle",
+            port=port,
+            health_paths=("/actuator/health", "/health", "/"),
+            buildpack_env={"BP_JVM_VERSION": "17", "BP_OPENTELEMETRY_ENABLED": "true"},
+        )
+
+    # 2. Node.js: npm / pnpm (require explicit start script or index.js/server.js)
+    pkg_json = service_dir / "package.json"
+    if pkg_json.is_file():
+        pkg_text = pkg_json.read_text(encoding="utf-8", errors="ignore")
+        try:
+            pkg = json.loads(pkg_text)
+        except json.JSONDecodeError:
+            pkg = {}
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        if "start" not in scripts and not (service_dir / "index.js").is_file() and not (service_dir / "server.js").is_file():
+            return None
+        is_pnpm = (service_dir / "pnpm-lock.yaml").is_file()
+        has_otel_dep = "@opentelemetry/" in pkg_text
+        start_script = str(scripts.get("start") or "")
+        procfile_txt = (service_dir / "Procfile").read_text(encoding="utf-8", errors="ignore") if (service_dir / "Procfile").is_file() else ""
+        js_txt = "\n".join(
+            p.read_text(encoding="utf-8", errors="ignore")
+            for p in list(service_dir.glob("*.js"))[:10] + list(service_dir.glob("*.mjs"))[:10]
+        )
+        otel_init = (
+            ("--require" in start_script and "@opentelemetry/" in start_script)
+            or ("--import" in start_script and "@opentelemetry/" in start_script)
+            or ("@opentelemetry/" in procfile_txt)
+            or ("NodeSDK" in js_txt or "registerInstrumentations" in js_txt)
+        )
+        otel_ok = has_otel_dep and otel_init
+        reason = None if otel_ok else ("node_otel_sdk_not_initialized" if has_otel_dep else "unsupported_node_auto_instrumentation_without_otel_deps")
+        return TechAdapter(
+            name="node-pnpm" if is_pnpm else "node-npm",
+            port=port,
+            health_paths=("/health", "/healthz", "/"),
+            buildpack_env={},
+            otel_supported=otel_ok,
+            otel_unsupported_reason=reason,
+        )
+
+    # 3. Python: pip / Poetry (require unambiguous entrypoint)
+    pyproject = service_dir / "pyproject.toml"
+    req_txt = service_dir / "requirements.txt"
+    if pyproject.is_file() or req_txt.is_file():
+        has_entry = any(
+            (service_dir / f).is_file()
+            for f in ("Procfile", "main.py", "app.py", "app/main.py")
+        )
+        if not has_entry:
+            return None
+        py_text = (pyproject.read_text(encoding="utf-8", errors="ignore") if pyproject.is_file() else "") + "\n" + (req_txt.read_text(encoding="utf-8", errors="ignore") if req_txt.is_file() else "")
+        is_poetry = "[tool.poetry]" in py_text
+        has_otel_dep = "opentelemetry-" in py_text.lower()
+        procfile_txt = (service_dir / "Procfile").read_text(encoding="utf-8", errors="ignore") if (service_dir / "Procfile").is_file() else ""
+        py_src = "\n".join(
+            p.read_text(encoding="utf-8", errors="ignore")
+            for p in list(service_dir.glob("*.py"))[:10] + list((service_dir / "app").glob("*.py"))[:10]
+        )
+        otel_init = (
+            "opentelemetry-instrument" in procfile_txt
+            or "set_tracer_provider" in py_src
+            or "FastAPIInstrumentor" in py_src
+            or "FlaskInstrumentor" in py_src
+        )
+        otel_ok = has_otel_dep and otel_init
+        reason = None if otel_ok else ("python_otel_dependency_not_initialized" if has_otel_dep else "unsupported_python_auto_instrumentation_without_otel_deps")
+        return TechAdapter(
+            name="python-poetry" if is_poetry else "python-pip",
+            port=port,
+            health_paths=("/health", "/healthz", "/"),
+            buildpack_env={},
+            otel_supported=otel_ok,
+            otel_unsupported_reason=reason,
+        )
+
+    # 4. .NET
+    csproj_files = list(service_dir.glob("*.csproj"))
+    if csproj_files or list(service_dir.glob("*.sln")):
+        csproj_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in csproj_files)
+        has_otel_dep = "opentelemetry" in csproj_text.lower()
+        cs_src = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in list(service_dir.glob("*.cs"))[:10])
+        otel_init = "AddOpenTelemetry" in cs_src or "WithTracing" in cs_src
+        otel_ok = has_otel_dep and otel_init
+        reason = None if otel_ok else ("dotnet_otel_package_not_initialized" if has_otel_dep else "unsupported_dotnet_auto_instrumentation_without_otel_deps")
+        return TechAdapter(
+            name="dotnet",
+            port=port,
+            health_paths=("/health", "/healthz", "/"),
+            buildpack_env={},
+            otel_supported=otel_ok,
+            otel_unsupported_reason=reason,
+        )
+
+    # 5. Go Modules (explicitly check if OTel SDK & tracer provider initialization exist)
+    go_mod = service_dir / "go.mod"
+    if go_mod.is_file():
+        has_entry = (service_dir / "main.go").is_file() or (service_dir / "cmd").is_dir()
+        if not has_entry:
+            return None
+        go_mod_text = go_mod.read_text(encoding="utf-8", errors="ignore")
+        has_otel_dep = "go.opentelemetry.io/otel" in go_mod_text
+        go_src = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in list(service_dir.rglob("*.go"))[:20])
+        otel_init = "SetTracerProvider" in go_src or "NewTracerProvider" in go_src
+        otel_ok = has_otel_dep and otel_init
+        reason = None if otel_ok else ("go_otel_dependency_without_tracer_provider" if has_otel_dep else "unsupported_go_runtime_instrumentation")
+        return TechAdapter(
+            name="go-modules",
+            port=port,
+            health_paths=("/health", "/healthz", "/"),
+            buildpack_env={},
+            otel_supported=otel_ok,
+            otel_unsupported_reason=reason,
+        )
+
+    return None
+
+
+def verify_checked_out_sha(repo_dir: Path, expected_sha: str, actual_sha_override: Optional[str] = None) -> tuple[bool, str]:
+    """Verify actual checked-out commit SHA matches expected PR head SHA."""
+    if actual_sha_override:
+        actual = actual_sha_override.strip()
+    else:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        actual = (res.stdout or "").strip() if res.returncode == 0 else ""
+    return bool(actual and expected_sha and actual.lower() == expected_sha.strip().lower()), actual
+
+
+def build_paketo_image(
+    service_dir: Path,
+    image_tag: str,
+    adapter: TechAdapter,
+    workspace_root: Optional[Path] = None,
+    timeout_s: float = 420.0,
+) -> tuple[bool, Optional[str]]:
+    """Build OCI image without a Dockerfile using Cloud Native Buildpacks (Paketo)."""
+    if not shutil.which("pack"):
+        return False, "pack CLI is not installed on runner"
+    build_path = workspace_root if (adapter.name == "java-maven" and "BP_MAVEN_BUILT_MODULE" in adapter.buildpack_env and workspace_root) else service_dir
+    cmd = ["pack", "build", image_tag, "--path", str(build_path), "--builder", PAKETO_BUILDER]
+    for k, v in adapter.buildpack_env.items():
+        cmd.extend(["--env", f"{k}={v}"])
+    try:
+        res = subprocess.run(
+            cmd, env=_scrubbed_env(), capture_output=True, text=True, timeout=timeout_s, check=False,
+        )
+        if res.returncode != 0:
+            return False, f"pack build failed (exit {res.returncode}): {(res.stderr or res.stdout)[:240]}"
+        return True, None
+    except subprocess.TimeoutExpired:
+        return False, "pack_build_timeout"
+
+
+def collect_kubernetes_pod_restarts(service_name: str, namespace: Optional[str] = None) -> tuple[Optional[int], str, Optional[str]]:
+    """Collect real Kubernetes containerStatuses[].restartCount after observation window."""
+    ns = namespace or os.environ.get("CSCORE_K8S_NAMESPACE")
+    if not ns or not shutil.which("kubectl"):
+        return None, "unavailable_non_kubernetes_runner", None
+    try:
+        res = subprocess.run(
+            ["kubectl", "get", "pods", "-n", ns, "-o", "json"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None, "kubernetes_query_failed", None
+        data = json.loads(res.stdout)
+        restarts = 0
+        matched = False
+        for item in data.get("items", []):
+            pod_name = (item.get("metadata") or {}).get("name", "")
+            labels = (item.get("metadata") or {}).get("labels") or {}
+            if service_name in pod_name or labels.get("app") == service_name:
+                matched = True
+                for cs in (item.get("status") or {}).get("containerStatuses", []):
+                    restarts += int(cs.get("restartCount", 0))
+        if not matched:
+            return None, "kubernetes_pod_not_found", None
+        return restarts, "kubernetes_api", datetime.now(timezone.utc).isoformat()
+    except Exception:
+        return None, "kubernetes_query_error", None
+
+
+def _parse_k8s_cpu_millicores(raw: str) -> Optional[float]:
+    s = (raw or "").strip()
+    if s.endswith("n") and s[:-1].isdigit():
+        return int(s[:-1]) / 1_000_000.0
+    if s.endswith("u") and s[:-1].isdigit():
+        return int(s[:-1]) / 1_000.0
+    if s.endswith("m") and s[:-1].isdigit():
+        return float(int(s[:-1]))
+    return float(s) * 1000.0 if s.isdigit() else None
+
+
+def _parse_k8s_mem_mi(raw: str) -> Optional[float]:
+    s = (raw or "").strip()
+    if s.endswith("Ki") and s[:-2].isdigit():
+        return int(s[:-2]) / 1024.0
+    if s.endswith("Mi") and s[:-2].isdigit():
+        return float(int(s[:-2]))
+    if s.endswith("Gi") and s[:-2].isdigit():
+        return float(int(s[:-2])) * 1024.0
+    return (int(s) / (1024.0 * 1024.0)) if s.isdigit() else None
+
+
+def sample_k8s_pod_metrics(
+    namespace: str,
+    service_name: str,
+    cpu_limit_m: float = 500.0,
+    mem_limit_mi: float = 512.0,
+    min_distinct_timestamps: int = 2,
+    observation_timeout_s: float = 40.0,
+    poll_interval_s: float = 5.0,
+) -> tuple[Optional[float], Optional[float], str]:
+    """Poll Metrics Server PodMetrics API until >= min_distinct_timestamps fresh samples arrive."""
+    if not shutil.which("kubectl"):
+        return None, None, "kubectl_unavailable"
+    seen_timestamps: set[str] = set()
+    cpu_peaks: list[float] = []
+    mem_peaks: list[float] = []
+    deadline = time.monotonic() + observation_timeout_s
+
+    while time.monotonic() < deadline:
+        res = subprocess.run(
+            ["kubectl", "get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{namespace}/pods"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                data = json.loads(res.stdout)
+                for item in data.get("items", []):
+                    pod_name = (item.get("metadata") or {}).get("name", "")
+                    ts = item.get("timestamp")
+                    if service_name not in pod_name or not ts or ts in seen_timestamps:
+                        continue
+                    total_cpu_m = 0.0
+                    total_mem_mi = 0.0
+                    got_c = False
+                    for c in item.get("containers", []):
+                        usage = c.get("usage") or {}
+                        cm = _parse_k8s_cpu_millicores(usage.get("cpu", ""))
+                        mm = _parse_k8s_mem_mi(usage.get("memory", ""))
+                        if cm is not None:
+                            total_cpu_m += cm
+                            got_c = True
+                        if mm is not None:
+                            total_mem_mi += mm
+                            got_c = True
+                    if got_c:
+                        seen_timestamps.add(ts)
+                        cpu_peaks.append(round((total_cpu_m / cpu_limit_m) * 100.0, 2))
+                        mem_peaks.append(round((total_mem_mi / mem_limit_mi) * 100.0, 2))
+            except json.JSONDecodeError:
+                pass
+        if len(seen_timestamps) >= min_distinct_timestamps:
+            break
+        time.sleep(poll_interval_s)
+
+    if len(seen_timestamps) < min_distinct_timestamps:
+        return None, None, "insufficient_fresh_metrics_timestamps"
+    return max(cpu_peaks), max(mem_peaks), "k8s_metrics_api_time_series_max"
+
+
+def sample_process_tree_cpu_mem(
+    root_pid: int, samples: int = 3, interval_s: float = 0.5
+) -> tuple[Optional[float], Optional[float], str]:
+    """Time-series sample CPU% and RSS memory% across root_pid and all descendant processes."""
+    if not shutil.which("ps"):
+        return None, None, "ps_unavailable"
+    cpu_series: list[float] = []
+    mem_series: list[float] = []
+    for i in range(max(1, samples)):
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,%cpu=,%mem="],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            rows: list[tuple[int, int, float, float]] = []
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    try:
+                        rows.append((int(parts[0]), int(parts[1]), float(parts[2]), float(parts[3])))
+                    except ValueError:
+                        continue
+            tree_pids = {root_pid}
+            changed = True
+            while changed:
+                changed = False
+                for pid, ppid, _, _ in rows:
+                    if ppid in tree_pids and pid not in tree_pids:
+                        tree_pids.add(pid)
+                        changed = True
+            matched = [r for r in rows if r[0] in tree_pids]
+            if matched:
+                cpu_series.append(round(sum(r[2] for r in matched), 2))
+                mem_series.append(round(sum(r[3] for r in matched), 2))
+        if i + 1 < samples:
+            time.sleep(interval_s)
+    if not cpu_series and not mem_series:
+        return None, None, "process_not_found"
+    return (
+        max(cpu_series) if cpu_series else None,
+        max(mem_series) if mem_series else None,
+        "process_tree_time_series_max",
+    )
+
+
+def _parse_otel_file_export(raw_jsonl: str) -> list[dict]:
+    """Parse newline-delimited OTLP JSON export lines into resourceSpans."""
+    resource_spans: list[dict] = []
+    for line in (raw_jsonl or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and isinstance(obj.get("resourceSpans"), list):
+                resource_spans.extend(obj["resourceSpans"])
+        except json.JSONDecodeError:
+            continue
+    return resource_spans
+
+
+def _build_controlled_k8s_manifests(
+    namespace: str, service_name: str, image_tag: str, port: int
+) -> str:
+    """Generate hardened, non-privileged Kubernetes manifests controlled by C-Score."""
+    return f"""apiVersion: v1
+kind: Namespace
+metadata:
+  name: {namespace}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-conf
+  namespace: {namespace}
+data:
+  otel-config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: {{endpoint: 0.0.0.0:4317}}
+          http: {{endpoint: 0.0.0.0:4318}}
+    exporters:
+      file:
+        path: /tmp/otel-traces.json
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          exporters: [file]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: {namespace}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      containers:
+        - name: otel-collector
+          image: {OTEL_COLLECTOR_IMAGE}
+          args: ["--config=/conf/otel-config.yaml"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - containerPort: 4317
+            - containerPort: 4318
+          volumeMounts:
+            - name: conf
+              mountPath: /conf
+      volumes:
+        - name: conf
+          configMap:
+            name: otel-collector-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: {namespace}
+spec:
+  selector:
+    app: otel-collector
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {service_name}
+  namespace: {namespace}
+  labels:
+    app: {service_name}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {service_name}
+  template:
+    metadata:
+      labels:
+        app: {service_name}
+    spec:
+      containers:
+        - name: {service_name}
+          image: {image_tag}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          env:
+            - name: PORT
+              value: "{port}"
+            - name: SERVER_PORT
+              value: "{port}"
+            - name: ASPNETCORE_URLS
+              value: "http://0.0.0.0:{port}"
+            - name: OTEL_SERVICE_NAME
+              value: "{service_name}"
+            - name: OTEL_JAVAAGENT_ENABLED
+              value: "true"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: "http/protobuf"
+            - name: OTEL_TRACES_EXPORTER
+              value: "otlp"
+            - name: OTEL_METRICS_EXPORTER
+              value: "none"
+            - name: OTEL_BSP_SCHEDULE_DELAY
+              value: "500"
+          ports:
+            - containerPort: {port}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {service_name}
+  namespace: {namespace}
+spec:
+  selector:
+    app: {service_name}
+  ports:
+    - port: {port}
+      targetPort: {port}
+"""
+
+
+def run_runner_phase3(
+    *,
+    job_id: str,
+    external_repo: str,
+    pr_number: int,
+    expected_sha: str,
+    workflow_run_id: int,
+    service_name: str,
+    repo_dir: Path,
+    actual_sha: Optional[str] = None,
+    kind_cluster: Optional[str] = None,
+    build_timeout_s: float = 420.0,
+    startup_timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Execute Dockerfile-less Phase 3 using Paketo Buildpacks + ephemeral KinD Kubernetes."""
+    started_at = datetime.now(timezone.utc).isoformat()
+    sha_ok, resolved_sha = verify_checked_out_sha(repo_dir, expected_sha, actual_sha_override=actual_sha)
+    service_dir = repo_dir / service_name if (repo_dir / service_name).is_dir() else repo_dir
+    ns = f"cscore-p3-{re.sub(r'[^a-z0-9-]', '-', job_id.lower())[:40]}"
+
+    evidence: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "job_id": job_id,
+        "external_repo": external_repo,
+        "pr_number": pr_number,
+        "expected_sha": expected_sha,
+        "actual_sha": resolved_sha,
+        "sha_verified": sha_ok,
+        "workflow_run_id": workflow_run_id,
+        "service_name": service_name,
+        "technology": None,
+        "adapter_version": ADAPTER_VERSION,
+        "build_strategy": "paketo_buildpacks",
+        "execution_environment": "ephemeral_kind_kubernetes",
+        "build_status": "not_run",
+        "runtime_status": "not_run",
+        "telemetry": {
+            "resourceSpans": [],
+            "spans": [],
+            "http_probes": {
+                "tested": 0,
+                "http_5xx_count": 0,
+                "http_4xx_count": 0,
+                "probe_error_rate_pct": None,
+                "scope": "probe_derived",
+            },
+            "cpu_spike_pct": None,
+            "mem_spike_pct": None,
+            "sampling_method": None,
+        },
+        "missing_dependencies": [],
+        "kubernetes_available": False,
+        "pod_restarts": None,
+        "pod_restarts_source": "unavailable",
+        "pod_restarts_collected_at": None,
+        "field_completeness": {},
+        "missing_evidence_reasons": [],
+        "timestamps": {"started_at": started_at, "completed_at": None},
+    }
+
+    def _finalize(ev: dict[str, Any]) -> dict[str, Any]:
+        reasons = list(ev["missing_evidence_reasons"])
+        tel = ev["telemetry"]
+        has_spans = bool(tel["resourceSpans"] or tel["spans"])
+        if not has_spans and "otel_spans" not in reasons:
+            reasons.append("otel_spans")
+        if tel["cpu_spike_pct"] is None and "cpu_spike_pct" not in reasons:
+            reasons.append("cpu_spike_pct")
+        if tel["mem_spike_pct"] is None and "mem_spike_pct" not in reasons:
+            reasons.append("mem_spike_pct")
+        if tel["http_probes"]["probe_error_rate_pct"] is None and "error_rate_pct" not in reasons:
+            reasons.append("error_rate_pct")
+        if ev["pod_restarts"] is None and "pod_restarts" not in reasons:
+            reasons.append("pod_restarts")
+        ev["missing_evidence_reasons"] = reasons
+        ev["field_completeness"] = {
+            "otel_spans": has_spans,
+            "cpu_spike_pct": tel["cpu_spike_pct"] is not None,
+            "mem_spike_pct": tel["mem_spike_pct"] is not None,
+            "error_rate_pct": tel["http_probes"]["probe_error_rate_pct"] is not None,
+            "pod_restarts": ev["pod_restarts"] is not None,
+        }
+        ev["timestamps"]["completed_at"] = datetime.now(timezone.utc).isoformat()
+        return ev
+
+    if not sha_ok:
+        evidence["build_status"] = "sha_mismatch"
+        evidence["runtime_status"] = "aborted"
+        evidence["missing_evidence_reasons"].append(f"sha_mismatch: expected={expected_sha} actual={resolved_sha}")
+        return _finalize(evidence)
+
+    adapter = detect_technology(service_dir, service_name=service_name, workspace_root=repo_dir)
+    if adapter is None:
+        evidence["build_status"] = "unsupported_technology"
+        evidence["runtime_status"] = "not_run"
+        evidence["missing_evidence_reasons"].append("unsupported_technology")
+        return _finalize(evidence)
+
+    evidence["technology"] = adapter.name
+    if not adapter.otel_supported and adapter.otel_unsupported_reason:
+        evidence["missing_evidence_reasons"].append(adapter.otel_unsupported_reason)
+
+    image_tag = f"cscore-p3-{re.sub(r'[^a-z0-9-]', '-', service_name.lower())}:{job_id[:16]}"
+    built_ok, build_err = build_paketo_image(service_dir, image_tag, adapter, workspace_root=repo_dir, timeout_s=build_timeout_s)
+    if not built_ok:
+        evidence["build_status"] = "build_failed"
+        evidence["missing_evidence_reasons"].append(build_err or "build_failed")
+        return _finalize(evidence)
+    evidence["build_status"] = "succeeded"
+
+    if not shutil.which("kubectl"):
+        evidence["runtime_status"] = "kubernetes_unavailable"
+        evidence["missing_evidence_reasons"].append("kubectl_unavailable")
+        return _finalize(evidence)
+
+    cluster_name = kind_cluster or f"cscore-kind-{job_id}"
+    if shutil.which("kind"):
+        subprocess.run(["kind", "load", "docker-image", image_tag, "--name", cluster_name], capture_output=True, text=True, timeout=120, check=False)
+
+    manifest_path = Path(tempfile.gettempdir()) / f"{ns}.yaml"
+    try:
+        manifest_path.write_text(_build_controlled_k8s_manifests(ns, service_name, image_tag, adapter.port), encoding="utf-8")
+        subprocess.run(["kubectl", "apply", "-f", str(manifest_path)], capture_output=True, text=True, timeout=30, check=True)
+        subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", "deployment/otel-collector", "--timeout=60s"], capture_output=True, text=True, timeout=70, check=False)
+        wait_app = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", f"deployment/{service_name}", f"--timeout={int(startup_timeout_s)}s"], capture_output=True, text=True, timeout=int(startup_timeout_s) + 15, check=False)
+
+        if wait_app.returncode != 0:
+            evidence["runtime_status"] = "startup_timeout"
+            logs = subprocess.run(["kubectl", "logs", "-n", ns, f"deployment/{service_name}", "--tail=40"], capture_output=True, text=True, timeout=10, check=False).stdout or ""
+            for marker in ("Connection refused", "ECONNREFUSED", "UnknownHostException", "CrashLoopBackOff"):
+                if marker.lower() in logs.lower():
+                    evidence["missing_dependencies"].append(marker)
+            evidence["missing_evidence_reasons"].append("kubernetes_deployment_not_ready")
+            pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(service_name, namespace=ns)
+            evidence["kubernetes_available"] = pod_r is not None
+            evidence["pod_restarts"] = pod_r
+            evidence["pod_restarts_source"] = pod_src
+            evidence["pod_restarts_collected_at"] = pod_ts
+            return _finalize(evidence)
+
+        evidence["runtime_status"] = "running"
+        probe_urls = " ".join(f"http://{service_name}:{adapter.port}{p}" for p in adapter.health_paths)
+        probe_res = subprocess.run(
+            [
+                "kubectl", "run", "cscore-probe", "-n", ns, "--rm", "-i", "--restart=Never",
+                "--image=curlimages/curl:8.7.1", "--", "sh", "-c",
+                f"for u in {probe_urls}; do curl -s -o /dev/null -w '%{{http_code}}\\n' --max-time 3 \"$u\" || echo 000; done",
+            ],
+            capture_output=True, text=True, timeout=45, check=False,
+        )
+        tested = err_5xx = err_4xx = 0
+        for line in (probe_res.stdout or "").splitlines():
+            s = line.strip()
+            if s.isdigit():
+                code = int(s)
+                if code > 0:
+                    tested += 1
+                if code >= 500 or code == 0:
+                    err_5xx += 1
+                elif 400 <= code < 500:
+                    err_4xx += 1
+
+        cpu_pct, mem_pct, samp_method = sample_k8s_pod_metrics(ns, service_name)
+        evidence["telemetry"]["cpu_spike_pct"] = cpu_pct
+        evidence["telemetry"]["mem_spike_pct"] = mem_pct
+        evidence["telemetry"]["sampling_method"] = samp_method
+        evidence["telemetry"]["http_probes"] = {
+            "tested": tested,
+            "http_5xx_count": err_5xx,
+            "http_4xx_count": err_4xx,
+            "probe_error_rate_pct": round((err_5xx / tested) * 100.0, 2) if tested > 0 else None,
+            "scope": "probe_derived",
+        }
+
+        pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(service_name, namespace=ns)
+        evidence["kubernetes_available"] = pod_r is not None
+        evidence["pod_restarts"] = pod_r
+        evidence["pod_restarts_source"] = pod_src
+        evidence["pod_restarts_collected_at"] = pod_ts
+
+        time.sleep(1.5)
+        raw_traces = subprocess.run(
+            ["kubectl", "exec", "-n", ns, "deployment/otel-collector", "--", "cat", "/tmp/otel-traces.json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        ).stdout or ""
+        evidence["telemetry"]["resourceSpans"] = _parse_otel_file_export(raw_traces)
+        return _finalize(evidence)
+    finally:
+        subprocess.run(["kubectl", "delete", "namespace", ns, "--ignore-not-found=true", "--wait=false"], capture_output=True, check=False)
+        if manifest_path.exists():
+            manifest_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="C-Score Dockerfile-Less KinD Phase 3 Collector")
+    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--external-repo", required=True)
+    parser.add_argument("--pr-number", required=True, type=int)
+    parser.add_argument("--expected-sha", required=True)
+    parser.add_argument("--workflow-run-id", required=True, type=int)
+    parser.add_argument("--service", required=True)
+    parser.add_argument("--repo-dir", required=True)
+    parser.add_argument("--kind-cluster", default="")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+
+    result = run_runner_phase3(
+        job_id=args.job_id,
+        external_repo=args.external_repo,
+        pr_number=args.pr_number,
+        expected_sha=args.expected_sha,
+        workflow_run_id=args.workflow_run_id,
+        service_name=args.service,
+        repo_dir=Path(args.repo_dir),
+        kind_cluster=args.kind_cluster or None,
+    )
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
