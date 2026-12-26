@@ -28,6 +28,7 @@ import {
   EditorialSparkle,
   ShellBackdropArc
 } from '../components/performace/PerformanceEditorialAccents';
+import { ScoreCalculationTree } from '../components/performace/ScoreCalculationTree';
 import { TelemetryService } from '../services/telemetry';
 
 // 15% Performance rubric weights normalized to 1.0 (sum = 15%):
@@ -683,8 +684,11 @@ export const PerformanceCalculationPage: React.FC = () => {
       </section>
       )}
 
+      {/* Interactive Score Calculation Tree (Click Branches to Expand Components) */}
+      <ScoreCalculationTree />
+
       {/* Phase 1: Master 5-Component Formula & Complete OP Assessment Structure (35%) */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-master" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] pb-5">
           <div className="space-y-1.5">
             <div className="flex items-center gap-3">
@@ -798,7 +802,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 2: Sub-Engine 1 — Latency Drift */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-drift" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -841,7 +845,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 3: Sub-Engine 2 — Call-Tree Fan-Out */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-fanout" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-[#FB923C]/15 border border-[#FB923C]/35 text-[#FB923C] flex items-center justify-center text-xs font-bold font-mono">
@@ -883,7 +887,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 4: Sub-Engine 3 — Throughput Efficiency (NEW) */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-throughput" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -927,7 +931,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 5: Sub-Engine 4 — Resource Efficiency (NEW) */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-resource" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-violet-500/15 border border-violet-500/35 text-violet-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -971,7 +975,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 6: Sub-Engine 5 — Isolation Forest ML */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-anomaly" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-[#F5C451]/15 border border-[#F5C451]/35 text-[#F5C451] flex items-center justify-center text-xs font-bold font-mono">
@@ -1012,7 +1016,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 7: Scalability Dimension (S-Score · 20% OP) & Combined 35% Rollup */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-scalability" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 flex items-center justify-center text-xs font-bold font-mono">

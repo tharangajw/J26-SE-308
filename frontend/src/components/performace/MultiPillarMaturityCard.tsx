@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Layers,
   Zap,
@@ -9,6 +9,10 @@ import {
 } from 'lucide-react';
 import { EditorialSparkle, ShellBackdropArc } from './PerformanceEditorialAccents';
 
+/**
+ * Cross-pillar enterprise maturity summary card combining live Performance (35%),
+ * Resilience (25%), Observability (25%), and CI/CD (15%) scores from /composite/multi-pillar.
+ */
 interface MultiPillarData {
   evaluationId: string;
   timestamp: string;
@@ -32,25 +36,15 @@ export const MultiPillarMaturityCard: React.FC<MultiPillarMaturityCardProps> = (
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
-  const fetchMultiPillar = async () => {
+  // Pulls weighted 4-pillar maturity scores from the Python performance engine proxy
+  const fetchMultiPillar = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const urls = [
+      const res = await fetch(
         `/api/anomaly/composite/multi-pillar?service_id=${encodeURIComponent(serviceId)}`
-      ];
-      let payload: MultiPillarData | null = null;
-      for (const url of urls) {
-        try {
-          const res = await fetch(url);
-          if (res.ok) {
-            payload = await res.json();
-            break;
-          }
-        } catch {
-          // fallback url
-        }
-      }
-      if (payload) {
+      );
+      if (res.ok) {
+        const payload: MultiPillarData = await res.json();
         setData(payload);
       }
     } catch (err) {
@@ -59,11 +53,11 @@ export const MultiPillarMaturityCard: React.FC<MultiPillarMaturityCardProps> = (
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  };
+  }, [serviceId]);
 
   useEffect(() => {
     fetchMultiPillar();
-  }, [serviceId]);
+  }, [fetchMultiPillar]);
 
   if (isLoading && !data) {
     return (

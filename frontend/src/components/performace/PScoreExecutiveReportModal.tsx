@@ -3,10 +3,7 @@ import {
   FileText,
   Printer,
   CheckCircle2,
-  AlertTriangle,
-  XCircle,
   Zap,
-  Activity,
   X,
   Database,
   ChevronDown,
@@ -20,6 +17,10 @@ import {
 import type { PScoreExecutiveReport } from '../../services/reportService';
 import { ReportService } from '../../services/reportService';
 
+/**
+ * 3-layer P-Score Executive Report modal (verdict, KPI cards, SLI/SLO/DORA technical breakdown)
+ * with MongoDB persistence and PDF/print export support.
+ */
 interface Props {
   isOpen: boolean;
   onClose: () => void;

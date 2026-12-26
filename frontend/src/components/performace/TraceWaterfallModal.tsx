@@ -2,17 +2,15 @@ import React from 'react';
 import {
   X,
   GitBranch,
-  Clock,
-  AlertTriangle,
-  CheckCircle2,
-  Server,
-  Layers,
-  ArrowRight,
-  ExternalLink,
   Zap,
   Flame
 } from 'lucide-react';
 
+/**
+ * Interactive distributed-trace waterfall modal.
+ * Visualizes gateway -> microservice -> database/cache span timelines and highlights
+ * sequential N+1 bottlenecks versus parallel execution.
+ */
 export interface TraceSpanItem {
   id: string;
   serviceId: string;

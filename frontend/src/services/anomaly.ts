@@ -1,3 +1,8 @@
+/**
+ * Client adapter for the Python FastAPI Isolation Forest Anomaly Engine (:8000).
+ * Normalizes live service telemetry into the 4D feature vector [cpu, memory, p95_latency, error_rate]
+ * and forwards container uptime so the 90s cold-start pre-filter can suppress warmup noise.
+ */
 export interface AnomalyInferenceRequest {
   service_id: string;
   feature_vector: [number, number, number, number]; // [cpu_norm, memory_norm, p95_latency_norm, error_rate]
@@ -172,7 +177,8 @@ export class AnomalyService {
       }
     }
 
-    // 3. Feature normalization to [0.0, 1.0]
+    // 3. Normalize raw telemetry to [0.0, 1.0] using the same bounds as pscore_engine.py
+    //    (1000m CPU, 512MB RAM, 200ms P95 latency, 10 Loki errors)
     const cpuNorm = Math.min(1.0, Math.max(0.0, cpuMillicores / 1000.0));
     const memoryNorm = Math.min(1.0, Math.max(0.0, memoryMB / 512.0));
     const latencyNorm = Math.min(1.0, Math.max(0.0, p95LatencyMs / 200.0));
@@ -185,7 +191,7 @@ export class AnomalyService {
       parseFloat(errorRate.toFixed(3)),
     ];
 
-    // 3. Call Isolation Forest Inference
+    // 4. Run Isolation Forest inference with pod uptime for 90s startup noise suppression
     const prediction = await this.predict({
       service_id: serviceId,
       feature_vector: featureVector,

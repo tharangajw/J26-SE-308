@@ -5,21 +5,21 @@ import {
   ArrowLeft,
   FileText,
   CheckCircle2,
-  AlertTriangle,
   Zap,
   Activity,
-  Layers,
   Database,
   GitBranch,
   ShieldCheck,
   Server,
-  Sparkles,
-  Terminal,
   Code2
 } from 'lucide-react';
 import { ReportService } from '../services/reportService';
 import type { PScoreExecutiveReport } from '../services/reportService';
 
+/**
+ * Standalone printable Engineering Technical Report (/reports/technical)
+ * detailing SLI/SLO/SLA compliance, RED metrics, DORA delivery metrics, and fan-out tracing.
+ */
 export const PScoreTechnicalReportPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const serviceId = searchParams.get('service') || 'order-service-1';

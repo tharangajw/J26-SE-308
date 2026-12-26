@@ -1,13 +1,5 @@
 import { createServer } from 'node:http';
 import { TelemetryCollectorEngine } from './collector.js';
-import {
-  alignTo5SecondGrid,
-  applyImputation,
-  applyMinMaxNormalization,
-  generateTelemetrySamples,
-  recordRealSnapshotsToPipeline
-} from './pipeline.js';
-
 import { HistoricalDriftAnalyzer } from './drift.js';
 import { FanOutEngine, type FanOutAnalysisResult } from './fanout.js';
 import { telemetryMongo } from './mongodb.js';
@@ -88,43 +80,8 @@ createServer(async (request, response) => {
     if (services.length === 0) return sendJson(response, 200, { requestedServices: [], collectedAt: Date.now(), snapshots: [], errors: [] });
     const snapshotResult = await engine.collectServiceSnapshots([...new Set(services)]);
     cachedSnapshotResult = { snapshots: snapshotResult.snapshots, timestamp: Date.now() };
-    recordRealSnapshotsToPipeline(snapshotResult.snapshots);
     snapshotResult.snapshots.forEach((s) => telemetryMongo.saveRawSnapshot(s).catch(() => {}));
     return sendJson(response, 200, snapshotResult);
-  }
-
-  if (url.pathname === '/api/telemetry/normalized') {
-    const servicesParam = url.searchParams.get('services');
-    let services: string[] = [];
-    if (servicesParam) {
-      services = servicesParam.split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (lastCollectedServices.length > 0) {
-      services = [...lastCollectedServices];
-    } else {
-      const discovery = await engine.discoverServices();
-      services = discovery.applicationServices.length > 0 ? discovery.applicationServices : discovery.allServices;
-    }
-    const imputationMethod = (url.searchParams.get('imputation') ?? 'linear_interpolation') as any;
-
-    if (services.length > 0) {
-      const liveBatch = await engine.collectServiceSnapshots([...new Set(services)]);
-      recordRealSnapshotsToPipeline(liveBatch.snapshots);
-    }
-
-    const rawSamples = generateTelemetrySamples(services, 6, 0);
-    const gridAligned = alignTo5SecondGrid(rawSamples, 5);
-    const imputed = applyImputation(gridAligned, imputationMethod);
-    const normalized = applyMinMaxNormalization(imputed);
-
-    return sendJson(response, 200, {
-      pipeline: 'Phase 2 Telemetry Data Pipeline (Real-Time Preprocessing & Normalization)',
-      gridInterval: '5s',
-      imputationMethod,
-      requestedServices: services,
-      totalNormalizedSamples: normalized.length,
-      rawSamples,
-      dataset: normalized
-    });
   }
 
   if (url.pathname === '/api/telemetry/discovered-services') {
@@ -175,7 +132,6 @@ createServer(async (request, response) => {
       const snapshotData = await engine.collectServiceSnapshots(services);
       snapshots = snapshotData.snapshots;
       cachedSnapshotResult = { snapshots, timestamp: Date.now() };
-      recordRealSnapshotsToPipeline(snapshots);
       snapshots.forEach((s) => telemetryMongo.saveRawSnapshot(s).catch(() => {}));
     }
 

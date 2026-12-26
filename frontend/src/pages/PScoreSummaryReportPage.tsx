@@ -1,22 +1,23 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import {
   Printer,
   ArrowLeft,
   FileCode,
-  CheckCircle2,
-  AlertTriangle,
   Zap,
   Shield,
   Rocket,
   Search,
   TrendingUp,
-  Sparkles,
-  Database
+  Sparkles
 } from 'lucide-react';
 import { ReportService } from '../services/reportService';
 import type { PScoreExecutiveReport } from '../services/reportService';
 
+/**
+ * Standalone printable Executive Summary Report (/reports/summary)
+ * tailored for stakeholders with plain-language P-Score status, KPI cards, and top fixes.
+ */
 export const PScoreSummaryReportPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const serviceId = searchParams.get('service') || 'order-service-1';

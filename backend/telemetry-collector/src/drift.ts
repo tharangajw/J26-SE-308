@@ -1,3 +1,8 @@
+/**
+ * Historical Latency Drift Analyzer (Performance P-Score Sub-Component 1 · 4% OP).
+ * Compares live P95 latency against persisted deployment baselines (MongoDB -> SQLite -> JSON),
+ * tracks CI/CD webhook & Docker deploy events, and forecasts SLA breaches via linear regression.
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -61,6 +66,8 @@ export interface FullDeploymentHistoryResponse {
   records: FullDeploymentHistoryItem[];
 }
 
+// Classifies persisted drift records into DEPLOYMENT, ROLLUP, or SNAPSHOT
+// and infers their origin (github-webhook, docker, daily-rollup, or legacy-snapshot).
 function classifyDeploymentRecord(record: {
   version: string;
   commitSha?: string;

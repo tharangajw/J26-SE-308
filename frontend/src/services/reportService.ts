@@ -1,3 +1,7 @@
+/**
+ * Builds and persists 3-layer P-Score Executive & Engineering Reports
+ * (SLI/SLO/SLA compliance, SRE error budget burn rate, DORA, RED metrics, and fan-out tracing).
+ */
 export interface MetricThreshold<T = number> {
   sli: T;
   slo: T;
@@ -171,16 +175,11 @@ export class ReportService {
     const rps = hasLiveTraffic ? rawRps : 0;
     const errorCount = raw.errorCount || 0;
 
-    // Error Rate & Availability (Ensuring NO contradiction with 0 req/s)
-    let errorRatePercent = 0.0;
-    if (hasLiveTraffic && errorCount > 0) {
-      errorRatePercent = parseFloat(((errorCount / (rawRps * 60)) * 100).toFixed(2));
-    } else if (hasLiveTraffic && errorCount === 0) {
-      errorRatePercent = 0.0;
-    } else {
-      // Idle / no synthetic traffic
-      errorRatePercent = 0.0;
-    }
+    // Compute error rate only when live traffic is present to avoid divide-by-zero / false failures when idle
+    const errorRatePercent =
+      hasLiveTraffic && errorCount > 0
+        ? parseFloat(((errorCount / (rawRps * 60)) * 100).toFixed(2))
+        : 0.0;
     const availabilityPercent = parseFloat((100.0 - errorRatePercent).toFixed(2));
 
     // SLI Statuses
@@ -261,13 +260,13 @@ export class ReportService {
         'Significant latency regression or container anomaly detected. Immediate operational triage required.';
     }
 
-    // Layer 2: 4 Category Cards
+    // Layer 2: 4 Category Cards (thresholded against SLO/SLA boundaries)
     const speedStatus: 'GOOD' | 'WATCH' | 'CRITICAL' =
-      p95 <= 60 ? 'GOOD' : p95 <= 150 ? 'GOOD' : p95 <= 300 ? 'WATCH' : 'CRITICAL';
+      p95 <= 150 ? 'GOOD' : p95 <= 300 ? 'WATCH' : 'CRITICAL';
     const reliabilityStatus: 'GOOD' | 'WATCH' | 'CRITICAL' =
       availabilityPercent >= 99.9 ? 'GOOD' : availabilityPercent >= 99.0 ? 'WATCH' : 'CRITICAL';
     const deliveryStatus: 'GOOD' | 'WATCH' | 'CRITICAL' =
-      doraTier === 'ELITE' ? 'GOOD' : doraTier === 'HIGH' ? 'GOOD' : 'WATCH';
+      doraTier === 'ELITE' || doraTier === 'HIGH' ? 'GOOD' : 'WATCH';
     const healthStatus: 'GOOD' | 'WATCH' | 'CRITICAL' =
       remainingBudget >= 50 ? 'GOOD' : remainingBudget >= 20 ? 'WATCH' : 'CRITICAL';
 

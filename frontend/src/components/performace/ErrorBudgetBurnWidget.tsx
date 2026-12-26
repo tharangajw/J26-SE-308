@@ -31,6 +31,8 @@ export const ErrorBudgetBurnWidget: React.FC<ErrorBudgetBurnWidgetProps> = ({
   const [showExplain, setShowExplain] = useState(false);
   const [analogyTab, setAnalogyTab] = useState<'real_life' | 'sre_engineering'>('real_life');
 
+  // Combine latency SLO pressure (20%) and historical drift penalty (80%) to estimate
+  // remaining monthly error budget and projected days until exhaustion (30-day = 43,200 min).
   const latencyConsumptionRatio = Math.min(1.0, avgLatencyMs / latencyThresholdMs);
   const remainingBudgetPct = Math.max(0, Math.min(100, (1.0 - (latencyConsumptionRatio * 0.2 + driftPenalty * 0.8)) * 100));
   const burnRate = Number(Math.max(0.6, 1.0 + (driftPenalty * 6.0) + (latencyConsumptionRatio > 0.6 ? 2.5 : 0)).toFixed(2));
@@ -39,6 +41,7 @@ export const ErrorBudgetBurnWidget: React.FC<ErrorBudgetBurnWidgetProps> = ({
   const isSevereBurn = burnRate >= 4.0 || remainingBudgetPct < 40;
   const isElevatedBurn = (burnRate >= 2.0 || remainingBudgetPct < 70) && !isSevereBurn;
 
+  // Convert SLO availability target (e.g. 99.9% -> 43.2 min/month) into consumed vs remaining minutes
   const totalMonthMinutes = 43200;
   const allowedDowntimeMinutes = ((100 - sloTargetPct) / 100) * totalMonthMinutes;
   const consumedMinutes = (allowedDowntimeMinutes * ((100 - remainingBudgetPct) / 100)).toFixed(1);

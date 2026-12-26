@@ -8,13 +8,15 @@ import {
   Layers,
   Cpu,
   Sparkles,
-  ArrowRight,
   Terminal,
   FileCode,
-  ShieldAlert,
   Zap
 } from 'lucide-react';
 
+/**
+ * Prescriptive remediation modal displaying ready-to-apply code/YAML patches
+ * (DB indexing, Redis caching, container/HPA tuning) and optional what-if P-Score simulation.
+ */
 export interface RemediationRecommendation {
   id?: string;
   ruleId: string;

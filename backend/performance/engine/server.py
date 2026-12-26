@@ -1,3 +1,10 @@
+"""
+FastAPI Performance & Scalability Engine (:8000).
+Provides dynamic Docker/Kubernetes service discovery, live JMeter load-test proxying,
+Pandas 5s time-series preprocessing (/pipeline/process), Isolation Forest ML anomaly inference
+(/predict), 5-component P-Score + 3-component S-Score evaluation (/pscore/evaluate, /sscore/evaluate),
+cross-pillar maturity synthesis (/composite/multi-pillar), and CSV/JSON benchmark exports.
+"""
 import os
 import re
 import time
