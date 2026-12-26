@@ -396,8 +396,8 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
 
 
 def _is_safe_tar_member(member: tarfile.TarInfo) -> bool:
-    """Reject symlinks, hardlinks, absolute paths, and '..' path traversal."""
-    if member.issym() or member.islnk():
+    """Reject symlinks, hardlinks, special device/FIFO nodes, absolute paths, and '..' traversal."""
+    if member.issym() or member.islnk() or member.isfifo() or member.ischr() or member.isblk() or member.isdev():
         return False
     norm = member.name.replace("\\", "/")
     if norm.startswith("/") or ".." in norm.split("/"):
@@ -416,6 +416,7 @@ def _fetch_pr_service_snapshot(
 
     service_root = None
     abs_dest = os.path.abspath(dest_dir)
+
     with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:gz") as tf:
         for member in tf.getmembers():
             if not _is_safe_tar_member(member):
@@ -423,7 +424,9 @@ def _fetch_pr_service_snapshot(
             parts = member.name.split("/", 1)
             if len(parts) < 2:
                 continue
-            rel = parts[1]
+            rel = parts[1].replace("\\", "/").strip("/")
+            if not rel:
+                continue
             if rel == service or rel.startswith(f"{service}/"):
                 target_path = os.path.abspath(os.path.join(abs_dest, rel))
                 if not target_path.startswith(abs_dest + os.sep):
@@ -437,36 +440,39 @@ def _fetch_pr_service_snapshot(
                         with open(target_path, "wb") as out:
                             out.write(src.read())
                 service_root = os.path.join(abs_dest, service)
+
     return service_root if service_root and os.path.isdir(service_root) else None
 
 
 def _extract_routes(service_dir: str) -> list[tuple[str, str]]:
-    """Extract HTTP routes (method, path) across Express, FastAPI, and Flask files."""
+    """Extract common HTTP routes (method, path) from Express, FastAPI, or Flask source files."""
     routes: list[tuple[str, str]] = [("GET", "/health"), ("GET", "/")]
     seen = set(routes)
+
     js_re = re.compile(r"(?:app|router)\.(get|post|put|patch|delete)\(\s*['\"](/[^'\"]*)['\"]", re.IGNORECASE)
     py_re = re.compile(r"@(?:app|router)\.(get|post|put|patch|delete)\(\s*['\"](/[^'\"]*)['\"]", re.IGNORECASE)
     flask_re = re.compile(r"@\w+\.route\(\s*['\"](/[^'\"]*)['\"](?:[^)]*methods\s*=\s*\[([^\]]+)\])?", re.IGNORECASE)
+
+    def _add(method: str, path: str):
+        pair = (method.upper(), path)
+        if pair not in seen:
+            seen.add(pair)
+            routes.append(pair)
 
     for root, _, files in os.walk(service_dir):
         if "node_modules" in root or ".venv" in root:
             continue
         for fname in files:
+            fpath = os.path.join(root, fname)
             if fname.endswith((".js", ".ts", ".py")):
                 try:
-                    text = open(os.path.join(root, fname), encoding="utf-8", errors="ignore").read()
+                    text = open(fpath, encoding="utf-8", errors="ignore").read()
                     for method, path in js_re.findall(text) + py_re.findall(text):
-                        pair = (method.upper(), path)
-                        if pair not in seen:
-                            seen.add(pair)
-                            routes.append(pair)
+                        _add(method, path)
                     for path, methods_raw in flask_re.findall(text):
                         methods = re.findall(r"['\"]([A-Za-z]+)['\"]", methods_raw) if methods_raw else ["GET"]
                         for m in methods:
-                            pair = (m.upper(), path)
-                            if pair not in seen:
-                                seen.add(pair)
-                                routes.append(pair)
+                            _add(m, path)
                 except OSError:
                     pass
     return routes[:12]

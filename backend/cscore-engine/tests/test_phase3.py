@@ -613,3 +613,91 @@ def test_telemetry_api_rejects_partial_evidence_from_proceed(monkeypatch):
     assert res_trace_only["decision"] == "INCOMPLETE"
     assert res_trace_only["gate_action"] == "INCOMPLETE"
     assert len(scorer_calls) == 0
+
+
+def test_fetch_pr_service_snapshot_rejects_symlink_and_traversal(monkeypatch, tmp_path):
+    import io
+    import tarfile
+    import pytest
+    from app.phases import phase3
+
+    def _add_file(tf, name: str, data: bytes):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+
+    class FakeResp:
+        def __init__(self, data: bytes):
+            self.content = data
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(phase3, "get_installation_token", lambda _: "tok")
+
+    # Symlink member must be rejected
+    sym_buf = io.BytesIO()
+    with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
+        sym = tarfile.TarInfo("repo-sha/my-service/evil-link")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/etc/passwd"
+        tf.addfile(sym)
+    monkeypatch.setattr(phase3.requests, "get", lambda *a, **kw: FakeResp(sym_buf.getvalue()))
+    with pytest.raises(ValueError, match="Unsafe tar archive member"):
+        phase3._fetch_pr_service_snapshot(1, "o/r", "sha2", "my-service", str(tmp_path / "snap2"))
+
+    # Path traversal must be rejected
+    trav_buf = io.BytesIO()
+    with tarfile.open(fileobj=trav_buf, mode="w:gz") as tf:
+        _add_file(tf, "repo-sha/../outside.txt", b"bad")
+    monkeypatch.setattr(phase3.requests, "get", lambda *a, **kw: FakeResp(trav_buf.getvalue()))
+    with pytest.raises(ValueError, match="Unsafe tar archive member"):
+        phase3._fetch_pr_service_snapshot(1, "o/r", "sha3", "my-service", str(tmp_path / "snap3"))
+
+
+def test_extract_routes_js_ts_py(tmp_path):
+    from app.phases import phase3
+
+    svc_poly = tmp_path / "poly"
+    svc_poly.mkdir()
+    (svc_poly / "app.js").write_text("app.get('/orders', fn); router.post('/items', fn);", encoding="utf-8")
+    (svc_poly / "api.ts").write_text("router.delete('/orders/:id', fn);", encoding="utf-8")
+    (svc_poly / "main.py").write_text("@app.put('/users')\n@bp.route('/legacy', methods=['GET', 'POST'])\n", encoding="utf-8")
+    poly_routes = phase3._extract_routes(str(svc_poly))
+    assert ("GET", "/orders") in poly_routes
+    assert ("POST", "/items") in poly_routes
+    assert ("DELETE", "/orders/:id") in poly_routes
+    assert ("PUT", "/users") in poly_routes
+    assert ("GET", "/legacy") in poly_routes
+    assert ("POST", "/legacy") in poly_routes
+
+
+def test_unsupported_project_without_dockerfile_returns_incomplete(monkeypatch, tmp_path):
+    import io
+    import tarfile
+    from app.phases import phase3
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in [
+            ("repo-sha/pom.xml", b"<project/>"),
+            ("repo-sha/unsupported-svc/pom.xml", b"<project/>"),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+    class Resp:
+        content = buf.getvalue()
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(phase3, "get_installation_token", lambda _: "tok")
+    monkeypatch.setattr(phase3.requests, "get", lambda *a, **kw: Resp())
+    monkeypatch.setattr(phase3.shutil, "which", lambda cmd: "/usr/bin/docker" if cmd == "docker" else None)
+
+    res = phase3.run_ephemeral_pr_sandbox(1, "o/r", 20, 18, "sha18", "unsupported-svc")
+    assert res["status"] == "ok"
+    assert res["evidence_source"] == "static_estimation"
+    assert res["evidence_complete"] is False
