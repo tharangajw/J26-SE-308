@@ -9,8 +9,6 @@ import {
   ArrowLeft,
   Server,
   Plus,
-  CheckCircle2,
-  ChevronRight,
   Calculator
 } from 'lucide-react';
 import { TelemetryService } from '../../services/telemetry';
@@ -23,63 +21,39 @@ export type PerformanceStepId =
 
 interface StepDefinition {
   id: PerformanceStepId;
-  stepBadge: string;
   shortTitle: string;
-  fullTitle: string;
-  subtitle: string;
   path: string;
   weightBadge?: string;
-  nextDataFlowText: string;
   icon: React.ReactNode;
 }
 
 export const PERFORMANCE_PIPELINE_STEPS: StepDefinition[] = [
   {
+    id: 'pscore',
+    shortTitle: 'Overview',
+    path: '/dimensions/performance',
+    icon: <Zap className="h-3.5 w-3.5" />,
+  },
+  {
     id: 'drift',
-    stepBadge: 'Step 1A',
-    shortTitle: 'Latency Drift',
-    fullTitle: 'Step 1A: Historical Latency Drift & OLS Forecast',
-    subtitle: 'Evaluate P95 latency regression against historical release baselines from Telemetry Collector',
+    shortTitle: 'Speed Trends',
     path: '/dimensions/performance/drift',
-    weightBadge: '40% Weight',
-    nextDataFlowText:
-      'Normalized Drift Penalty (40% AHP weight) is forwarded alongside Call-Tree Fan-Out (Step 1B) to the Composite P-Score Engine.',
-    icon: <TrendingUp className="h-4 w-4" />,
+    weightBadge: '4% OP',
+    icon: <TrendingUp className="h-3.5 w-3.5" />,
   },
   {
     id: 'fanout',
-    stepBadge: 'Step 1B',
-    shortTitle: 'Call-Tree Fan-Out',
-    fullTitle: 'Step 1B: Service Fan-Out & Gateway Attenuation',
-    subtitle: 'Analyze distributed trace DAG depth, synchronous N+1 calls & 0.3x API Gateway factor',
+    shortTitle: 'Service Connections',
     path: '/dimensions/performance/fanout',
-    weightBadge: '40% Weight',
-    nextDataFlowText:
-      'Attenuated Fan-Out Penalty (40% AHP weight) is combined with Isolation Forest ML Anomaly detection (Step 1C).',
-    icon: <GitMerge className="h-4 w-4" />,
+    weightBadge: '3% OP',
+    icon: <GitMerge className="h-3.5 w-3.5" />,
   },
   {
     id: 'anomaly',
-    stepBadge: 'Step 1C',
-    shortTitle: 'ML Anomaly Engine',
-    fullTitle: 'Step 1C: Isolation Forest ML & 90s Startup Filter',
-    subtitle: 'Unsupervised 4D anomaly inference with Cao & Long 90s warmup suppression & XAI',
+    shortTitle: 'Unusual Activity',
     path: '/dimensions/performance/anomaly',
-    weightBadge: '20% Weight',
-    nextDataFlowText:
-      'All three penalties — Drift (40%), Fan-Out (40%), and ML Anomaly (20%) — converge in Step 2 to compute the Composite P-Score.',
-    icon: <ShieldAlert className="h-4 w-4" />,
-  },
-  {
-    id: 'pscore',
-    stepBadge: 'Step 2',
-    shortTitle: 'Composite P-Score',
-    fullTitle: 'Step 2: Composite P-Score, AHP Validator & Remediation Simulator',
-    subtitle: 'Synthesize weighted penalties into the final P-Score maturity tier & simulate architectural fixes',
-    path: '/dimensions/performance',
-    nextDataFlowText:
-      'Closed-loop cycle: Live telemetry streams continuously from Telemetry Collector (:8787) to benchmark P-Score gains after applying Redis caching, DB indexing, or container tuning.',
-    icon: <Zap className="h-4 w-4" />,
+    weightBadge: '3% OP',
+    icon: <ShieldAlert className="h-3.5 w-3.5" />,
   },
 ];
 
@@ -101,9 +75,6 @@ export const PerformanceFlowHeader: React.FC<PerformanceFlowHeaderProps> = ({
   rightSlot,
 }) => {
   const [customSvcInput, setCustomSvcInput] = useState('');
-
-  const currentIdx = PERFORMANCE_PIPELINE_STEPS.findIndex((s) => s.id === currentStep);
-  const activeStepDef = PERFORMANCE_PIPELINE_STEPS[currentIdx] || PERFORMANCE_PIPELINE_STEPS[0];
 
   const displayServices = React.useMemo(() => {
     const list = [...services];
@@ -131,166 +102,122 @@ export const PerformanceFlowHeader: React.FC<PerformanceFlowHeaderProps> = ({
   };
 
   return (
-    <div className="space-y-3">
-      {/* Horizontal End-to-End Pipeline Stepper */}
-      <div className="rounded-xl border border-border bg-surface/90 p-3 shadow-sm">
-        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-md bg-brand-perf/15 border border-brand-perf/30 px-2 py-0.5 font-mono text-[11px] font-bold uppercase tracking-wider text-brand-perf">
-              <Zap className="h-3 w-3" /> Performance Engineering Pipeline
-            </span>
-            <span className="text-xs text-text-muted hidden sm:inline">
-              Follow the end-to-end performance evaluation workflow below:
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Link
-              to="/dimensions/performance/calculation"
-              className="inline-flex items-center gap-1 rounded-md border border-brand-perf/40 bg-brand-perf/10 hover:bg-brand-perf/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-brand-perf transition-colors"
-              title="View Complete Mathematical Calculations & Worked Examples"
-            >
-              <Calculator className="h-3 w-3" /> Calculation Logic
-            </Link>
-            <span className="font-mono text-[11px] text-text-secondary">
-              Active Stage: <strong className="text-brand-perf">{activeStepDef.stepBadge}</strong>
-            </span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-          {PERFORMANCE_PIPELINE_STEPS.map((step, idx) => {
+    <div className="rounded-[24px] border border-white/[0.08] bg-[#101520]/90 px-5 py-4 sm:px-7 sm:py-5 shadow-[0_12px_36px_-18px_rgba(0,0,0,0.65)] backdrop-blur-md space-y-4">
+      {/* Top Editorial Navigation Row */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          {PERFORMANCE_PIPELINE_STEPS.map((step) => {
             const isCurrent = step.id === currentStep;
-            const isPast = idx < currentIdx;
 
             return (
               <Link
                 key={step.id}
                 to={step.path}
-                className={`group relative flex flex-col justify-between rounded-lg border p-2.5 transition-all ${
+                className={`relative inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13px] font-medium transition-all duration-200 ${
                   isCurrent
-                    ? 'border-brand-perf bg-brand-perf/15 shadow-sm ring-1 ring-brand-perf/40'
-                    : isPast
-                    ? 'border-emerald-500/30 bg-emerald-500/5 hover:border-emerald-500/50 hover:bg-emerald-500/10'
-                    : 'border-border/80 bg-surface-secondary/25 hover:border-border hover:bg-surface-secondary/50'
+                    ? 'bg-[#2563EB]/18 text-white border border-[#60A5FA]/40 shadow-[0_4px_18px_-6px_rgba(37,99,235,0.55)]'
+                    : 'border border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100'
                 }`}
               >
-                <div className="flex items-center justify-between gap-1">
+                <span className={isCurrent ? 'text-[#60A5FA]' : 'text-zinc-500'}>
+                  {step.icon}
+                </span>
+                <span>{step.shortTitle}</span>
+                {step.weightBadge && (
                   <span
-                    className={`font-mono text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
-                      isCurrent
-                        ? 'bg-brand-perf text-slate-950'
-                        : isPast
-                        ? 'bg-emerald-500/20 text-emerald-400'
-                        : 'bg-surface-secondary text-text-muted group-hover:text-text-secondary'
+                    className={`hidden sm:inline font-mono text-[10px] ${
+                      isCurrent ? 'text-[#93C5FD]' : 'text-zinc-500'
                     }`}
                   >
-                    {step.stepBadge}
+                    {step.weightBadge}
                   </span>
-                  {step.weightBadge ? (
-                    <span className="font-mono text-[9px] text-text-muted">{step.weightBadge}</span>
-                  ) : isPast ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400/80 shrink-0" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 text-text-muted/50 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                  )}
-                </div>
-
-                <div className="mt-2 flex items-center gap-1.5">
-                  <span
-                    className={
-                      isCurrent
-                        ? 'text-brand-perf'
-                        : isPast
-                        ? 'text-emerald-400'
-                        : 'text-text-secondary group-hover:text-text-primary'
-                    }
-                  >
-                    {step.icon}
-                  </span>
-                  <span
-                    className={`text-xs font-semibold truncate ${
-                      isCurrent ? 'text-text-primary' : 'text-text-secondary group-hover:text-text-primary'
-                    }`}
-                  >
-                    {step.shortTitle}
-                  </span>
-                </div>
+                )}
               </Link>
             );
           })}
         </div>
 
-        {/* Shared Active Microservice Context Bar (Shown when services or selector provided) */}
-        {(services.length > 0 || onSelectService || rightSlot) && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-2.5 px-1">
-            {onSelectService ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-text-muted">
-                  <Server className="h-3.5 w-3.5 text-brand-perf" /> Target Service:
-                </span>
-                {displayServices.length === 0 ? (
-                  <span className="text-xs font-mono text-text-muted">
-                    Discovering cluster services...
-                  </span>
-                ) : (
-                  displayServices.map((svcId) => {
-                    const isSelected = selectedService === svcId;
-                    return (
-                      <button
-                        key={svcId}
-                        type="button"
-                        onClick={() => {
-                          TelemetryService.setActiveService(svcId);
-                          onSelectService(svcId);
-                        }}
-                        className={`rounded-md border px-2.5 py-1 font-mono text-xs font-medium transition-all ${
-                          isSelected
-                            ? 'border-brand-perf bg-brand-perf text-slate-950 font-bold shadow-sm'
-                            : 'border-border bg-surface-secondary/40 text-text-secondary hover:border-brand-perf/40 hover:text-text-primary'
-                        }`}
-                      >
-                        {svcId}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            ) : (
-              <div className="flex items-center gap-2 text-xs text-text-secondary">
-                <Server className="h-3.5 w-3.5 text-brand-perf" />
-                <span>
-                  Synced Cluster Services:{' '}
-                  <strong className="font-mono text-text-primary">
-                    {services.length > 0 ? services.join(', ') : 'All Discovered Microservices'}
-                  </strong>
-                </span>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2">
-              {onSelectService && (
-                <form onSubmit={handleAddSubmit} className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={customSvcInput}
-                    onChange={(e) => setCustomSvcInput(e.target.value)}
-                    placeholder="Switch/add service..."
-                    className="w-40 rounded border border-border bg-background px-2.5 py-1 font-mono text-xs text-text-primary placeholder:text-text-muted focus:border-brand-perf focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!customSvcInput.trim()}
-                    className="inline-flex items-center gap-1 rounded border border-brand-perf/40 bg-brand-perf/15 px-2 py-1 text-xs font-medium text-brand-perf hover:bg-brand-perf/25 disabled:opacity-40"
-                  >
-                    <Plus className="h-3 w-3" /> Inspect
-                  </button>
-                </form>
-              )}
-              {rightSlot}
-            </div>
-          </div>
-        )}
+        <Link
+          to="/dimensions/performance/calculation"
+          className="perf-pill-secondary px-4 py-2 text-xs"
+          title="View Mathematical Calculation Logic & Worked Examples"
+        >
+          <Calculator className="h-3.5 w-3.5 text-[#F5C451]" />
+          <span>Calculation Logic</span>
+        </Link>
       </div>
+
+      {/* Shared Active Microservice Selector Bar */}
+      {(services.length > 0 || onSelectService || rightSlot) && (
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] pt-4">
+          {onSelectService ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mr-1.5 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-zinc-500">
+                <Server className="h-3.5 w-3.5 text-[#60A5FA]" /> Service
+              </span>
+              {displayServices.length === 0 ? (
+                <span className="text-xs text-zinc-500">Discovering services...</span>
+              ) : (
+                displayServices.map((svcId) => {
+                  const isSelected = selectedService === svcId;
+                  return (
+                    <button
+                      key={svcId}
+                      type="button"
+                      onClick={() => {
+                        TelemetryService.setActiveService(svcId);
+                        onSelectService(svcId);
+                      }}
+                      className={`rounded-full border px-3.5 py-1.5 font-mono text-xs transition-all duration-200 ${
+                        isSelected
+                          ? 'border-[#F5C451]/60 bg-[#F5C451] text-[#090B0F] font-semibold shadow-[0_4px_16px_-4px_rgba(245,196,81,0.5)]'
+                          : 'border-white/[0.09] bg-white/[0.025] text-zinc-300 hover:border-[#60A5FA]/40 hover:bg-white/[0.05] hover:text-white'
+                      }`}
+                    >
+                      {svcId}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2.5 text-xs text-zinc-400">
+              <Server className="h-3.5 w-3.5 text-[#60A5FA]" />
+              <span>
+                Services:{' '}
+                <strong className="font-mono text-zinc-100">
+                  {services.length > 0 ? services.join(', ') : 'All Discovered Microservices'}
+                </strong>
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onSelectService && (
+              <form
+                onSubmit={handleAddSubmit}
+                className="flex items-center rounded-full border border-white/[0.1] bg-[#090B0F]/80 p-1 pl-3.5 focus-within:border-[#60A5FA]/50 transition-colors"
+              >
+                <input
+                  type="text"
+                  value={customSvcInput}
+                  onChange={(e) => setCustomSvcInput(e.target.value)}
+                  placeholder="Add service..."
+                  className="w-32 sm:w-36 bg-transparent font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!customSvcInput.trim()}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#2563EB] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#F5C451] hover:text-[#090B0F] transition-colors disabled:opacity-35"
+                >
+                  <Plus className="h-3 w-3" /> Add
+                </button>
+              </form>
+            )}
+            {rightSlot}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -301,7 +228,6 @@ interface PerformanceStepFooterProps {
 
 export const PerformanceStepFooter: React.FC<PerformanceStepFooterProps> = ({ currentStep }) => {
   const currentIdx = PERFORMANCE_PIPELINE_STEPS.findIndex((s) => s.id === currentStep);
-  const currentDef = PERFORMANCE_PIPELINE_STEPS[currentIdx] || PERFORMANCE_PIPELINE_STEPS[0];
   const prevStep = currentIdx > 0 ? PERFORMANCE_PIPELINE_STEPS[currentIdx - 1] : null;
   const nextStep =
     currentIdx < PERFORMANCE_PIPELINE_STEPS.length - 1
@@ -309,52 +235,42 @@ export const PerformanceStepFooter: React.FC<PerformanceStepFooterProps> = ({ cu
       : null;
 
   return (
-    <div className="mt-8 rounded-xl border border-brand-perf/30 bg-surface-secondary/30 p-4">
-      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-        <div>
-          {prevStep ? (
-            <Link
-              to={prevStep.path}
-              className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-2 text-xs font-medium text-text-secondary hover:border-border/80 hover:text-text-primary transition-colors"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              <span>
-                {prevStep.stepBadge}: {prevStep.shortTitle}
-              </span>
-            </Link>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 font-mono text-xs text-brand-perf">
-              <Zap className="h-3.5 w-3.5" /> Pipeline Entry Point (Step 1A)
-            </span>
-          )}
-        </div>
+    <div className="mt-10 flex flex-wrap items-center justify-between gap-4 rounded-[24px] border border-white/[0.08] bg-[#101520]/80 px-6 py-5 sm:px-8">
+      <div>
+        {prevStep ? (
+          <Link
+            to={prevStep.path}
+            className="perf-pill-secondary px-5 py-2.5 text-xs"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>{prevStep.shortTitle}</span>
+          </Link>
+        ) : (
+          <div className="flex items-center gap-2.5 text-xs text-zinc-500">
+            <span className="h-2 w-2 rounded-full bg-[#F5C451]" />
+            <span className="font-medium tracking-wide">Performance &amp; Scalability · Step 1 of 4</span>
+          </div>
+        )}
+      </div>
 
-        <p className="max-w-xl text-xs text-text-secondary md:text-center">
-          <strong className="text-text-primary">Pipeline Flow: </strong>
-          {currentDef.nextDataFlowText}
-        </p>
-
-        <div>
-          {nextStep ? (
-            <Link
-              to={nextStep.path}
-              className="inline-flex items-center gap-2 rounded-lg bg-brand-perf px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm hover:opacity-90 transition-opacity"
-            >
-              <span>
-                Continue to {nextStep.stepBadge}: {nextStep.shortTitle}
-              </span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          ) : (
-            <Link
-              to="/dimensions/performance/drift"
-              className="inline-flex items-center gap-2 rounded-lg border border-brand-perf/50 bg-brand-perf/15 px-4 py-2 text-xs font-semibold text-brand-perf hover:bg-brand-perf/25 transition-colors"
-            >
-              <span>Review from Step 1A: Latency Drift</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          )}
-        </div>
+      <div>
+        {nextStep ? (
+          <Link
+            to={nextStep.path}
+            className="perf-pill-primary px-6 py-2.5 text-xs"
+          >
+            <span>Next: {nextStep.shortTitle}</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
+        ) : (
+          <Link
+            to="/dimensions/performance"
+            className="perf-pill-primary px-6 py-2.5 text-xs"
+          >
+            <span>Back to Overview</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
+        )}
       </div>
     </div>
   );

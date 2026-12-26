@@ -60,7 +60,9 @@ createServer(async (request, response) => {
   if (request.method === 'OPTIONS') return sendJson(response, 204, {});
   const isAllowedPost =
     request.method === 'POST' &&
-    (url.pathname === '/api/telemetry/report/save' || url.pathname === '/api/telemetry/pscore-history');
+    (url.pathname === '/api/telemetry/report/save' ||
+      url.pathname === '/api/telemetry/pscore-history' ||
+      url.pathname === '/api/telemetry/drift/deployments');
   if (request.method !== 'GET' && !isAllowedPost) {
     return sendJson(response, 405, { error: 'Method not allowed' });
   }
@@ -224,6 +226,93 @@ createServer(async (request, response) => {
       historicalDriftAnalysis: driftResults,
       fanOutTopologyAnalysis: fanOutResults,
     });
+  }
+
+  if (url.pathname === '/api/telemetry/drift/history' && request.method === 'GET') {
+    const service = url.searchParams.get('service') || 'all';
+    const from = url.searchParams.get('from') || undefined;
+    const to = url.searchParams.get('to') || undefined;
+    const search = url.searchParams.get('search') || undefined;
+    const recordType = url.searchParams.get('type') || 'all';
+    const limit = Number(url.searchParams.get('limit') || 500);
+    const historyResponse = await driftAnalyzer.getFullDeploymentHistory({
+      serviceId: service,
+      from,
+      to,
+      search,
+      recordType,
+      limit,
+    });
+    return sendJson(response, 200, historyResponse);
+  }
+
+  if (url.pathname === '/api/telemetry/drift/deployments' && request.method === 'POST') {
+    try {
+      const payload = await readJsonBody(request);
+      const rawServices: string[] = Array.isArray(payload.services)
+        ? payload.services.map((s: unknown) => String(s).trim()).filter(Boolean)
+        : payload.serviceId
+          ? [String(payload.serviceId).trim()].filter(Boolean)
+          : [];
+
+      if (rawServices.length === 0) {
+        return sendJson(response, 400, {
+          success: false,
+          error: 'At least one serviceId or services[] entry is required',
+        });
+      }
+
+      const resolvedTargets = await Promise.all(
+        rawServices.map((svc) => driftAnalyzer.resolveServiceId(svc))
+      );
+      const uniqueResolvedIds = Array.from(new Set(resolvedTargets.map((t) => t.resolvedServiceId)));
+
+      let liveSnapshots: any[] = [];
+      if (typeof payload.p95LatencyMs !== 'number') {
+        try {
+          const snapRes = await engine.collectServiceSnapshots(uniqueResolvedIds);
+          liveSnapshots = snapRes.snapshots || [];
+        } catch {
+          liveSnapshots = [];
+        }
+      }
+
+      const recorded = await Promise.all(
+        uniqueResolvedIds.map(async (serviceId) => {
+          const snap = liveSnapshots.find((s: any) => s.serviceId === serviceId);
+          const liveP95 =
+            typeof payload.p95LatencyMs === 'number' && payload.p95LatencyMs > 0
+              ? payload.p95LatencyMs
+              : snap
+                ? snap.prometheus.p95LatencyMs || snap.prometheus.avgResponseTimeMs || 0
+                : 0;
+
+          return driftAnalyzer.recordDeployment({
+            serviceId,
+            version: payload.version ? String(payload.version) : undefined,
+            p95LatencyMs: liveP95,
+            timestampMs: typeof payload.timestampMs === 'number' ? payload.timestampMs : undefined,
+            commitSha: payload.commitSha ? String(payload.commitSha) : undefined,
+            prNumber: typeof payload.prNumber === 'number' ? payload.prNumber : undefined,
+            branch: payload.branch ? String(payload.branch) : undefined,
+            author: payload.author ? String(payload.author) : undefined,
+            repository: payload.repository ? String(payload.repository) : undefined,
+            deploymentSource: payload.deploymentSource || 'github-webhook',
+          });
+        })
+      );
+
+      return sendJson(response, 200, {
+        success: true,
+        recordedCount: recorded.length,
+        deployments: recorded,
+      });
+    } catch (err: any) {
+      return sendJson(response, 400, {
+        success: false,
+        error: err?.message || 'Invalid deployment payload',
+      });
+    }
   }
 
   if (url.pathname === '/api/telemetry/report/save' && request.method === 'POST') {

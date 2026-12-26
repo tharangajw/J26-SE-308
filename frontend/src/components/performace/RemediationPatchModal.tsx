@@ -19,7 +19,7 @@ export interface RemediationRecommendation {
   id?: string;
   ruleId: string;
   serviceId: string;
-  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE';
+  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE' | 'THROUGHPUT_OPTIMIZATION' | 'RESOURCE_EFFICIENCY';
   title: string;
   impact: 'HIGH' | 'MEDIUM' | 'LOW';
   effort: 'HIGH' | 'MEDIUM' | 'LOW';
@@ -220,10 +220,10 @@ CMD ["server.js"]`;
   const recKey = recommendation.id || `${recommendation.serviceId}-${recommendation.ruleId}`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="relative flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl border border-border bg-surface shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#05070B]/80 p-4 sm:p-6 backdrop-blur-md animate-in fade-in duration-200">
+      <div className="relative flex max-h-[90vh] w-full max-w-4xl flex-col rounded-[28px] border border-white/[0.1] bg-[#101520] shadow-[0_32px_90px_-20px_rgba(0,0,0,0.85)] overflow-hidden">
         {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-border/80 bg-surface-secondary/40 px-6 py-4">
+        <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#141A27]/80 px-7 py-5">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-perf/15 text-brand-perf border border-brand-perf/30">
               <Code2 className="h-5 w-5" />
@@ -260,6 +260,8 @@ CMD ["server.js"]`;
                 {recommendation.category === 'DATABASE_INDEXING' && <Database className="h-3.5 w-3.5 text-sky-400" />}
                 {recommendation.category === 'REDIS_CACHING' && <Layers className="h-3.5 w-3.5 text-emerald-400" />}
                 {recommendation.category === 'CONTAINER_BASE_IMAGE' && <Cpu className="h-3.5 w-3.5 text-amber-400" />}
+                {recommendation.category === 'THROUGHPUT_OPTIMIZATION' && <Zap className="h-3.5 w-3.5 text-emerald-400" />}
+                {recommendation.category === 'RESOURCE_EFFICIENCY' && <Cpu className="h-3.5 w-3.5 text-violet-400" />}
                 {recommendation.category}
               </div>
             </div>
@@ -361,7 +363,7 @@ CMD ["server.js"]`;
         </div>
 
         {/* Modal Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-surface-secondary/40 px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] bg-[#141A27]/70 px-7 py-5">
           <div className="text-xs text-text-muted">
             Ready to deploy to container cluster. All changes are non-destructive.
           </div>

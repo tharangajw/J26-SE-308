@@ -4,11 +4,90 @@ import { createRequire } from 'node:module';
 import { telemetryMongo } from './mongodb.js';
 import { DockerCollector, DockerContainerInfo } from './docker.js';
 
+export type DeploymentSource =
+  | 'github-webhook'
+  | 'docker'
+  | 'daily-rollup'
+  | 'legacy-snapshot'
+  | 'manual';
+
+export type DeploymentRecordType = 'DEPLOYMENT' | 'ROLLUP' | 'SNAPSHOT';
+
 export interface HistoricalDeploymentRecord {
   version: string;
   evaluatedAt: string;
   p95LatencyMs: number;
   timestampMs?: number;
+  commitSha?: string;
+  prNumber?: number;
+  branch?: string;
+  author?: string;
+  repository?: string;
+  deploymentSource?: DeploymentSource;
+  recordType?: DeploymentRecordType;
+}
+
+export interface RecordDeploymentInput {
+  serviceId: string;
+  version?: string;
+  p95LatencyMs?: number;
+  timestampMs?: number;
+  commitSha?: string;
+  prNumber?: number;
+  branch?: string;
+  author?: string;
+  repository?: string;
+  deploymentSource?: DeploymentSource;
+}
+
+export interface FullDeploymentHistoryItem extends HistoricalDeploymentRecord {
+  serviceId: string;
+  baselineMs: number;
+  varianceMs: number;
+  driftRatio: number;
+  driftScore: number;
+  driftLevel: 'NO_DRIFT' | 'SLIGHT_DRIFT' | 'MODERATE_DRIFT' | 'CRITICAL_DRIFT';
+  source: 'mongodb' | 'sqlite' | 'json';
+  deploymentSource: DeploymentSource;
+  recordType: DeploymentRecordType;
+}
+
+export interface FullDeploymentHistoryResponse {
+  service: string;
+  totalRecords: number;
+  filteredRecords: number;
+  services: string[];
+  baselineByService: Record<string, number>;
+  records: FullDeploymentHistoryItem[];
+}
+
+function classifyDeploymentRecord(record: {
+  version: string;
+  commitSha?: string;
+  prNumber?: number;
+  deploymentSource?: DeploymentSource;
+  recordType?: DeploymentRecordType;
+}): { recordType: DeploymentRecordType; deploymentSource: DeploymentSource } {
+  const v = (record.version || '').trim();
+  const inferredType: DeploymentRecordType =
+    record.recordType ||
+    (v.startsWith('Daily Rollup')
+      ? 'ROLLUP'
+      : v.startsWith('Snapshot #')
+        ? 'SNAPSHOT'
+        : 'DEPLOYMENT');
+
+  const inferredSource: DeploymentSource =
+    record.deploymentSource ||
+    (record.commitSha || record.prNumber !== undefined || v.startsWith('PR #') || v.startsWith('Commit ')
+      ? 'github-webhook'
+      : inferredType === 'ROLLUP'
+        ? 'daily-rollup'
+        : inferredType === 'SNAPSHOT'
+          ? 'legacy-snapshot'
+          : 'docker');
+
+  return { recordType: inferredType, deploymentSource: inferredSource };
 }
 
 export interface PredictedDeploymentRecord {
@@ -94,10 +173,33 @@ export class HistoricalDriftAnalyzer {
           version TEXT NOT NULL,
           p95_latency_ms REAL NOT NULL,
           evaluated_at TEXT NOT NULL,
-          timestamp_ms INTEGER NOT NULL
+          timestamp_ms INTEGER NOT NULL,
+          commit_sha TEXT,
+          pr_number INTEGER,
+          branch TEXT,
+          author TEXT,
+          repository TEXT,
+          deployment_source TEXT,
+          record_type TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_drift_service ON historical_drift_snapshots(service_id);
       `);
+      const extraColumns = [
+        'commit_sha TEXT',
+        'pr_number INTEGER',
+        'branch TEXT',
+        'author TEXT',
+        'repository TEXT',
+        'deployment_source TEXT',
+        'record_type TEXT',
+      ];
+      for (const colDef of extraColumns) {
+        try {
+          this.sqliteDb.exec(`ALTER TABLE historical_drift_snapshots ADD COLUMN ${colDef}`);
+        } catch {
+          // Column already exists
+        }
+      }
     } catch {
       // Graceful fallback to file-based JSON storage
       this.sqliteDb = null;
@@ -109,7 +211,9 @@ export class HistoricalDriftAnalyzer {
     if (this.sqliteDb) {
       try {
         const query = this.sqliteDb.prepare(
-          'SELECT service_id, version, p95_latency_ms, evaluated_at, timestamp_ms FROM historical_drift_snapshots ORDER BY timestamp_ms ASC'
+          `SELECT service_id, version, p95_latency_ms, evaluated_at, timestamp_ms,
+                  commit_sha, pr_number, branch, author, repository, deployment_source, record_type
+           FROM historical_drift_snapshots ORDER BY timestamp_ms ASC`
         );
         const rows = query.all();
         if (Array.isArray(rows) && rows.length > 0) {
@@ -120,6 +224,13 @@ export class HistoricalDriftAnalyzer {
               p95LatencyMs: parseFloat(Number(row.p95_latency_ms).toFixed(2)),
               evaluatedAt: String(row.evaluated_at),
               timestampMs: Number(row.timestamp_ms),
+              commitSha: row.commit_sha ? String(row.commit_sha) : undefined,
+              prNumber: row.pr_number !== null && row.pr_number !== undefined ? Number(row.pr_number) : undefined,
+              branch: row.branch ? String(row.branch) : undefined,
+              author: row.author ? String(row.author) : undefined,
+              repository: row.repository ? String(row.repository) : undefined,
+              deploymentSource: row.deployment_source || undefined,
+              recordType: row.record_type || undefined,
             };
             const list = this.baselineHistory.get(sId) || [];
             list.push(record);
@@ -176,18 +287,144 @@ export class HistoricalDriftAnalyzer {
   }
 
   private saveRecordToStorage(sId: string, record: HistoricalDeploymentRecord): void {
+    const { recordType, deploymentSource } = classifyDeploymentRecord(record);
+    const enrichedRecord: HistoricalDeploymentRecord = {
+      ...record,
+      recordType,
+      deploymentSource,
+    };
+
     if (this.sqliteDb) {
       try {
         const insertStmt = this.sqliteDb.prepare(`
-          INSERT INTO historical_drift_snapshots (service_id, version, p95_latency_ms, evaluated_at, timestamp_ms)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO historical_drift_snapshots (
+            service_id, version, p95_latency_ms, evaluated_at, timestamp_ms,
+            commit_sha, pr_number, branch, author, repository, deployment_source, record_type
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        insertStmt.run(sId, record.version, record.p95LatencyMs, record.evaluatedAt, record.timestampMs || Date.now());
+        insertStmt.run(
+          sId,
+          enrichedRecord.version,
+          enrichedRecord.p95LatencyMs,
+          enrichedRecord.evaluatedAt,
+          enrichedRecord.timestampMs || Date.now(),
+          enrichedRecord.commitSha ?? null,
+          enrichedRecord.prNumber ?? null,
+          enrichedRecord.branch ?? null,
+          enrichedRecord.author ?? null,
+          enrichedRecord.repository ?? null,
+          enrichedRecord.deploymentSource ?? null,
+          enrichedRecord.recordType ?? null
+        );
       } catch {
         // Ignore DB write errors
       }
     }
-    telemetryMongo.saveDriftSnapshot(sId, record).catch(() => {});
+    telemetryMongo.saveDriftSnapshot(sId, enrichedRecord).catch(() => {});
+  }
+
+  /**
+   * Resolves a repository folder name (e.g. "order-service") to the matching
+   * container/telemetry service ID (e.g. "order-service-1") when available.
+   */
+  public async resolveServiceId(rawServiceId: string): Promise<{
+    resolvedServiceId: string;
+    matchedContainer: DockerContainerInfo | null;
+  }> {
+    const clean = rawServiceId.trim().toLowerCase();
+    const running = await this.dockerCollector.getRunningContainers().catch(() => []);
+    const matched =
+      this.dockerCollector.matchContainer(running, clean) ||
+      this.dockerCollector.matchContainer(running, `${clean}-1`);
+
+    if (matched) {
+      return {
+        resolvedServiceId: matched.displayId.toLowerCase(),
+        matchedContainer: matched,
+      };
+    }
+
+    if (this.baselineHistory.has(clean)) {
+      return { resolvedServiceId: clean, matchedContainer: null };
+    }
+    if (this.baselineHistory.has(`${clean}-1`)) {
+      return { resolvedServiceId: `${clean}-1`, matchedContainer: null };
+    }
+
+    return { resolvedServiceId: clean, matchedContainer: null };
+  }
+
+  /**
+   * Records a real code deployment (e.g. from GitHub PR merge / push webhook via cscore-engine)
+   * together with the service's current P95 latency baseline.
+   */
+  public async recordDeployment(input: RecordDeploymentInput): Promise<{
+    serviceId: string;
+    record: HistoricalDeploymentRecord;
+  }> {
+    const { resolvedServiceId, matchedContainer } = await this.resolveServiceId(input.serviceId);
+    const timestampMs =
+      input.timestampMs && Number.isFinite(input.timestampMs) ? input.timestampMs : Date.now();
+    const evaluatedAt = new Date(timestampMs).toISOString().replace('T', ' ').slice(0, 19);
+
+    let p95Ms =
+      typeof input.p95LatencyMs === 'number' && Number.isFinite(input.p95LatencyMs) && input.p95LatencyMs > 0
+        ? input.p95LatencyMs
+        : 0;
+
+    if (p95Ms <= 0 && matchedContainer) {
+      p95Ms = await this.dockerCollector.measureContainerLatencyMs(matchedContainer).catch(() => 0);
+    }
+
+    const existingHistory = [...(this.baselineHistory.get(resolvedServiceId) || [])];
+    if (p95Ms <= 0 && existingHistory.length > 0) {
+      const sum = existingHistory.reduce((acc, r) => acc + r.p95LatencyMs, 0);
+      p95Ms = parseFloat((sum / existingHistory.length).toFixed(2));
+    }
+    if (p95Ms <= 0) {
+      p95Ms = 1.0; // Non-zero placeholder when service container is offline during deploy hook
+    }
+
+    const shortSha = input.commitSha ? input.commitSha.trim().slice(0, 7) : '';
+    let version = input.version?.trim() || '';
+    if (!version) {
+      if (input.prNumber !== undefined && shortSha) {
+        version = `PR #${input.prNumber} · ${shortSha}`;
+      } else if (input.prNumber !== undefined) {
+        version = `PR #${input.prNumber}`;
+      } else if (shortSha && input.branch) {
+        version = `Commit ${shortSha} (${input.branch})`;
+      } else if (shortSha) {
+        version = `Commit ${shortSha}`;
+      } else {
+        version = `Deployment ${evaluatedAt}`;
+      }
+    }
+
+    const record: HistoricalDeploymentRecord = {
+      version,
+      evaluatedAt,
+      p95LatencyMs: parseFloat(p95Ms.toFixed(2)),
+      timestampMs,
+      commitSha: input.commitSha?.trim() || undefined,
+      prNumber: typeof input.prNumber === 'number' ? input.prNumber : undefined,
+      branch: input.branch?.trim() || undefined,
+      author: input.author?.trim() || undefined,
+      repository: input.repository?.trim() || undefined,
+      deploymentSource: input.deploymentSource || 'github-webhook',
+      recordType: 'DEPLOYMENT',
+    };
+
+    existingHistory.push(record);
+    if (existingHistory.length > HistoricalDriftAnalyzer.MAX_HISTORY_PER_SERVICE) {
+      existingHistory.splice(0, existingHistory.length - HistoricalDriftAnalyzer.MAX_HISTORY_PER_SERVICE);
+    }
+    this.baselineHistory.set(resolvedServiceId, existingHistory);
+    this.saveRecordToStorage(resolvedServiceId, record);
+    this.persistBaselines();
+
+    return { serviceId: resolvedServiceId, record };
   }
 
   /**
@@ -479,6 +716,291 @@ export class HistoricalDriftAnalyzer {
       ],
       recommendation,
       forecast,
+    };
+  }
+
+  /**
+   * Returns full persisted deployment history from MongoDB, SQLite, and local JSON baselines,
+   * supporting service filtering, date range filtering, and text search.
+   */
+  public async getFullDeploymentHistory(options?: {
+    serviceId?: string;
+    from?: string;
+    to?: string;
+    search?: string;
+    recordType?: string;
+    limit?: number;
+  }): Promise<FullDeploymentHistoryResponse> {
+    const requestedService = options?.serviceId?.trim().toLowerCase() || 'all';
+    const requestedType = (options?.recordType || 'all').trim().toUpperCase();
+    const searchTerm = (options?.search || '').trim().toLowerCase();
+    const safeLimit = Math.max(1, Math.min(1000, Number(options?.limit) || 500));
+
+    const parseDateBoundary = (value: string | undefined, endOfDay: boolean): number | undefined => {
+      if (!value) return undefined;
+      const trimmed = value.trim();
+      if (!trimmed) return undefined;
+      if (/^\d+$/.test(trimmed)) {
+        const numeric = Number(trimmed);
+        return Number.isFinite(numeric) ? numeric : undefined;
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        const iso = endOfDay ? `${trimmed}T23:59:59.999Z` : `${trimmed}T00:00:00.000Z`;
+        const parsed = Date.parse(iso);
+        return Number.isFinite(parsed) ? parsed : undefined;
+      }
+      const parsed = Date.parse(trimmed);
+      return Number.isFinite(parsed) ? parsed : undefined;
+    };
+
+    const fromMs = parseDateBoundary(options?.from, false);
+    const toMs = parseDateBoundary(options?.to, true);
+
+    type RawHistoryEntry = {
+      serviceId: string;
+      version: string;
+      evaluatedAt: string;
+      p95LatencyMs: number;
+      timestampMs: number;
+      source: 'mongodb' | 'sqlite' | 'json';
+      commitSha?: string;
+      prNumber?: number;
+      branch?: string;
+      author?: string;
+      repository?: string;
+      deploymentSource: DeploymentSource;
+      recordType: DeploymentRecordType;
+    };
+
+    const mergedMap = new Map<string, RawHistoryEntry>();
+    const addRecord = (
+      entry: Omit<RawHistoryEntry, 'deploymentSource' | 'recordType'> & {
+        deploymentSource?: DeploymentSource;
+        recordType?: DeploymentRecordType;
+      }
+    ) => {
+      if (!Number.isFinite(entry.p95LatencyMs) || entry.p95LatencyMs <= 0) return;
+      const cleanService = entry.serviceId.trim().toLowerCase();
+      const normalizedTs =
+        Number.isFinite(entry.timestampMs) && entry.timestampMs > 0
+          ? entry.timestampMs
+          : Date.parse(entry.evaluatedAt.replace(' ', 'T')) || 0;
+      const classified = classifyDeploymentRecord(entry);
+      const dedupeKey = `${cleanService}|${entry.version}|${entry.evaluatedAt}|${entry.p95LatencyMs.toFixed(2)}`;
+      if (!mergedMap.has(dedupeKey)) {
+        mergedMap.set(dedupeKey, {
+          ...entry,
+          serviceId: cleanService,
+          p95LatencyMs: parseFloat(entry.p95LatencyMs.toFixed(2)),
+          timestampMs: normalizedTs,
+          deploymentSource: classified.deploymentSource,
+          recordType: classified.recordType,
+        });
+      }
+    };
+
+    // 1. Load from MongoDB (highest priority source)
+    const mongoRecords = await telemetryMongo.getFullDriftHistory({
+      serviceId: requestedService === 'all' ? undefined : requestedService,
+      limit: 1000,
+    });
+    for (const rec of mongoRecords) {
+      addRecord({
+        serviceId: rec.serviceId,
+        version: rec.version,
+        evaluatedAt: rec.evaluatedAt,
+        p95LatencyMs: rec.p95LatencyMs,
+        timestampMs: rec.timestampMs || 0,
+        source: 'mongodb',
+        commitSha: rec.commitSha,
+        prNumber: rec.prNumber,
+        branch: rec.branch,
+        author: rec.author,
+        repository: rec.repository,
+        deploymentSource: rec.deploymentSource,
+        recordType: rec.recordType,
+      });
+    }
+
+    // 2. Load from SQLite (all historical rows without the 20-item in-memory cap)
+    if (this.sqliteDb) {
+      try {
+        const rows =
+          requestedService !== 'all'
+            ? this.sqliteDb
+                .prepare(
+                  `SELECT service_id, version, p95_latency_ms, evaluated_at, timestamp_ms,
+                          commit_sha, pr_number, branch, author, repository, deployment_source, record_type
+                   FROM historical_drift_snapshots WHERE LOWER(service_id) = ? ORDER BY timestamp_ms DESC`
+                )
+                .all(requestedService)
+            : this.sqliteDb
+                .prepare(
+                  `SELECT service_id, version, p95_latency_ms, evaluated_at, timestamp_ms,
+                          commit_sha, pr_number, branch, author, repository, deployment_source, record_type
+                   FROM historical_drift_snapshots ORDER BY timestamp_ms DESC`
+                )
+                .all();
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            addRecord({
+              serviceId: String(row.service_id),
+              version: String(row.version),
+              evaluatedAt: String(row.evaluated_at),
+              p95LatencyMs: Number(row.p95_latency_ms),
+              timestampMs: Number(row.timestamp_ms) || 0,
+              source: 'sqlite',
+              commitSha: row.commit_sha ? String(row.commit_sha) : undefined,
+              prNumber: row.pr_number !== null && row.pr_number !== undefined ? Number(row.pr_number) : undefined,
+              branch: row.branch ? String(row.branch) : undefined,
+              author: row.author ? String(row.author) : undefined,
+              repository: row.repository ? String(row.repository) : undefined,
+              deploymentSource: row.deployment_source || undefined,
+              recordType: row.record_type || undefined,
+            });
+          }
+        }
+      } catch {
+        // Ignore SQLite read errors
+      }
+    }
+
+    // 3. Load from in-memory map & persisted drift-baselines.json
+    for (const [sId, records] of this.baselineHistory.entries()) {
+      if (requestedService !== 'all' && sId.toLowerCase() !== requestedService) continue;
+      for (const rec of records) {
+        addRecord({
+          serviceId: sId,
+          version: rec.version,
+          evaluatedAt: rec.evaluatedAt,
+          p95LatencyMs: rec.p95LatencyMs,
+          timestampMs: rec.timestampMs || 0,
+          source: 'json',
+          commitSha: rec.commitSha,
+          prNumber: rec.prNumber,
+          branch: rec.branch,
+          author: rec.author,
+          repository: rec.repository,
+          deploymentSource: rec.deploymentSource,
+          recordType: rec.recordType,
+        });
+      }
+    }
+
+    // Also inspect drift-baselines.json directly in case it contains older records not in memory
+    try {
+      if (fs.existsSync(this.storageFilePath)) {
+        const raw = fs.readFileSync(this.storageFilePath, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          for (const [sId, records] of Object.entries(parsed)) {
+            if (requestedService !== 'all' && sId.toLowerCase() !== requestedService) continue;
+            if (Array.isArray(records)) {
+              for (const rec of records as any[]) {
+                if (rec && typeof rec.p95LatencyMs === 'number') {
+                  addRecord({
+                    serviceId: sId,
+                    version: String(rec.version || 'Baseline'),
+                    evaluatedAt: String(rec.evaluatedAt || ''),
+                    p95LatencyMs: rec.p95LatencyMs,
+                    timestampMs: Number(rec.timestampMs) || 0,
+                    source: 'json',
+                    commitSha: rec.commitSha,
+                    prNumber: rec.prNumber,
+                    branch: rec.branch,
+                    author: rec.author,
+                    repository: rec.repository,
+                    deploymentSource: rec.deploymentSource,
+                    recordType: rec.recordType,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore JSON read errors
+    }
+
+    const allEntries = Array.from(mergedMap.values());
+
+    // Compute average baseline per service across its historical records
+    const sumsByService = new Map<string, { sum: number; count: number }>();
+    for (const entry of allEntries) {
+      const acc = sumsByService.get(entry.serviceId) || { sum: 0, count: 0 };
+      acc.sum += entry.p95LatencyMs;
+      acc.count += 1;
+      sumsByService.set(entry.serviceId, acc);
+    }
+
+    const baselineByService: Record<string, number> = {};
+    for (const [sId, acc] of sumsByService.entries()) {
+      baselineByService[sId] = parseFloat((acc.sum / Math.max(1, acc.count)).toFixed(2));
+    }
+
+    const enriched: FullDeploymentHistoryItem[] = allEntries.map((entry) => {
+      const baselineMs = baselineByService[entry.serviceId] ?? entry.p95LatencyMs;
+      const varianceMs = parseFloat((entry.p95LatencyMs - baselineMs).toFixed(2));
+      const driftRatio = baselineMs > 0 ? parseFloat((entry.p95LatencyMs / baselineMs).toFixed(3)) : 1.0;
+      const driftScore = driftRatio > 1.0 ? Math.min(1.0, parseFloat((driftRatio - 1.0).toFixed(3))) : 0.0;
+
+      let driftLevel: FullDeploymentHistoryItem['driftLevel'] = 'NO_DRIFT';
+      if (driftScore >= 0.7) driftLevel = 'CRITICAL_DRIFT';
+      else if (driftScore >= 0.4) driftLevel = 'MODERATE_DRIFT';
+      else if (driftScore >= 0.15) driftLevel = 'SLIGHT_DRIFT';
+
+      return {
+        ...entry,
+        baselineMs,
+        varianceMs,
+        driftRatio,
+        driftScore,
+        driftLevel,
+      };
+    });
+
+    // Sort newest first
+    enriched.sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
+
+    const filtered = enriched.filter((item) => {
+      if (requestedType !== 'ALL' && item.recordType !== requestedType) {
+        return false;
+      }
+      const ts = item.timestampMs || Date.parse(item.evaluatedAt.replace(' ', 'T')) || 0;
+      if (fromMs !== undefined && ts > 0 && ts < fromMs) return false;
+      if (toMs !== undefined && ts > 0 && ts > toMs) return false;
+      if (searchTerm) {
+        const haystack = [
+          item.version,
+          item.serviceId,
+          item.evaluatedAt,
+          item.driftLevel,
+          item.source,
+          item.deploymentSource,
+          item.recordType,
+          item.commitSha || '',
+          item.prNumber !== undefined ? `pr #${item.prNumber}` : '',
+          item.branch || '',
+          item.author || '',
+          item.repository || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(searchTerm)) return false;
+      }
+      return true;
+    });
+
+    const services = Array.from(new Set(allEntries.map((e) => e.serviceId))).sort();
+
+    return {
+      service: requestedService,
+      totalRecords: enriched.length,
+      filteredRecords: filtered.length,
+      services,
+      baselineByService,
+      records: filtered.slice(0, safeLimit),
     };
   }
 }

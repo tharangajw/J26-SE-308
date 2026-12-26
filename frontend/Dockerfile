@@ -7,5 +7,5 @@ RUN npm ci
 
 COPY . .
 
-EXPOSE 5173
-CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+EXPOSE 3000
+CMD ["./node_modules/.bin/vite", "--host", "0.0.0.0"]

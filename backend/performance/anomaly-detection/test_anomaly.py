@@ -323,5 +323,34 @@ def test_pscore_history_syncs_with_collector_mongodb():
     assert posted_payloads[0]["timestampMs"] == 2_000_000
 
 
+def test_five_component_pscore_ahp_throughput_and_resource_efficiency():
+    # 1. Verify 5x5 AHP validation for default 15% rubric (4/3/3/2/3)
+    ahp = PScoreAndRecommendationEngine.compute_ahp_validation()
+    assert len(ahp["pairwiseMatrix"]) == 5
+    assert ahp["randomIndexRI"] == 1.12
+    assert ahp["isConsistent"] is True
+    assert ahp["consistencyRatioCR"] < 0.10
+    assert abs(sum(ahp["normalizedWeights"].values()) - 1.0) < 1e-3
+
+    # 2. Verify Throughput Efficiency: 500 RPS normal -> 300 RPS degraded = 0.400 penalty
+    thru = PScoreAndRecommendationEngine.compute_throughput_efficiency(
+        observed_rps=300.0, baseline_rps=500.0, error_rate=0.0
+    )
+    assert thru["throughputScore"] == 0.4
+    assert thru["throughputLevel"] == "DEGRADED"
+    assert thru["capacityRetentionPct"] == 60.0
+
+    # 3. Verify Resource Efficiency: Service A (80% CPU, 1000 RPS) more efficient than Service B (80% CPU, 200 RPS)
+    svc_a = PScoreAndRecommendationEngine.compute_resource_efficiency(
+        cpu_millicores=800.0, memory_mb=256.0, observed_rps=1000.0
+    )
+    svc_b = PScoreAndRecommendationEngine.compute_resource_efficiency(
+        cpu_millicores=800.0, memory_mb=256.0, observed_rps=200.0
+    )
+    assert svc_a["resourceScore"] < svc_b["resourceScore"]
+    assert svc_a["cpuPerRequestMillicores"] == 0.8
+    assert svc_b["cpuPerRequestMillicores"] == 4.0
+
+
 if __name__ == "__main__":
     test_anomaly_detection()
