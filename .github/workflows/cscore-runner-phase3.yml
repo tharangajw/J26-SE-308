@@ -1,0 +1,35 @@
+name: C-Score Runner-Native Phase 3 (Ephemeral KinD)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Backend pending-job correlation ID"
+        required: true
+        type: string
+      external_repo:
+        description: "External repository (owner/repo)"
+        required: true
+        type: string
+      pr_number:
+        description: "Pull Request number"
+        required: true
+        type: string
+      expected_sha:
+        description: "Exact expected PR head commit SHA"
+        required: true
+        type: string
+      service_name:
+        description: "Target microservice folder name"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  registration-stub:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Registration stub only
+        run: echo "Registration stub only. Dispatch with ref=bugfix/ci-cd-aware-system."
