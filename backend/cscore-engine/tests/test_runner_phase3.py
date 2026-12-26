@@ -652,3 +652,406 @@ def test_otel_sidecar_volume_trace_retrieval_and_java_buildpack_fallback(monkeyp
     # 3. Empty or failing trace-reader exec records diagnostics and keeps resourceSpans=[]
     spans_bad, errs = rp3._parse_otel_file_export("{bad-json\n")
     assert spans_bad == [] and errs == 1
+
+
+def test_resource_usage_unit_conversion_stats_and_partial_unavailable(monkeypatch):
+    # 3. CPU and Memory unit conversion
+    assert rp3._parse_k8s_cpu_millicores("250000000n") == 250.0
+    assert rp3._parse_k8s_cpu_millicores("50000u") == 50.0
+    assert rp3._parse_k8s_cpu_millicores("450m") == 450.0
+    assert rp3._parse_k8s_cpu_millicores("1.5") == 1500.0
+    assert rp3._parse_k8s_mem_mi("1024Ki") == 1.0
+    assert rp3._parse_k8s_mem_mi("310Mi") == 310.0
+    assert rp3._parse_k8s_mem_mi("1Gi") == 1024.0
+
+    # 1 & 2. Collect timestamped samples and compute avg/peak/min
+    monkeypatch.setattr(rp3.shutil, "which", lambda cmd: "/usr/bin/kubectl" if cmd == "kubectl" else None)
+    monkeypatch.setattr(rp3.time, "sleep", lambda _: None)
+    clock = iter([0.0, 1.0, 6.0, 12.0])
+    monkeypatch.setattr(rp3.time, "monotonic", lambda: next(clock, 12.0))
+    responses = iter([
+        json.dumps({"items": [{"metadata": {"name": "svc-1"}, "timestamp": "2026-12-26T18:00:00Z", "containers": [{"usage": {"cpu": "200m", "memory": "256Mi"}}]}]}),
+        json.dumps({"items": [{"metadata": {"name": "svc-1"}, "timestamp": "2026-12-26T18:00:15Z", "containers": [{"usage": {"cpu": "800m", "memory": "512Mi"}}]}]}),
+    ])
+    monkeypatch.setattr(rp3.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, next(responses), ""))
+
+    cpu_peak, mem_peak, method, ru = rp3.collect_k8s_resource_usage(
+        "ns", "svc", cpu_limit_m=1000.0, mem_limit_mi=1024.0, cpu_request_m=200.0, mem_request_mi=384.0
+    )
+    assert cpu_peak == 80.0 and mem_peak == 50.0 and method == "k8s_metrics_api_time_series_max"
+    assert ru["collection_status"] == "complete"
+    assert ru["sample_count"] == 2
+    assert ru["cpu"]["average_usage_millicores"] == 500.0
+    assert ru["cpu"]["peak_usage_millicores"] == 800.0
+    assert ru["cpu"]["average_utilization_pct"] == 50.0
+    assert ru["cpu"]["peak_utilization_pct"] == 80.0
+    assert ru["cpu"]["minimum_utilization_pct"] == 20.0
+    assert ru["cpu"]["request_millicores"] == 200.0 and ru["cpu"]["limit_millicores"] == 1000.0
+    assert ru["memory"]["average_usage_mib"] == 384.0
+    assert ru["memory"]["peak_usage_mib"] == 512.0
+    assert ru["memory"]["minimum_utilization_pct"] == 25.0
+    assert len(ru["cpu"]["samples"]) == 2 and len(ru["memory"]["samples"]) == 2
+
+    # 4. Missing Metrics Server -> unavailable, never fabricated zeros
+    monkeypatch.setattr(rp3.shutil, "which", lambda cmd: None)
+    c_u, m_u, meth_u, ru_u = rp3.collect_k8s_resource_usage("ns", "svc")
+    assert c_u is None and m_u is None and meth_u == "kubectl_unavailable"
+    assert ru_u["collection_status"] == "unavailable"
+    assert ru_u["cpu"]["average_utilization_pct"] is None
+    assert ru_u["memory"]["average_usage_mib"] is None
+
+    # 5. Partial samples (1 sample before timeout) preserved and marked partial
+    monkeypatch.setattr(rp3.shutil, "which", lambda cmd: "/usr/bin/kubectl" if cmd == "kubectl" else None)
+    p_clock = iter([0.0, 1.0, 50.0])
+    monkeypatch.setattr(rp3.time, "monotonic", lambda: next(p_clock, 50.0))
+    p_resp = json.dumps({"items": [{"metadata": {"name": "svc-1"}, "timestamp": "2026-12-26T18:01:00Z", "containers": [{"usage": {"cpu": "450m", "memory": "300Mi"}}]}]})
+    monkeypatch.setattr(rp3.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, p_resp, ""))
+    c_p, m_p, meth_p, ru_p = rp3.collect_k8s_resource_usage("ns", "svc", cpu_limit_m=1000.0, mem_limit_mi=1024.0, min_distinct_timestamps=2, observation_timeout_s=40.0)
+    assert c_p is None and m_p is None and meth_p == "insufficient_fresh_metrics_timestamps"
+    assert ru_p["collection_status"] == "partial"
+    assert ru_p["sample_count"] == 1
+    assert ru_p["cpu"]["peak_usage_millicores"] == 450.0
+    assert ru_p["memory"]["peak_usage_mib"] == 300.0
+
+
+def test_resource_usage_validation_github_report_and_risk_isolation(monkeypatch, tmp_path):
+    from app.github.checks import build_report
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test_ru.db"))
+    db.init_db()
+    repo = db.add_repo("org/ru-svc", installation_id=1)
+
+    # 6. Old evidence artifact without resource_usage remains valid
+    old_ev = _make_sample_evidence("j-old-ru")
+    pending_old = {
+        "job_id": "j-old-ru",
+        "repo_full_name": "owner/client-repo",
+        "pr_number": 10,
+        "head_sha": "a" * 40,
+        "service_name": "orders-service",
+        "workflow_run_id": 987654,
+    }
+    ok_old, errs_old = backend_rp3.validate_runner_evidence(old_ev, pending_old)
+    assert ok_old is True and errs_old == []
+
+    # Malformed resource_usage is safely rejected
+    bad_ev = _make_sample_evidence("j-old-ru", resource_usage={"schema_version": "1.0", "collection_status": "bogus", "sample_count": -1})
+    ok_bad, errs_bad = backend_rp3.validate_runner_evidence(bad_ev, pending_old)
+    assert ok_bad is False and errs_bad
+
+    # 7, 8, 9. New artifact preserves timestamped samples, renders GitHub Check section, and missing resource_usage does not cause INCOMPLETE
+    monkeypatch.setattr(backend_rp3, "get_phase1_features", lambda *a, **kw: {"commit_freq": 1.0, "co_deploy_rate": 0.0, "coupling_index": 0.02})
+    monkeypatch.setattr(backend_rp3, "get_phase2_features", lambda *a, **kw: {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "downstream_services": [], "breaking_messages": []})
+
+    captured_reports = []
+    monkeypatch.setattr(backend_rp3, "complete_check", lambda *a, **kw: captured_reports.append(a[5]))
+
+    ru_payload = {
+        "schema_version": "1.0",
+        "collection_status": "complete",
+        "source": "Kubernetes Metrics API",
+        "observation_duration_seconds": 15.2,
+        "sample_count": 2,
+        "first_sample_timestamp": "2026-12-26T18:00:00+00:00",
+        "last_sample_timestamp": "2026-12-26T18:00:15+00:00",
+        "cpu": {
+            "average_usage_millicores": 450.0,
+            "peak_usage_millicores": 820.0,
+            "average_utilization_pct": 45.0,
+            "peak_utilization_pct": 82.0,
+            "minimum_utilization_pct": 20.0,
+            "limit_millicores": 1000.0,
+            "request_millicores": 200.0,
+            "sample_count": 2,
+            "samples": [
+                {"timestamp": "2026-12-26T18:00:00+00:00", "usage_millicores": 200.0, "utilization_pct": 20.0},
+                {"timestamp": "2026-12-26T18:00:15+00:00", "usage_millicores": 820.0, "utilization_pct": 82.0},
+            ],
+        },
+        "memory": {
+            "average_usage_mib": 310.0,
+            "peak_usage_mib": 420.0,
+            "average_utilization_pct": 31.0,
+            "peak_utilization_pct": 42.0,
+            "minimum_utilization_pct": 25.0,
+            "limit_mib": 1024.0,
+            "request_mib": 384.0,
+            "sample_count": 2,
+            "samples": [
+                {"timestamp": "2026-12-26T18:00:00+00:00", "usage_mib": 256.0, "utilization_pct": 25.0},
+                {"timestamp": "2026-12-26T18:00:15+00:00", "usage_mib": 420.0, "utilization_pct": 42.0},
+            ],
+        },
+    }
+    db.create_runner_job(
+        job_id="j-ru-1", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="orders-service", check_id=55, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-ru-1",
+    )
+    ev_with_ru = _make_sample_evidence("j-ru-1", kubernetes_available=True, pod_restarts=0, resource_usage=ru_payload)
+    res_with_ru = backend_rp3.complete_runner_phase3_job("j-ru-1", ev_with_ru)
+    assert res_with_ru["decision"] == "LOW_RISK"
+    assert res_with_ru["resource_usage"]["cpu"]["samples"][1]["usage_millicores"] == 820.0
+    assert "### Runtime Resource Analysis (Informational Only)" in captured_reports[0]
+    assert "- Peak: 82.0%" in captured_reports[0]
+    assert "- Peak Consumption: 820.0m" in captured_reports[0]
+    assert "**Usage Timeline:**" in captured_reports[0]
+
+    # 9 & 10. Missing CPU/memory (null) does not make Phase 3 INCOMPLETE and does not change cscore/decision
+    db.create_runner_job(
+        job_id="j-ru-none", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="orders-service", check_id=56, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-ru-none",
+    )
+    ev_no_ru = _make_sample_evidence("j-ru-none", kubernetes_available=True, pod_restarts=0)
+    ev_no_ru["telemetry"]["cpu_spike_pct"] = None
+    ev_no_ru["telemetry"]["mem_spike_pct"] = None
+    ev_no_ru["field_completeness"]["cpu_spike_pct"] = False
+    ev_no_ru["field_completeness"]["mem_spike_pct"] = False
+    res_no_ru = backend_rp3.complete_runner_phase3_job("j-ru-none", ev_no_ru)
+    assert res_no_ru["decision"] == res_with_ru["decision"] == "LOW_RISK"
+    assert res_no_ru["cscore"] == res_with_ru["cscore"]
+    assert res_no_ru["evidence_complete"] is True
+    assert "- **Status:** Unavailable" in captured_reports[1]
+
+    # Direct build_report check for unavailable without fabricating zeros
+    empty_report = build_report("svc", {"decision": "INCOMPLETE", "threshold": 28.9, "features": {"commit_freq": 0, "co_deploy_rate": 0}}, {"coupling_index": 0.0}, {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []})
+    assert "### Runtime Resource Analysis (Informational Only)" in empty_report
+    assert "- **CPU:** Unavailable" in empty_report
+
+
+def test_waiting_notice_progress_callbacks_and_failure_messages(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from app.api import telemetry as telemetry_api
+    from app.github import checks
+    from app.main import app
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test_prog.db"))
+    db.init_db()
+    repo = db.add_repo("owner/client-repo", installation_id=1)
+
+    # 1. create_check includes initial waiting notice & in_progress status
+    posted = []
+    patched = []
+
+    class FakeResp:
+        def __init__(self, cid=777):
+            self._cid = cid
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"id": self._cid}
+
+    monkeypatch.setattr(checks, "_headers", lambda inst: {"Authorization": "token t"})
+    monkeypatch.setattr(checks.requests, "post", lambda url, headers=None, json=None, timeout=30: (posted.append(json), FakeResp(777))[1])
+    monkeypatch.setattr(checks.requests, "patch", lambda url, headers=None, json=None, timeout=20: (patched.append(json), FakeResp(777))[1])
+
+    cid = checks.create_check(1, "owner/client-repo", "a" * 40)
+    assert cid == 777
+    assert posted[0]["status"] == "in_progress"
+    assert posted[0]["output"]["title"] == "C-Score Runtime Analysis in Progress"
+    assert "No client-side Dockerfile is required" in posted[0]["output"]["summary"]
+
+    # 2. update_check_progress deduplicates identical stage updates and keeps status=in_progress
+    assert checks.update_check_progress(1, "owner/client-repo", cid, "Building Microservices", dockerfile_less=True) is True
+    assert checks.update_check_progress(1, "owner/client-repo", cid, "Building Microservices", dockerfile_less=True) is False
+    assert len(patched) == 1
+    assert patched[0]["status"] == "in_progress"
+    assert "conclusion" not in patched[0]
+    assert "does not need a Dockerfile" in patched[0]["output"]["summary"]
+
+    # 3. Authenticated /api/phase3/runner/progress validates job, secret, SHA, repo, PR, and stage
+    db.create_runner_job(
+        job_id="j-prog-1", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="orders-service", check_id=cid, central_repo="org/c",
+        workflow_file="w.yml", batch_id="b-prog-1", status="dispatched",
+    )
+    monkeypatch.setattr(telemetry_api, "RUNNER_CALLBACK_SECRET", "top-secret-prog")
+    client = TestClient(app)
+
+    bad_auth = client.post(
+        "/api/phase3/runner/progress",
+        json={"job_id": "j-prog-1", "external_repo": "owner/client-repo", "pr_number": 10, "expected_sha": "a" * 40, "stage": "Deploying Microservices"},
+        headers={"x-cscore-runner-secret": "wrong"},
+    )
+    assert bad_auth.status_code == 401
+
+    bad_sha = client.post(
+        "/api/phase3/runner/progress",
+        json={"job_id": "j-prog-1", "external_repo": "owner/client-repo", "pr_number": 10, "expected_sha": "b" * 40, "stage": "Deploying Microservices"},
+        headers={"x-cscore-runner-secret": "top-secret-prog"},
+    )
+    assert bad_sha.status_code == 400
+
+    ok_prog = client.post(
+        "/api/phase3/runner/progress",
+        json={"job_id": "j-prog-1", "external_repo": "owner/client-repo", "pr_number": 10, "expected_sha": "a" * 40, "stage": "Deploying Microservices", "workflow_run_id": 555},
+        headers={"x-cscore-runner-secret": "top-secret-prog"},
+    )
+    assert ok_prog.status_code == 200
+    assert ok_prog.json()["accepted"] is True
+    assert patched[-1]["status"] == "in_progress"
+    assert "conclusion" not in patched[-1]
+
+    # 4. Build failure / startup timeout never become HIGH_RISK -> INCOMPLETE with clear notice
+    db.create_runner_job(
+        job_id="j-build-fail", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="orders-service", check_id=cid, central_repo="org/c",
+        workflow_file="w.yml", batch_id="b-bf-1", status="dispatched",
+    )
+    monkeypatch.setattr(backend_rp3, "get_phase1_features", lambda *a, **kw: {"commit_freq": 1.0, "co_deploy_rate": 0.0, "coupling_index": 0.02})
+    monkeypatch.setattr(backend_rp3, "get_phase2_features", lambda *a, **kw: {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "downstream_services": [], "breaking_messages": []})
+    bf_ev = _make_sample_evidence("j-build-fail", build_status="build_failed", runtime_status="not_run")
+    bf_ev["telemetry"]["resourceSpans"] = []
+    bf_ev["field_completeness"]["otel_spans"] = False
+    bf_res = backend_rp3.complete_runner_phase3_job("j-build-fail", bf_ev, complete_github_check=False)
+    assert bf_res["decision"] == "INCOMPLETE"
+    assert "build failed" in bf_res["phase3_error"].lower()
+
+    # Completed job rejects subsequent progress callbacks
+    stale_prog = client.post(
+        "/api/phase3/runner/progress",
+        json={"job_id": "j-build-fail", "external_repo": "owner/client-repo", "pr_number": 10, "expected_sha": "a" * 40, "stage": "Collecting Runtime Telemetry"},
+        headers={"x-cscore-runner-secret": "top-secret-prog"},
+    )
+    assert stale_prog.status_code == 200
+    assert stale_prog.json()["accepted"] is False
+
+
+def test_monotonic_progress_and_multi_service_batch_concurrency(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from app.github import checks
+
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test_batch_prog.db"))
+    db.init_db()
+    repo = db.add_repo("owner/client-repo", installation_id=1)
+
+    patched_calls = []
+    completed_calls = []
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(checks, "_headers", lambda inst: {"Authorization": "token t"})
+    monkeypatch.setattr(checks.requests, "patch", lambda url, headers=None, json=None, timeout=20: (patched_calls.append(json), FakeResp())[1])
+    monkeypatch.setattr(backend_rp3, "complete_check", lambda *a, **kw: completed_calls.append(a))
+    monkeypatch.setattr(backend_rp3, "get_phase1_features", lambda *a, **kw: {"commit_freq": 1.0, "co_deploy_rate": 0.0, "coupling_index": 0.02})
+    monkeypatch.setattr(backend_rp3, "get_phase2_features", lambda *a, **kw: {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "downstream_services": [], "breaking_messages": []})
+
+    # Two sibling jobs in the same PR batch sharing check_id=888
+    db.create_runner_job(
+        job_id="j-visits", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="visits-service", check_id=888, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-multi-1", status="dispatched",
+    )
+    db.create_runner_job(
+        job_id="j-vets", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=10, head_sha="a" * 40, base_branch="main",
+        service_name="vets-service", check_id=888, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-multi-1", status="dispatched",
+    )
+
+    # 1. Forward transitions accepted: Building -> Deploying -> Collecting
+    r1 = backend_rp3.record_runner_phase3_progress(
+        job_id="j-visits", external_repo="owner/client-repo", pr_number=10, expected_sha="a" * 40, stage="Building Microservices"
+    )
+    r2 = backend_rp3.record_runner_phase3_progress(
+        job_id="j-visits", external_repo="owner/client-repo", pr_number=10, expected_sha="a" * 40, stage="Deploying Microservices"
+    )
+    r3 = backend_rp3.record_runner_phase3_progress(
+        job_id="j-visits", external_repo="owner/client-repo", pr_number=10, expected_sha="a" * 40, stage="Collecting Runtime Telemetry"
+    )
+    assert r1["accepted"] and r2["accepted"] and r3["accepted"]
+
+    # 2. Delayed Building callback after Deploying/Collecting is rejected
+    r_stale = backend_rp3.record_runner_phase3_progress(
+        job_id="j-visits", external_repo="owner/client-repo", pr_number=10, expected_sha="a" * 40, stage="Building Microservices"
+    )
+    assert r_stale["accepted"] is False
+    assert "out_of_order_regression" in r_stale["reason"]
+
+    # 3. Duplicate stage callback does not trigger GitHub API update
+    patch_count_before = len(patched_calls)
+    r_dup = backend_rp3.record_runner_phase3_progress(
+        job_id="j-visits", external_repo="owner/client-repo", pr_number=10, expected_sha="a" * 40, stage="Collecting Runtime Telemetry"
+    )
+    assert r_dup["accepted"] is True and r_dup["changed"] is False and r_dup["check_updated"] is False
+    assert len(patched_calls) == patch_count_before
+
+    # 4, 5, 6, 7. Slower sibling at Building does not overwrite visits-service's Collecting stage;
+    # aggregate summary lists both services and overall stage is least advanced active job (Building Microservices).
+    r_vets = backend_rp3.record_runner_phase3_progress(
+        job_id="j-vets", external_repo="owner/client-repo", pr_number=10, expected_sha="a" * 40, stage="Building Microservices"
+    )
+    assert r_vets["accepted"] is True
+    latest_summary = patched_calls[-1]["output"]["summary"]
+    assert "`visits-service` — Collecting Runtime Telemetry" in latest_summary
+    assert "`vets-service` — Building Microservices" in latest_summary
+    assert "Runtime analysis in progress — 2 services" in latest_summary
+    assert "Current stage: Building Microservices" in latest_summary
+    assert patched_calls[-1]["output"]["title"].endswith("Building Microservices")
+
+    # 8. Completing visits-service while vets-service is still dispatched does NOT finalize or emit Finalizing Risk Assessment
+    ev_visits = _make_sample_evidence("j-visits", service_name="visits-service", kubernetes_available=True, pod_restarts=0)
+    backend_rp3.complete_runner_phase3_job("j-visits", ev_visits)
+    assert len(completed_calls) == 0
+    assert not any("Finalizing Risk Assessment" in p["output"]["title"] for p in patched_calls)
+
+    # 9 & 10. Concurrent completion of remaining sibling + duplicate completion of visits-service finalizes EXACTLY ONCE
+    db.create_runner_job(
+        job_id="j-c1", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=11, head_sha="a" * 40, base_branch="main",
+        service_name="svc-1", check_id=889, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-conc-1", status="dispatched",
+    )
+    db.create_runner_job(
+        job_id="j-c2", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=11, head_sha="a" * 40, base_branch="main",
+        service_name="svc-2", check_id=889, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-conc-1", status="dispatched",
+    )
+    completed_calls.clear()
+    barrier = threading.Barrier(2)
+
+    def _finish(jid, svc):
+        ev = _make_sample_evidence(jid, pr_number=11, service_name=svc, kubernetes_available=True, pod_restarts=0)
+        barrier.wait(timeout=5)
+        return backend_rp3.complete_runner_phase3_job(jid, ev)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_finish, "j-c1", "svc-1")
+        f2 = pool.submit(_finish, "j-c2", "svc-2")
+        f1.result()
+        f2.result()
+
+    assert len(completed_calls) == 1
+
+    # 11. Failed/incomplete sibling preserves fail-closed INCOMPLETE behavior
+    db.create_runner_job(
+        job_id="j-f1", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=12, head_sha="a" * 40, base_branch="main",
+        service_name="svc-ok", check_id=890, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-fail-1", status="dispatched",
+    )
+    db.create_runner_job(
+        job_id="j-f2", repo_id=repo["id"], repo_full_name="owner/client-repo",
+        installation_id=1, pr_number=12, head_sha="a" * 40, base_branch="main",
+        service_name="svc-bad", check_id=890, central_repo="org/c",
+        workflow_file="w.yml", batch_id="batch-fail-1", status="dispatched",
+    )
+    completed_calls.clear()
+    backend_rp3.complete_runner_phase3_job("j-f1", _make_sample_evidence("j-f1", pr_number=12, service_name="svc-ok", kubernetes_available=True, pod_restarts=0))
+    ev_bad = _make_sample_evidence("j-f2", pr_number=12, service_name="svc-bad", build_status="build_failed", runtime_status="not_run")
+    ev_bad["telemetry"]["resourceSpans"] = []
+    ev_bad["field_completeness"]["otel_spans"] = False
+    backend_rp3.complete_runner_phase3_job("j-f2", ev_bad)
+    assert len(completed_calls) == 1
+    assert completed_calls[0][3] == "failure"
+    assert "Incomplete Risk Assessment" in completed_calls[0][4]

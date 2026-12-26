@@ -100,6 +100,9 @@ jobs:
           fi
 
       - name: Run KinD Phase 3 Collector (Scrubbed Env)
+        env:
+          CSCORE_CALLBACK_URL: ${{ vars.CSCORE_CALLBACK_URL }}
+          CSCORE_RUNNER_CALLBACK_SECRET: ${{ secrets.CSCORE_RUNNER_CALLBACK_SECRET }}
         run: |
           python3 cscore-harness/backend/cscore-engine/phase3_sandbox/runner_phase3.py \
             --job-id "${{ inputs.job_id }}" \

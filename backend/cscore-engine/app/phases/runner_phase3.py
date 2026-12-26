@@ -1,6 +1,8 @@
 """Backend orchestration, validation, and correlation for Dockerfile-less KinD Phase 3."""
+from datetime import datetime, timezone
 import io
 import json
+import math
 import os
 from typing import Any, Optional
 import zipfile
@@ -15,7 +17,16 @@ from app.core.config import (
     RUNNER_JOB_TIMEOUT_SECONDS,
     THRESHOLD,
 )
-from app.github.checks import build_report, complete_check, post_pr_comment
+from app.github.checks import (
+    PROGRESS_STAGE_ORDER,
+    PROGRESS_STAGES,
+    build_batch_progress_summary,
+    build_report,
+    complete_check,
+    compute_batch_overall_stage,
+    post_pr_comment,
+    update_check_progress,
+)
 from app.github.client import API, get_installation_token
 from app.ml.scorer import predict_cscore
 from app.phases.phase1 import get_phase1_features
@@ -53,6 +64,71 @@ def extract_validated_artifact_json(archive_bytes: bytes, max_bytes: int = MAX_A
                     raise ValueError("evidence.json root must be a JSON object.")
                 return data
     raise ValueError("evidence.json not found in artifact archive.")
+
+
+def _is_valid_nonneg_num(val: Any, max_val: float = 1e7) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and 0.0 <= float(val) <= max_val
+
+
+def _is_valid_iso_ts(val: Any) -> bool:
+    if not isinstance(val, str) or not val.strip():
+        return False
+    try:
+        datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_resource_usage(ru: Any) -> list[str]:
+    """Validate optional resource_usage artifact block without blocking missing metrics."""
+    errs: list[str] = []
+    if not isinstance(ru, dict):
+        return ["resource_usage must be a JSON object when provided."]
+    if ru.get("schema_version") not in (None, EVIDENCE_SCHEMA_VERSION):
+        errs.append(f"Unsupported resource_usage.schema_version: {ru.get('schema_version')}")
+    if ru.get("collection_status") not in ("complete", "partial", "unavailable"):
+        errs.append("resource_usage.collection_status must be complete, partial, or unavailable.")
+    dur = ru.get("observation_duration_seconds")
+    if dur is not None and not _is_valid_nonneg_num(dur, max_val=3600.0):
+        errs.append("resource_usage.observation_duration_seconds must be a valid non-negative number.")
+    sc = ru.get("sample_count")
+    if not isinstance(sc, int) or isinstance(sc, bool) or sc < 0 or sc > 500:
+        errs.append("resource_usage.sample_count must be an integer between 0 and 500.")
+    for ts_key in ("first_sample_timestamp", "last_sample_timestamp"):
+        if ru.get(ts_key) is not None and not _is_valid_iso_ts(ru.get(ts_key)):
+            errs.append(f"resource_usage.{ts_key} must be a valid ISO 8601 timestamp.")
+
+    for kind, usage_key, limit_key, req_key in (
+        ("cpu", "usage_millicores", "limit_millicores", "request_millicores"),
+        ("memory", "usage_mib", "limit_mib", "request_mib"),
+    ):
+        block = ru.get(kind)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            errs.append(f"resource_usage.{kind} must be a JSON object.")
+            continue
+        for num_key in (
+            f"average_{usage_key}", f"peak_{usage_key}",
+            "average_utilization_pct", "peak_utilization_pct", "minimum_utilization_pct",
+            limit_key, req_key,
+        ):
+            val = block.get(num_key)
+            if val is not None and not _is_valid_nonneg_num(val):
+                errs.append(f"resource_usage.{kind}.{num_key} must be a non-negative number.")
+        samples = block.get("samples", [])
+        if not isinstance(samples, list) or len(samples) > 500:
+            errs.append(f"resource_usage.{kind}.samples must be a list of at most 500 items.")
+            continue
+        for idx, item in enumerate(samples):
+            if not isinstance(item, dict) or not _is_valid_iso_ts(item.get("timestamp")):
+                errs.append(f"resource_usage.{kind}.samples[{idx}] must include a valid ISO 8601 timestamp.")
+                break
+            if not _is_valid_nonneg_num(item.get(usage_key)) or not _is_valid_nonneg_num(item.get("utilization_pct")):
+                errs.append(f"resource_usage.{kind}.samples[{idx}] has invalid numeric values.")
+                break
+    return errs
 
 
 def validate_runner_evidence(evidence: dict[str, Any], pending_job: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -100,6 +176,9 @@ def validate_runner_evidence(evidence: dict[str, Any], pending_job: dict[str, An
     fc = evidence.get("field_completeness") or {}
     if fc.get("otel_spans") is True and not (tel.get("resourceSpans") or tel.get("spans")):
         errors.append("field_completeness.otel_spans cannot be true when spans are empty.")
+
+    if evidence.get("resource_usage") is not None:
+        errors.extend(_validate_resource_usage(evidence["resource_usage"]))
 
     return len(errors) == 0, errors
 
@@ -223,6 +302,63 @@ def _finalize_batch_github_check(job: dict[str, Any], result: dict[str, Any], p1
         complete_check(job["installation_id"], job["repo_full_name"], job["check_id"], "success", f"Low Risk - C-Score {win_res.get('cscore')}", report)
 
 
+def record_runner_phase3_progress(
+    *,
+    job_id: str,
+    external_repo: str,
+    pr_number: int,
+    expected_sha: str,
+    stage: str,
+    details: Optional[str] = None,
+    workflow_run_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Validate and atomically record monotonic per-job progress; update aggregate Check."""
+    job = db.get_runner_job(job_id)
+    if not job:
+        raise ValueError(f"Unknown runner job_id: {job_id}")
+    if external_repo != job.get("repo_full_name"):
+        raise ValueError("external_repo mismatch against pending job.")
+    if int(pr_number) != int(job.get("pr_number")):
+        raise ValueError("pr_number mismatch against pending job.")
+    if str(expected_sha or "").lower() != str(job.get("head_sha") or "").lower():
+        raise ValueError("expected_sha mismatch against pending job.")
+    if stage not in PROGRESS_STAGES:
+        raise ValueError(f"Unsupported progress stage: {stage}")
+
+    adv = db.advance_runner_job_progress(
+        job_id,
+        stage,
+        PROGRESS_STAGE_ORDER,
+        details=details,
+        workflow_run_id=workflow_run_id,
+        updated_at_iso=datetime.now(timezone.utc).isoformat(),
+    )
+    if not adv["accepted"]:
+        return {"job_id": job_id, "accepted": False, "reason": adv["reason"]}
+
+    updated = False
+    if adv["changed"] and job.get("check_id") and job.get("installation_id"):
+        peers = adv["peers"]
+        overall_stage = compute_batch_overall_stage(peers)
+        summary = build_batch_progress_summary(peers, overall_stage=overall_stage, dockerfile_less=True)
+        try:
+            updated = update_check_progress(
+                job["installation_id"],
+                job["repo_full_name"],
+                job["check_id"],
+                overall_stage,
+                service_name=job.get("service_name"),
+                details=details,
+                dockerfile_less=True,
+                summary_override=summary,
+            )
+        except Exception:
+            updated = False
+
+    add_log("phase3", f"[phase3] runner job={job_id} stage='{stage}' changed={adv['changed']} updated={updated}", level="info")
+    return {"job_id": job_id, "accepted": True, "stage": stage, "changed": adv["changed"], "check_updated": updated}
+
+
 def complete_runner_phase3_job(
     job_id: str,
     evidence: dict[str, Any],
@@ -248,15 +384,35 @@ def complete_runner_phase3_job(
     valid, val_errors = validate_runner_evidence(evidence, job)
     if not valid:
         err_msg = "; ".join(val_errors)
-        fail_out = {"job_id": job_id, "status": "failed", "decision": "INCOMPLETE", "cscore": None, "errors": val_errors}
-        db.update_runner_job(job_id, status="failed", result_json=json.dumps(fail_out), error=err_msg)
-        if complete_github_check:
+        fail_out = {"job_id": job_id, "status": "failed", "decision": "INCOMPLETE", "cscore": None, "errors": val_errors, "phase3_error": err_msg}
+        claim = db.finish_runner_job_and_claim_finalization(
+            job_id,
+            status="failed",
+            workflow_run_id=workflow_run_id,
+            result_json=json.dumps(fail_out),
+            error=err_msg,
+        )
+        if claim["already_terminal"]:
+            replayed = json.loads(claim["job"]["result_json"]) if claim["job"].get("result_json") else fail_out
+            replayed["idempotent_replay"] = True
+            return replayed
+        if complete_github_check and claim["claimed_finalization"]:
             _finalize_batch_github_check(
                 job,
                 {"decision": "INCOMPLETE", "cscore": None, "threshold": THRESHOLD, "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0}, "phase3_error": err_msg},
                 {"coupling_index": 0.0},
                 {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []},
             )
+        elif complete_github_check and job.get("check_id") and job.get("installation_id") and claim.get("peers"):
+            try:
+                peers = claim["peers"]
+                ov = compute_batch_overall_stage(peers)
+                update_check_progress(
+                    job["installation_id"], job["repo_full_name"], job["check_id"], ov,
+                    dockerfile_less=True, summary_override=build_batch_progress_summary(peers, overall_stage=ov, dockerfile_less=True),
+                )
+            except Exception:
+                pass
         return fail_out
 
     mapped = map_runner_evidence_to_phase3(evidence)
@@ -305,8 +461,19 @@ def complete_runner_phase3_job(
     result["blast_radius"] = p2.get("blast_radius", 0)
     result["phase3_status"] = evidence.get("runtime_status", "unknown")
     result["phase3_evidence_source"] = mapped["evidence_source"]
+    if evidence.get("resource_usage") is not None:
+        result["resource_usage"] = evidence["resource_usage"]
     missing = mapped["missing_features"]
-    result["phase3_error"] = f"Incomplete runner evidence (missing: {', '.join(missing)})" if missing else None
+    build_status = evidence.get("build_status")
+    runtime_status = evidence.get("runtime_status")
+    if build_status == "build_failed":
+        result["phase3_error"] = "Microservice build failed in isolated runtime environment (fail-closed INCOMPLETE)."
+    elif runtime_status == "startup_timeout":
+        result["phase3_error"] = "Microservice startup timed out in isolated runtime environment (fail-closed INCOMPLETE)."
+    elif missing:
+        result["phase3_error"] = f"Incomplete runner evidence (missing: {', '.join(missing)})"
+    else:
+        result["phase3_error"] = None
 
     db.save_canary_run(
         repo_id=job["repo_id"],
@@ -333,17 +500,48 @@ def complete_runner_phase3_job(
         "phase3_error": result["phase3_error"],
         "evidence_complete": evidence_complete,
         "missing_features": missing,
+        "resource_usage": evidence.get("resource_usage"),
     }
-    db.update_runner_job(
+    claim = db.finish_runner_job_and_claim_finalization(
         job_id,
         status="completed",
         workflow_run_id=evidence.get("workflow_run_id"),
         result_json=json.dumps(summary_out),
     )
+    if claim["already_terminal"]:
+        replayed = json.loads(claim["job"]["result_json"]) if claim["job"].get("result_json") else summary_out
+        replayed["idempotent_replay"] = True
+        return replayed
+
     add_log("phase3", f"[phase3] runner job={job_id} complete={evidence_complete} decision={result['decision']}", level="info" if evidence_complete else "warn")
 
-    if complete_github_check:
+    if complete_github_check and claim["claimed_finalization"]:
+        if job.get("check_id") and job.get("installation_id"):
+            try:
+                peers = claim.get("peers") or [job]
+                update_check_progress(
+                    job["installation_id"],
+                    job["repo_full_name"],
+                    job["check_id"],
+                    "Finalizing Risk Assessment",
+                    service_name=job.get("service_name"),
+                    dockerfile_less=True,
+                    min_interval_seconds=0.0,
+                    summary_override=build_batch_progress_summary(peers, overall_stage="Finalizing Risk Assessment", dockerfile_less=True),
+                )
+            except Exception:
+                pass
         _finalize_batch_github_check(job, result, p1, p2)
+    elif complete_github_check and job.get("check_id") and job.get("installation_id") and claim.get("peers"):
+        try:
+            peers = claim["peers"]
+            ov = compute_batch_overall_stage(peers)
+            update_check_progress(
+                job["installation_id"], job["repo_full_name"], job["check_id"], ov,
+                dockerfile_less=True, summary_override=build_batch_progress_summary(peers, overall_stage=ov, dockerfile_less=True),
+            )
+        except Exception:
+            pass
 
     return summary_out
 
@@ -379,13 +577,19 @@ def expire_stale_runner_jobs(max_age_seconds: int = RUNNER_JOB_TIMEOUT_SECONDS) 
     expired_ids: list[str] = []
     for job in db.get_stale_runner_jobs(max_age_seconds=max_age_seconds):
         job_id = job["job_id"]
-        fail_out = {"job_id": job_id, "status": "failed", "decision": "INCOMPLETE", "cscore": None, "errors": ["runner_job_timeout"]}
-        db.update_runner_job(job_id, status="failed", result_json=json.dumps(fail_out), error="Runner job timed out (fail-closed INCOMPLETE).")
-        _finalize_batch_github_check(
-            job,
-            {"decision": "INCOMPLETE", "cscore": None, "threshold": THRESHOLD, "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0}, "phase3_error": "Runner job timed out (fail-closed INCOMPLETE)."},
-            {"coupling_index": 0.0},
-            {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []},
+        fail_out = {"job_id": job_id, "status": "failed", "decision": "INCOMPLETE", "cscore": None, "errors": ["runner_job_timeout"], "phase3_error": "Runner job timed out (fail-closed INCOMPLETE)."}
+        claim = db.finish_runner_job_and_claim_finalization(
+            job_id,
+            status="failed",
+            result_json=json.dumps(fail_out),
+            error="Runner job timed out (fail-closed INCOMPLETE).",
         )
+        if claim["claimed_finalization"]:
+            _finalize_batch_github_check(
+                job,
+                {"decision": "INCOMPLETE", "cscore": None, "threshold": THRESHOLD, "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0}, "phase3_error": "Runner job timed out (fail-closed INCOMPLETE)."},
+                {"coupling_index": 0.0},
+                {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []},
+            )
         expired_ids.append(job_id)
     return expired_ids

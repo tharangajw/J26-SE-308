@@ -1,8 +1,129 @@
 """GitHub Checks API (green/red check) and PR comments."""
+import json
+import time
 from typing import Optional
 import requests
 
 from app.github.client import API, get_installation_token
+
+PROGRESS_STAGES = (
+    "Architectural Analysis",
+    "Preparing Runtime Environment",
+    "Building Microservices",
+    "Deploying Microservices",
+    "Collecting Runtime Telemetry",
+    "Finalizing Risk Assessment",
+)
+PROGRESS_STAGE_ORDER = {stage: idx for idx, stage in enumerate(PROGRESS_STAGES)}
+
+INITIAL_WAITING_SUMMARY = (
+    "Your PR is undergoing architectural and runtime risk analysis. "
+    "Runtime verification may take several minutes because the system needs to prepare an isolated environment, "
+    "build and start the affected microservice, and collect runtime telemetry. "
+    "No client-side Dockerfile is required. Please wait for the final C-Score report."
+)
+
+DOCKERFILE_LESS_EXPLANATION = (
+    "Your repository does not need a Dockerfile. C-Score is preparing an isolated runtime environment "
+    "and automatically building the detected service technology. This preparation can take several minutes."
+)
+
+_last_progress_cache: dict[int, tuple[str, float]] = {}
+
+
+def build_progress_summary(
+    current_stage: str,
+    *,
+    service_name: Optional[str] = None,
+    details: Optional[str] = None,
+    dockerfile_less: bool = False,
+) -> str:
+    """Build an in-progress Check Run summary with real stage status (no fabricated percentages)."""
+    lines = [
+        "## C-Score Runtime Analysis in Progress",
+        "",
+        INITIAL_WAITING_SUMMARY,
+    ]
+    if dockerfile_less:
+        lines += ["", f"> {DOCKERFILE_LESS_EXPLANATION}"]
+    if service_name:
+        lines += ["", f"**Target Service:** `{service_name}`"]
+    lines += ["", "### Analysis Stages"]
+    cur_idx = PROGRESS_STAGES.index(current_stage) if current_stage in PROGRESS_STAGES else 0
+    for idx, stage in enumerate(PROGRESS_STAGES):
+        if idx < cur_idx:
+            marker = "✅"
+        elif idx == cur_idx:
+            marker = "⏳"
+        else:
+            marker = "⬜"
+        lines.append(f"- {marker} {stage}")
+    if details:
+        lines += ["", f"**Current Activity:** {details}"]
+    return "\n".join(lines)
+
+
+def _extract_job_stage(job: dict) -> str:
+    status = job.get("status")
+    if status == "completed":
+        return "Completed"
+    if status == "failed":
+        return "Incomplete / Failed"
+    if job.get("result_json"):
+        try:
+            data = json.loads(job["result_json"])
+            prog = data.get("_progress") if isinstance(data, dict) else None
+            if isinstance(prog, dict) and prog.get("stage") in PROGRESS_STAGE_ORDER:
+                return prog["stage"]
+        except (ValueError, TypeError):
+            pass
+    return "Preparing Runtime Environment" if status == "dispatched" else PROGRESS_STAGES[0]
+
+
+def compute_batch_overall_stage(jobs: list[dict]) -> str:
+    """Return the least-advanced active job stage, or Finalizing Risk Assessment if all terminal."""
+    active_indices = [
+        PROGRESS_STAGE_ORDER[_extract_job_stage(j)]
+        for j in jobs
+        if j.get("status") in ("pending", "dispatched") and _extract_job_stage(j) in PROGRESS_STAGE_ORDER
+    ]
+    if not active_indices:
+        return "Finalizing Risk Assessment"
+    return PROGRESS_STAGES[min(active_indices)]
+
+
+def build_batch_progress_summary(
+    jobs: list[dict],
+    *,
+    overall_stage: Optional[str] = None,
+    dockerfile_less: bool = True,
+) -> str:
+    """Build deterministic aggregate GitHub Check progress summary across sibling batch jobs."""
+    sorted_jobs = sorted(jobs, key=lambda j: (str(j.get("service_name") or ""), str(j.get("job_id") or "")))
+    stage = overall_stage or compute_batch_overall_stage(sorted_jobs)
+    if len(sorted_jobs) <= 1:
+        svc = sorted_jobs[0].get("service_name") if sorted_jobs else None
+        return build_progress_summary(stage, service_name=svc, dockerfile_less=dockerfile_less)
+
+    lines = [
+        "## C-Score Runtime Analysis in Progress",
+        "",
+        INITIAL_WAITING_SUMMARY,
+    ]
+    if dockerfile_less:
+        lines += ["", f"> {DOCKERFILE_LESS_EXPLANATION}"]
+    lines += [
+        "",
+        "### Runtime Analysis Progress",
+        "",
+    ]
+    for job in sorted_jobs:
+        lines.append(f"- `{job.get('service_name', 'unknown')}` — {_extract_job_stage(job)}")
+    lines += [
+        "",
+        f"**Overall status:** `Runtime analysis in progress — {len(sorted_jobs)} services` (Current stage: {stage})",
+    ]
+    return "\n".join(lines)
 
 
 def _headers(installation_id):
@@ -48,19 +169,84 @@ def find_existing_check(
 
 
 def create_check(installation_id, full_name, head_sha):
-    """Show an 'in progress' check on the PR. Returns the check id."""
+    """Show an 'in progress' check with the initial waiting notice on the PR. Returns the check id."""
     r = requests.post(
         f"{API}/repos/{full_name}/check-runs",
         headers=_headers(installation_id),
-        json={"name": "C-Score", "head_sha": head_sha, "status": "in_progress"},
+        json={
+            "name": "C-Score",
+            "head_sha": head_sha,
+            "status": "in_progress",
+            "output": {
+                "title": "C-Score Runtime Analysis in Progress",
+                "summary": build_progress_summary(PROGRESS_STAGES[0]),
+            },
+        },
         timeout=30,
     )
     r.raise_for_status()
-    return r.json()["id"]
+    check_id = r.json()["id"]
+    _last_progress_cache[int(check_id)] = (PROGRESS_STAGES[0], f"{PROGRESS_STAGES[0]}:::False:", time.monotonic())
+    return check_id
+
+
+def update_check_progress(
+    installation_id,
+    full_name: str,
+    check_id: int,
+    stage: str,
+    *,
+    service_name: Optional[str] = None,
+    details: Optional[str] = None,
+    dockerfile_less: bool = False,
+    min_interval_seconds: float = 5.0,
+    summary_override: Optional[str] = None,
+) -> bool:
+    """Update an in-progress Check Run monotonically; never regresses to an earlier stage."""
+    cid = int(check_id)
+    new_idx = PROGRESS_STAGE_ORDER.get(stage, -1)
+    if new_idx < 0:
+        return False
+    cache_key = f"{stage}:{service_name or ''}:{details or ''}:{dockerfile_less}:{summary_override or ''}"
+    now = time.monotonic()
+    prev = _last_progress_cache.get(cid)
+    if prev is not None:
+        prev_stage, prev_key, prev_ts = prev
+        prev_idx = PROGRESS_STAGE_ORDER.get(prev_stage, -1)
+        if new_idx < prev_idx:
+            return False
+        if prev_key == cache_key:
+            return False
+        if new_idx == prev_idx and (now - prev_ts) < min_interval_seconds and summary_override is None:
+            return False
+
+    summary = summary_override or build_progress_summary(
+        stage,
+        service_name=service_name,
+        details=details,
+        dockerfile_less=dockerfile_less,
+    )
+    r = requests.patch(
+        f"{API}/repos/{full_name}/check-runs/{cid}",
+        headers=_headers(installation_id),
+        json={
+            "status": "in_progress",
+            "output": {
+                "title": f"C-Score Runtime Analysis in Progress — {stage}",
+                "summary": summary,
+            },
+        },
+        timeout=20,
+    )
+    r.raise_for_status()
+    _last_progress_cache[cid] = (stage, cache_key, now)
+    return True
 
 
 def complete_check(installation_id, full_name, check_id, conclusion, title, summary):
     """conclusion: 'success' (green) | 'failure' (red) | 'neutral'."""
+    if check_id is not None:
+        _last_progress_cache.pop(int(check_id), None)
     r = requests.patch(
         f"{API}/repos/{full_name}/check-runs/{check_id}",
         headers=_headers(installation_id),
@@ -82,6 +268,102 @@ def post_pr_comment(installation_id, full_name, pr_number, body):
         timeout=30,
     )
     r.raise_for_status()
+
+
+def _fmt_val(val, suffix="", precision=2):
+    if val is None:
+        return "Unavailable"
+    if isinstance(val, float):
+        return f"{round(val, precision)}{suffix}"
+    return f"{val}{suffix}"
+
+
+def _sample_timeline_rows(cpu_samples: list, mem_samples: list, limit: int = 8) -> tuple[list[str], bool]:
+    mem_by_ts = {s.get("timestamp"): s for s in mem_samples if isinstance(s, dict) and s.get("timestamp")}
+    cpu_by_ts = {s.get("timestamp"): s for s in cpu_samples if isinstance(s, dict) and s.get("timestamp")}
+    ordered_ts = [s.get("timestamp") for s in cpu_samples if isinstance(s, dict) and s.get("timestamp")]
+    for s in mem_samples:
+        ts = s.get("timestamp") if isinstance(s, dict) else None
+        if ts and ts not in cpu_by_ts:
+            ordered_ts.append(ts)
+    if not ordered_ts:
+        return [], False
+    truncated = len(ordered_ts) > limit
+    if truncated:
+        step = (len(ordered_ts) - 1) / (limit - 1)
+        indices = sorted({round(i * step) for i in range(limit)})
+        selected = [ordered_ts[i] for i in indices]
+    else:
+        selected = ordered_ts
+    rows = []
+    for ts in selected:
+        cs = cpu_by_ts.get(ts)
+        ms = mem_by_ts.get(ts)
+        cpu_str = f"{_fmt_val(cs.get('utilization_pct'), '%')} ({_fmt_val(cs.get('usage_millicores'), 'm')})" if cs else "Unavailable"
+        mem_str = f"{_fmt_val(ms.get('utilization_pct'), '%')} ({_fmt_val(ms.get('usage_mib'), ' MiB')})" if ms else "Unavailable"
+        rows.append(f"| `{ts}` | {cpu_str} | {mem_str} |")
+    return rows, truncated
+
+
+def _format_resource_analysis(resource_usage: dict | None) -> list[str]:
+    lines = ["", "### Runtime Resource Analysis (Informational Only)"]
+    if not isinstance(resource_usage, dict):
+        lines += [
+            "",
+            "- **Status:** Unavailable",
+            "- **CPU:** Unavailable",
+            "- **Memory:** Unavailable",
+        ]
+        return lines
+
+    cpu = resource_usage.get("cpu") or {}
+    mem = resource_usage.get("memory") or {}
+    status = str(resource_usage.get("collection_status") or "unavailable").capitalize()
+    duration = _fmt_val(resource_usage.get("observation_duration_seconds"), " seconds")
+    source = resource_usage.get("source") or "Unavailable"
+    sample_count = resource_usage.get("sample_count")
+    first_ts = resource_usage.get("first_sample_timestamp") or "Unavailable"
+    last_ts = resource_usage.get("last_sample_timestamp") or "Unavailable"
+
+    lines += [
+        "",
+        "**CPU:**",
+        f"- Average: {_fmt_val(cpu.get('average_utilization_pct'), '%')}",
+        f"- Peak: {_fmt_val(cpu.get('peak_utilization_pct'), '%')}",
+        f"- Minimum: {_fmt_val(cpu.get('minimum_utilization_pct'), '%')}",
+        f"- Average Consumption: {_fmt_val(cpu.get('average_usage_millicores'), 'm')}",
+        f"- Peak Consumption: {_fmt_val(cpu.get('peak_usage_millicores'), 'm')}",
+        f"- Request / Limit: {_fmt_val(cpu.get('request_millicores'), 'm')} / {_fmt_val(cpu.get('limit_millicores'), 'm')}",
+        f"- Samples: {cpu.get('sample_count') if cpu.get('sample_count') is not None else 'Unavailable'}",
+        "",
+        "**Memory:**",
+        f"- Average: {_fmt_val(mem.get('average_usage_mib'), ' MiB')} ({_fmt_val(mem.get('average_utilization_pct'), '%')})",
+        f"- Peak: {_fmt_val(mem.get('peak_usage_mib'), ' MiB')} ({_fmt_val(mem.get('peak_utilization_pct'), '%')})",
+        f"- Minimum: {_fmt_val(mem.get('minimum_utilization_pct'), '%')}",
+        f"- Request / Limit: {_fmt_val(mem.get('request_mib'), ' MiB')} / {_fmt_val(mem.get('limit_mib'), ' MiB')}",
+        f"- Samples: {mem.get('sample_count') if mem.get('sample_count') is not None else 'Unavailable'}",
+        "",
+        "**Observation:**",
+        f"- Duration: {duration}",
+        f"- Samples: {sample_count if sample_count is not None else 'Unavailable'}",
+        f"- Source: {source}",
+        f"- Status: {status}",
+        f"- First Sample: `{first_ts}`" if first_ts != "Unavailable" else "- First Sample: Unavailable",
+        f"- Last Sample: `{last_ts}`" if last_ts != "Unavailable" else "- Last Sample: Unavailable",
+    ]
+
+    timeline_rows, truncated = _sample_timeline_rows(cpu.get("samples") or [], mem.get("samples") or [])
+    if timeline_rows:
+        lines += [
+            "",
+            "**Usage Timeline:**" + (f" *(showing {len(timeline_rows)} representative samples of {sample_count})*" if truncated else ""),
+            "| Timestamp (UTC) | CPU | Memory |",
+            "|---|---|---|",
+            *timeline_rows,
+        ]
+    else:
+        lines += ["", "**Usage Timeline:** Unavailable"]
+    return lines
 
 
 def build_report(service, result, p1, p2):
@@ -127,4 +409,5 @@ def build_report(service, result, p1, p2):
         lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
     if p2["breaking_messages"]:
         lines += ["", "**Breaking API changes:**"] + [f"- {m}" for m in p2["breaking_messages"]]
+    lines += _format_resource_analysis(result.get("resource_usage"))
     return "\n".join(lines)

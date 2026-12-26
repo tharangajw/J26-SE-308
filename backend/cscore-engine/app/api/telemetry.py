@@ -400,16 +400,24 @@ class RunnerCompletionRequest(BaseModel):
     complete_github_check: bool = True
 
 
-@router.post("/api/phase3/runner/complete")
-def complete_runner_job_endpoint(
-    payload: RunnerCompletionRequest,
-    x_cscore_api_key: Optional[str] = Header(default=None),
-    x_cscore_runner_secret: Optional[str] = Header(default=None),
-):
-    """Correlate and finalize a pending runner-native Phase 3 job with mandatory auth."""
-    job = db.get_runner_job(payload.job_id)
+class RunnerProgressRequest(BaseModel):
+    job_id: str
+    external_repo: str
+    pr_number: int
+    expected_sha: str
+    stage: str
+    details: Optional[str] = None
+    workflow_run_id: Optional[int] = None
+
+
+def _verify_runner_callback_auth(
+    job_id: str,
+    x_cscore_api_key: Optional[str],
+    x_cscore_runner_secret: Optional[str],
+) -> dict[str, Any]:
+    job = db.get_runner_job(job_id)
     if not job:
-        raise HTTPException(status_code=404, detail=f"Runner job '{payload.job_id}' not found.")
+        raise HTTPException(status_code=404, detail=f"Runner job '{job_id}' not found.")
     repo = db.get_repo_by_id(job["repo_id"])
     repo_key = repo.get("api_key") if repo else None
 
@@ -428,6 +436,41 @@ def complete_runner_job_endpoint(
     )
     if not (secret_ok or api_key_ok):
         raise HTTPException(status_code=401, detail="Invalid or missing runner callback authentication.")
+    return job
+
+
+@router.post("/api/phase3/runner/progress")
+def runner_progress_endpoint(
+    payload: RunnerProgressRequest,
+    x_cscore_api_key: Optional[str] = Header(default=None),
+    x_cscore_runner_secret: Optional[str] = Header(default=None),
+):
+    """Record a validated runner progress stage and update the in-progress GitHub Check."""
+    _verify_runner_callback_auth(payload.job_id, x_cscore_api_key, x_cscore_runner_secret)
+    from app.phases.runner_phase3 import record_runner_phase3_progress
+
+    try:
+        return record_runner_phase3_progress(
+            job_id=payload.job_id,
+            external_repo=payload.external_repo,
+            pr_number=payload.pr_number,
+            expected_sha=payload.expected_sha,
+            stage=payload.stage,
+            details=payload.details,
+            workflow_run_id=payload.workflow_run_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/phase3/runner/complete")
+def complete_runner_job_endpoint(
+    payload: RunnerCompletionRequest,
+    x_cscore_api_key: Optional[str] = Header(default=None),
+    x_cscore_runner_secret: Optional[str] = Header(default=None),
+):
+    """Correlate and finalize a pending runner-native Phase 3 job with mandatory auth."""
+    _verify_runner_callback_auth(payload.job_id, x_cscore_api_key, x_cscore_runner_secret)
 
     from app.phases.runner_phase3 import complete_runner_phase3_job
 

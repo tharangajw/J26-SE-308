@@ -479,10 +479,208 @@ def find_runner_job_by_run_id(workflow_run_id: int) -> dict | None:
 def get_runner_jobs_by_batch(batch_id: str) -> list[dict]:
     with _db_session() as conn:
         rows = conn.execute(
-            "SELECT * FROM phase3_runner_jobs WHERE batch_id=? ORDER BY id ASC",
+            "SELECT * FROM phase3_runner_jobs WHERE batch_id=? ORDER BY service_name ASC, id ASC",
             (batch_id,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def advance_runner_job_progress(
+    job_id: str,
+    stage: str,
+    stage_order: dict[str, int],
+    *,
+    details: str | None = None,
+    workflow_run_id: int | None = None,
+    updated_at_iso: str | None = None,
+) -> dict:
+    """Atomically advance a job's progress stage if active and monotonic (no regression)."""
+    with _db_session(commit=False) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if not row:
+                conn.rollback()
+                return {"found": False, "accepted": False, "changed": False, "reason": "unknown_job"}
+            job = dict(row)
+            if job.get("status") not in ("pending", "dispatched"):
+                conn.rollback()
+                return {"found": True, "accepted": False, "changed": False, "reason": f"job_not_active:{job.get('status')}", "job": job}
+
+            existing_data = {}
+            if job.get("result_json"):
+                try:
+                    parsed = json.loads(job["result_json"])
+                    if isinstance(parsed, dict):
+                        existing_data = parsed
+                except json.JSONDecodeError:
+                    existing_data = {}
+
+            prev_prog = existing_data.get("_progress") if isinstance(existing_data.get("_progress"), dict) else {}
+            prev_stage = prev_prog.get("stage")
+            prev_details = prev_prog.get("details")
+            new_idx = stage_order.get(stage, -1)
+            prev_idx = stage_order.get(prev_stage, -1)
+
+            if prev_stage is not None and new_idx < prev_idx:
+                conn.rollback()
+                return {
+                    "found": True,
+                    "accepted": False,
+                    "changed": False,
+                    "reason": f"out_of_order_regression:{prev_stage}->{stage}",
+                    "job": job,
+                }
+
+            changed = (prev_stage != stage) or ((details or None) != (prev_details or None))
+            if changed:
+                existing_data["_progress"] = {
+                    "stage": stage,
+                    "details": details,
+                    "updated_at": updated_at_iso,
+                }
+                conn.execute(
+                    """UPDATE phase3_runner_jobs SET
+                         workflow_run_id = COALESCE(?, workflow_run_id),
+                         result_json = ?,
+                         updated_at = CURRENT_TIMESTAMP
+                       WHERE job_id = ?""",
+                    (workflow_run_id, json.dumps(existing_data), job_id),
+                )
+            elif workflow_run_id and not job.get("workflow_run_id"):
+                conn.execute(
+                    "UPDATE phase3_runner_jobs SET workflow_run_id=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=?",
+                    (workflow_run_id, job_id),
+                )
+
+            batch_id = job.get("batch_id")
+            if batch_id:
+                peers = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM phase3_runner_jobs WHERE batch_id=? ORDER BY service_name ASC, id ASC",
+                        (batch_id,),
+                    ).fetchall()
+                ]
+            else:
+                peers = [dict(conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone())]
+            conn.commit()
+            return {"found": True, "accepted": True, "changed": changed, "job": job, "peers": peers}
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def finish_runner_job_and_claim_finalization(
+    job_id: str,
+    *,
+    status: str,
+    workflow_run_id: int | None = None,
+    result_json: str | None = None,
+    error: str | None = None,
+) -> dict:
+    """Atomically finalize a job if not already terminal, and claim batch finalization exactly once."""
+    with _db_session(commit=False) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if not row:
+                conn.rollback()
+                return {"found": False, "already_terminal": False, "claimed_finalization": False}
+            job = dict(row)
+            if job.get("status") in ("completed", "failed"):
+                conn.rollback()
+                return {"found": True, "already_terminal": True, "claimed_finalization": False, "job": job}
+
+            conn.execute(
+                """UPDATE phase3_runner_jobs SET
+                     status = ?,
+                     workflow_run_id = COALESCE(?, workflow_run_id),
+                     result_json = COALESCE(?, result_json),
+                     error = COALESCE(?, error),
+                     updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ?""",
+                (status, workflow_run_id, result_json, error, job_id),
+            )
+
+            batch_id = job.get("batch_id")
+            if not batch_id:
+                updated_job = dict(conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone())
+                conn.commit()
+                return {
+                    "found": True,
+                    "already_terminal": False,
+                    "claimed_finalization": True,
+                    "job": updated_job,
+                    "peers": [updated_job],
+                }
+
+            peers = [
+                dict(r) for r in conn.execute(
+                    "SELECT * FROM phase3_runner_jobs WHERE batch_id=? ORDER BY service_name ASC, id ASC",
+                    (batch_id,),
+                ).fetchall()
+            ]
+            if any(p.get("status") in ("pending", "dispatched") for p in peers):
+                conn.commit()
+                return {
+                    "found": True,
+                    "already_terminal": False,
+                    "claimed_finalization": False,
+                    "job": job,
+                    "peers": peers,
+                }
+
+            already_claimed = False
+            for p in peers:
+                if p.get("result_json"):
+                    try:
+                        pdata = json.loads(p["result_json"])
+                        if isinstance(pdata, dict) and pdata.get("_batch_finalized"):
+                            already_claimed = True
+                            break
+                    except json.JSONDecodeError:
+                        pass
+
+            if already_claimed:
+                conn.commit()
+                return {
+                    "found": True,
+                    "already_terminal": False,
+                    "claimed_finalization": False,
+                    "job": job,
+                    "peers": peers,
+                }
+
+            cur_rj = {}
+            if result_json:
+                try:
+                    parsed = json.loads(result_json)
+                    if isinstance(parsed, dict):
+                        cur_rj = parsed
+                except json.JSONDecodeError:
+                    cur_rj = {}
+            cur_rj["_batch_finalized"] = True
+            conn.execute(
+                "UPDATE phase3_runner_jobs SET result_json=? WHERE job_id=?",
+                (json.dumps(cur_rj), job_id),
+            )
+            peers = [
+                dict(r) for r in conn.execute(
+                    "SELECT * FROM phase3_runner_jobs WHERE batch_id=? ORDER BY service_name ASC, id ASC",
+                    (batch_id,),
+                ).fetchall()
+            ]
+            conn.commit()
+            return {
+                "found": True,
+                "already_terminal": False,
+                "claimed_finalization": True,
+                "job": job,
+                "peers": peers,
+            }
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def get_stale_runner_jobs(max_age_seconds: int = 900) -> list[dict]:

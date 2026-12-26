@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from typing import Any, Optional
 
 SCHEMA_VERSION = "1.0"
@@ -329,24 +330,173 @@ def collect_kubernetes_pod_restarts(service_name: str, namespace: Optional[str] 
 
 def _parse_k8s_cpu_millicores(raw: str) -> Optional[float]:
     s = (raw or "").strip()
-    if s.endswith("n") and s[:-1].isdigit():
-        return int(s[:-1]) / 1_000_000.0
-    if s.endswith("u") and s[:-1].isdigit():
-        return int(s[:-1]) / 1_000.0
-    if s.endswith("m") and s[:-1].isdigit():
-        return float(int(s[:-1]))
-    return float(s) * 1000.0 if s.isdigit() else None
+    if not s:
+        return None
+    try:
+        if s.endswith("n"):
+            return int(s[:-1]) / 1_000_000.0
+        if s.endswith("u"):
+            return int(s[:-1]) / 1_000.0
+        if s.endswith("m"):
+            return float(s[:-1])
+        return float(s) * 1000.0
+    except ValueError:
+        return None
 
 
 def _parse_k8s_mem_mi(raw: str) -> Optional[float]:
     s = (raw or "").strip()
-    if s.endswith("Ki") and s[:-2].isdigit():
-        return int(s[:-2]) / 1024.0
-    if s.endswith("Mi") and s[:-2].isdigit():
-        return float(int(s[:-2]))
-    if s.endswith("Gi") and s[:-2].isdigit():
-        return float(int(s[:-2])) * 1024.0
-    return (int(s) / (1024.0 * 1024.0)) if s.isdigit() else None
+    if not s:
+        return None
+    try:
+        if s.endswith("Ki"):
+            return float(s[:-2]) / 1024.0
+        if s.endswith("Mi"):
+            return float(s[:-2])
+        if s.endswith("Gi"):
+            return float(s[:-2]) * 1024.0
+        if s.endswith("Ti"):
+            return float(s[:-2]) * 1024.0 * 1024.0
+        return float(s) / (1024.0 * 1024.0)
+    except ValueError:
+        return None
+
+
+def _normalize_utc_iso(ts: str) -> str:
+    dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def collect_k8s_resource_usage(
+    namespace: str,
+    service_name: str,
+    cpu_limit_m: float = 500.0,
+    mem_limit_mi: float = 512.0,
+    cpu_request_m: Optional[float] = None,
+    mem_request_mi: Optional[float] = None,
+    min_distinct_timestamps: int = 2,
+    observation_timeout_s: float = 40.0,
+    poll_interval_s: float = 5.0,
+) -> tuple[Optional[float], Optional[float], str, dict[str, Any]]:
+    """Poll Metrics Server PodMetrics API and build detailed CPU/Memory resource_usage telemetry."""
+    start_mono = time.monotonic()
+
+    def _build_report_dict(
+        status: str,
+        cpu_samples: list[dict[str, Any]],
+        mem_samples: list[dict[str, Any]],
+        duration_s: float,
+    ) -> dict[str, Any]:
+        all_ts = [s["timestamp"] for s in cpu_samples] or [s["timestamp"] for s in mem_samples]
+        cpu_block: dict[str, Any] = {
+            "average_usage_millicores": round(sum(s["usage_millicores"] for s in cpu_samples) / len(cpu_samples), 2) if cpu_samples else None,
+            "peak_usage_millicores": round(max(s["usage_millicores"] for s in cpu_samples), 2) if cpu_samples else None,
+            "average_utilization_pct": round(sum(s["utilization_pct"] for s in cpu_samples) / len(cpu_samples), 2) if cpu_samples else None,
+            "peak_utilization_pct": round(max(s["utilization_pct"] for s in cpu_samples), 2) if cpu_samples else None,
+            "minimum_utilization_pct": round(min(s["utilization_pct"] for s in cpu_samples), 2) if cpu_samples else None,
+            "limit_millicores": round(cpu_limit_m, 2),
+            "request_millicores": round(cpu_request_m, 2) if cpu_request_m is not None else None,
+            "sample_count": len(cpu_samples),
+            "samples": cpu_samples,
+        }
+        mem_block: dict[str, Any] = {
+            "average_usage_mib": round(sum(s["usage_mib"] for s in mem_samples) / len(mem_samples), 2) if mem_samples else None,
+            "peak_usage_mib": round(max(s["usage_mib"] for s in mem_samples), 2) if mem_samples else None,
+            "average_utilization_pct": round(sum(s["utilization_pct"] for s in mem_samples) / len(mem_samples), 2) if mem_samples else None,
+            "peak_utilization_pct": round(max(s["utilization_pct"] for s in mem_samples), 2) if mem_samples else None,
+            "minimum_utilization_pct": round(min(s["utilization_pct"] for s in mem_samples), 2) if mem_samples else None,
+            "limit_mib": round(mem_limit_mi, 2),
+            "request_mib": round(mem_request_mi, 2) if mem_request_mi is not None else None,
+            "sample_count": len(mem_samples),
+            "samples": mem_samples,
+        }
+        return {
+            "schema_version": "1.0",
+            "collection_status": status,
+            "source": "Kubernetes Metrics API",
+            "observation_duration_seconds": round(max(duration_s, 0.0), 2),
+            "sample_count": max(len(cpu_samples), len(mem_samples)),
+            "first_sample_timestamp": all_ts[0] if all_ts else None,
+            "last_sample_timestamp": all_ts[-1] if all_ts else None,
+            "cpu": cpu_block,
+            "memory": mem_block,
+        }
+
+    if not shutil.which("kubectl"):
+        return None, None, "kubectl_unavailable", _build_report_dict("unavailable", [], [], 0.0)
+
+    seen_timestamps: set[str] = set()
+    cpu_samples: list[dict[str, Any]] = []
+    mem_samples: list[dict[str, Any]] = []
+    deadline = start_mono + observation_timeout_s
+
+    while time.monotonic() < deadline:
+        res = subprocess.run(
+            ["kubectl", "get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{namespace}/pods"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                data = json.loads(res.stdout)
+                for item in data.get("items", []):
+                    pod_name = (item.get("metadata") or {}).get("name", "")
+                    raw_ts = item.get("timestamp")
+                    if service_name not in pod_name or not raw_ts:
+                        continue
+                    try:
+                        ts = _normalize_utc_iso(str(raw_ts))
+                    except ValueError:
+                        continue
+                    if ts in seen_timestamps:
+                        continue
+                    total_cpu_m = 0.0
+                    total_mem_mi = 0.0
+                    got_cpu = False
+                    got_mem = False
+                    for c in item.get("containers", []):
+                        usage = c.get("usage") or {}
+                        cm = _parse_k8s_cpu_millicores(usage.get("cpu", ""))
+                        mm = _parse_k8s_mem_mi(usage.get("memory", ""))
+                        if cm is not None:
+                            total_cpu_m += cm
+                            got_cpu = True
+                        if mm is not None:
+                            total_mem_mi += mm
+                            got_mem = True
+                    if got_cpu or got_mem:
+                        seen_timestamps.add(ts)
+                        if got_cpu:
+                            cpu_samples.append({
+                                "timestamp": ts,
+                                "usage_millicores": round(total_cpu_m, 2),
+                                "utilization_pct": round((total_cpu_m / cpu_limit_m) * 100.0, 2),
+                            })
+                        if got_mem:
+                            mem_samples.append({
+                                "timestamp": ts,
+                                "usage_mib": round(total_mem_mi, 2),
+                                "utilization_pct": round((total_mem_mi / mem_limit_mi) * 100.0, 2),
+                            })
+            except json.JSONDecodeError:
+                pass
+        if len(seen_timestamps) >= min_distinct_timestamps:
+            break
+        time.sleep(poll_interval_s)
+
+    duration_s = time.monotonic() - start_mono
+    if len(seen_timestamps) < min_distinct_timestamps:
+        status = "partial" if seen_timestamps else "unavailable"
+        return None, None, "insufficient_fresh_metrics_timestamps", _build_report_dict(status, cpu_samples, mem_samples, duration_s)
+
+    ru = _build_report_dict("complete", cpu_samples, mem_samples, duration_s)
+    return (
+        ru["cpu"]["peak_utilization_pct"],
+        ru["memory"]["peak_utilization_pct"],
+        "k8s_metrics_api_time_series_max",
+        ru,
+    )
 
 
 def sample_k8s_pod_metrics(
@@ -359,52 +509,16 @@ def sample_k8s_pod_metrics(
     poll_interval_s: float = 5.0,
 ) -> tuple[Optional[float], Optional[float], str]:
     """Poll Metrics Server PodMetrics API until >= min_distinct_timestamps fresh samples arrive."""
-    if not shutil.which("kubectl"):
-        return None, None, "kubectl_unavailable"
-    seen_timestamps: set[str] = set()
-    cpu_peaks: list[float] = []
-    mem_peaks: list[float] = []
-    deadline = time.monotonic() + observation_timeout_s
-
-    while time.monotonic() < deadline:
-        res = subprocess.run(
-            ["kubectl", "get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{namespace}/pods"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            try:
-                data = json.loads(res.stdout)
-                for item in data.get("items", []):
-                    pod_name = (item.get("metadata") or {}).get("name", "")
-                    ts = item.get("timestamp")
-                    if service_name not in pod_name or not ts or ts in seen_timestamps:
-                        continue
-                    total_cpu_m = 0.0
-                    total_mem_mi = 0.0
-                    got_c = False
-                    for c in item.get("containers", []):
-                        usage = c.get("usage") or {}
-                        cm = _parse_k8s_cpu_millicores(usage.get("cpu", ""))
-                        mm = _parse_k8s_mem_mi(usage.get("memory", ""))
-                        if cm is not None:
-                            total_cpu_m += cm
-                            got_c = True
-                        if mm is not None:
-                            total_mem_mi += mm
-                            got_c = True
-                    if got_c:
-                        seen_timestamps.add(ts)
-                        cpu_peaks.append(round((total_cpu_m / cpu_limit_m) * 100.0, 2))
-                        mem_peaks.append(round((total_mem_mi / mem_limit_mi) * 100.0, 2))
-            except json.JSONDecodeError:
-                pass
-        if len(seen_timestamps) >= min_distinct_timestamps:
-            break
-        time.sleep(poll_interval_s)
-
-    if len(seen_timestamps) < min_distinct_timestamps:
-        return None, None, "insufficient_fresh_metrics_timestamps"
-    return max(cpu_peaks), max(mem_peaks), "k8s_metrics_api_time_series_max"
+    cpu_pct, mem_pct, method, _ = collect_k8s_resource_usage(
+        namespace=namespace,
+        service_name=service_name,
+        cpu_limit_m=cpu_limit_m,
+        mem_limit_mi=mem_limit_mi,
+        min_distinct_timestamps=min_distinct_timestamps,
+        observation_timeout_s=observation_timeout_s,
+        poll_interval_s=poll_interval_s,
+    )
+    return cpu_pct, mem_pct, method
 
 
 def sample_process_tree_cpu_mem(
@@ -727,6 +841,45 @@ spec:
 """
 
 
+def _emit_progress(
+    job_id: str,
+    external_repo: str,
+    pr_number: int,
+    expected_sha: str,
+    workflow_run_id: int,
+    stage: str,
+    details: Optional[str] = None,
+) -> None:
+    """Best-effort stage progress callback to backend; never exposes secrets to client code."""
+    cb_url = (os.environ.get("CSCORE_CALLBACK_URL") or "").strip().rstrip("/")
+    cb_secret = (os.environ.get("CSCORE_RUNNER_CALLBACK_SECRET") or "").strip()
+    if not cb_url or not cb_secret:
+        return
+    body = json.dumps({
+        "job_id": job_id,
+        "external_repo": external_repo,
+        "pr_number": int(pr_number),
+        "expected_sha": expected_sha,
+        "workflow_run_id": int(workflow_run_id),
+        "stage": stage,
+        "details": details,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{cb_url}/api/phase3/runner/progress",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-cscore-runner-secret": cb_secret,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception:
+        pass
+
+
 def run_runner_phase3(
     *,
     job_id: str,
@@ -831,6 +984,7 @@ def run_runner_phase3(
     if not adapter.otel_supported and adapter.otel_unsupported_reason:
         evidence["missing_evidence_reasons"].append(adapter.otel_unsupported_reason)
 
+    _emit_progress(job_id, external_repo, pr_number, expected_sha, workflow_run_id, "Building Microservices", f"Detected {adapter.name} for {service_name}")
     image_tag = f"cscore-p3-{re.sub(r'[^a-z0-9-]', '-', service_name.lower())}:{job_id[:16]}"
     built_ok, build_err = build_paketo_image(service_dir, image_tag, adapter, workspace_root=repo_dir, timeout_s=build_timeout_s)
     if not built_ok:
@@ -850,10 +1004,13 @@ def run_runner_phase3(
 
     is_java = adapter.name in ("java-maven", "java-gradle")
     readiness_path = adapter.health_paths[0] if adapter.health_paths else "/"
+    cpu_req_m = 200.0 if is_java else 100.0
     cpu_lim_m = 1000.0 if is_java else 500.0
+    mem_req_mi = 384.0 if is_java else 256.0
     mem_lim_mi = 1024.0 if is_java else 512.0
 
     manifest_path = Path(tempfile.gettempdir()) / f"{ns}.yaml"
+    _emit_progress(job_id, external_repo, pr_number, expected_sha, workflow_run_id, "Deploying Microservices", f"Starting {service_name} in isolated KinD cluster")
     try:
         manifest_path.write_text(
             _build_controlled_k8s_manifests(ns, service_name, image_tag, adapter.port, readiness_path=readiness_path, is_java=is_java),
@@ -884,6 +1041,7 @@ def run_runner_phase3(
             return _finalize(evidence)
 
         evidence["runtime_status"] = "running"
+        _emit_progress(job_id, external_repo, pr_number, expected_sha, workflow_run_id, "Collecting Runtime Telemetry", f"Probing {service_name} and collecting metrics/traces")
         probe_urls = " ".join(f"http://{service_name}:{adapter.port}{p}" for p in adapter.health_paths)
         probe_res = subprocess.run(
             [
@@ -909,10 +1067,18 @@ def run_runner_phase3(
                 else:
                     tested += 1
 
-        cpu_pct, mem_pct, samp_method = sample_k8s_pod_metrics(ns, service_name, cpu_limit_m=cpu_lim_m, mem_limit_mi=mem_lim_mi)
+        cpu_pct, mem_pct, samp_method, resource_usage = collect_k8s_resource_usage(
+            ns,
+            service_name,
+            cpu_limit_m=cpu_lim_m,
+            mem_limit_mi=mem_lim_mi,
+            cpu_request_m=cpu_req_m,
+            mem_request_mi=mem_req_mi,
+        )
         evidence["telemetry"]["cpu_spike_pct"] = cpu_pct
         evidence["telemetry"]["mem_spike_pct"] = mem_pct
         evidence["telemetry"]["sampling_method"] = samp_method
+        evidence["resource_usage"] = resource_usage
         evidence["telemetry"]["http_probes"] = {
             "tested": tested,
             "http_5xx_count": err_5xx,

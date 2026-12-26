@@ -16,11 +16,13 @@ from app.core.config import (
     THRESHOLD,
 )
 from app.github.checks import (
+    build_batch_progress_summary,
     build_report,
     complete_check,
     create_check,
     find_existing_check,
     post_pr_comment,
+    update_check_progress,
 )
 from app.services.live_logs import add_log, finish_webhook_session, set_result
 from app.phases.discovery import discover_services
@@ -443,6 +445,23 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
             for jid in dispatched_jobs:
                 if check_id is not None:
                     db.update_runner_job(jid, check_id=check_id)
+            if check_id is not None:
+                try:
+                    batch_jobs = db.get_runner_jobs_by_batch(batch_id)
+                    update_check_progress(
+                        inst,
+                        full_name,
+                        check_id,
+                        "Preparing Runtime Environment",
+                        service_name=", ".join(services),
+                        dockerfile_less=True,
+                        min_interval_seconds=0.0,
+                        summary_override=build_batch_progress_summary(
+                            batch_jobs, overall_stage="Preparing Runtime Environment", dockerfile_less=True
+                        ) if len(batch_jobs) > 1 else None,
+                    )
+                except Exception:
+                    pass
             github_status = "pending"
             return
 
