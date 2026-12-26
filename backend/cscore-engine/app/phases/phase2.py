@@ -21,6 +21,11 @@ import yaml
 
 from app.core import db
 from app.github.client import API, get_installation_token
+from app.phases.discovery import (
+    COMPOSE_FILENAMES,
+    INFRA_COMPOSE_NAMES,
+    INFRA_COMPOSE_SUFFIXES,
+)
 
 OPENAPI_FILE = "openapi.yaml"
 OPENAPI_CANDIDATE_PATHS = (
@@ -36,33 +41,10 @@ OPENAPI_CANDIDATE_PATHS = (
     "spec/openapi.yaml",
 )
 
-COMPOSE_FILENAMES = (
-    "docker-compose.yml",
-    "docker-compose.yaml",
-    "compose.yml",
-    "compose.yaml",
-)
-
-INFRA_NAMES = {
-    "postgres",
-    "postgresql",
-    "mysql",
+# Phase 2 extends discovery's Compose infra exclusions with additional datastores, brokers, and proxies.
+INFRA_NAMES = INFRA_COMPOSE_NAMES | {
     "mariadb",
-    "mongodb",
-    "mongo",
-    "redis",
     "memcached",
-    "rabbitmq",
-    "kafka",
-    "zookeeper",
-    "prometheus",
-    "grafana",
-    "loki",
-    "tempo",
-    "jaeger",
-    "otel-collector",
-    "nginx",
-    "traefik",
     "envoy",
     "consul",
     "vault",
@@ -70,13 +52,7 @@ INFRA_NAMES = {
     "opensearch",
     "minio",
 }
-INFRA_SUFFIXES = (
-    "-db",
-    "-mongo",
-    "-postgres",
-    "-mysql",
-    "-redis",
-    "-kafka",
+INFRA_SUFFIXES = INFRA_COMPOSE_SUFFIXES + (
     "-mq",
     "-cache",
     "-collector",

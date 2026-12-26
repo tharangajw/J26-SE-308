@@ -5,6 +5,7 @@ import time
 from fastapi import APIRouter
 
 from app.core import db
+from app.core.config import compute_advisory_coupling_index
 from app.services.live_logs import clear_live_logs, get_live_logs
 
 router = APIRouter()
@@ -43,7 +44,7 @@ def get_dashboard_data():
         c_deploy = features.get("co_deploy_rate", 0)
         
         # coupling formula used in Phase 1
-        coupling_index = round(0.5 * min(c_freq / 24.0, 1.0) + 0.5 * c_deploy, 3)
+        coupling_index = compute_advisory_coupling_index(c_freq, c_deploy)
         
         prs.append({
             "id": f"PR #{r['pr_number']}",
@@ -278,7 +279,7 @@ def get_cicd_overview():
         max_call_depth = int(features.get("max_call_depth", 0) or 0)
         sync_call_count = int(features.get("sync_call_count", 0) or 0)
 
-        coupling_index = round(0.5 * min(c_freq / 24.0, 1.0) + 0.5 * c_deploy, 3)
+        coupling_index = compute_advisory_coupling_index(c_freq, c_deploy)
         blast = float(r.get("blast_radius") if r.get("blast_radius") is not None else (api_changes * downstream))
         cscore = float(r.get("cscore", 0) or 0)
         is_passed = (r.get("decision") == "LOW_RISK")

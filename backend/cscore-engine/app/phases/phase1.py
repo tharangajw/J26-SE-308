@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from app.core.config import compute_advisory_coupling_index
 from app.github.client import gh_get
 from app.phases.discovery import discover_services, is_non_service_dir
 
@@ -424,7 +425,7 @@ def get_phase1_features(
         1 for sha in target_commits if len(commit_touched_services.get(sha, [])) > 1
     )
     co_deploy_rate = (co_deploy_commits / commit_freq) if commit_freq > 0 else 0.0
-    coupling_index = round(0.5 * min(commit_freq / 24, 1.0) + 0.5 * co_deploy_rate, 3)
+    coupling_index = compute_advisory_coupling_index(commit_freq, co_deploy_rate)
 
     target_pairwise = [
         p for p in all_pairwise if p["service_a"] == service or p["service_b"] == service

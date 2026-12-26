@@ -63,3 +63,8 @@ FEATURE_NAMES = [
     "error_rate_pct",    # Phase 3
     "pod_restarts",      # Phase 3
 ]
+
+
+def compute_advisory_coupling_index(commit_freq: float, co_deploy_rate: float) -> float:
+    """Normalized [0, 1] Phase 1 advisory coupling index (distinct from ML model coupling_index)."""
+    return round(0.5 * min(commit_freq / 24.0, 1.0) + 0.5 * co_deploy_rate, 3)

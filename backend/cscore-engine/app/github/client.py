@@ -23,14 +23,6 @@ def _app_jwt():
     return jwt.encode(payload, private_key, algorithm="RS256")
 
 
-def get_app_info():
-    """Used to test that our App ID + private key work."""
-    headers = {"Authorization": f"Bearer {_app_jwt()}", "Accept": "application/vnd.github+json"}
-    r = requests.get(f"{API}/app", headers=headers, timeout=20)
-    r.raise_for_status()
-    return r.json()
-
-
 def get_installation_token(installation_id):
     """Token that lets us read the client's repo / write checks (cached for 50 min)."""
     now = time.monotonic()

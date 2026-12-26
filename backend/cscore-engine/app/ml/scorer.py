@@ -9,7 +9,7 @@ import xgboost as xgb
 warnings.filterwarnings("ignore", category=UserWarning)
 
 from app.core.config import (MODEL_PATH, SCALER_PATH, MODEL_FEATURES,
-                        FEATURE_NAMES, THRESHOLD)
+                        FEATURE_NAMES, THRESHOLD, compute_advisory_coupling_index)
 
 # Pickles are version-sensitive: see the pinned versions in requirements.txt
 # (must match the Colab training environment).
@@ -59,7 +59,7 @@ def predict_cscore(features: dict) -> dict:
     # Normalized Phase 1 Coupling Index (> 0.50) acts as an architectural advisory warning.
     c_freq = f["commit_freq"]
     c_deploy = f["co_deploy_rate"]
-    coupling_index = round(0.5 * min(c_freq / 24, 1.0) + 0.5 * c_deploy, 3)
+    coupling_index = compute_advisory_coupling_index(c_freq, c_deploy)
     coupling_warning = coupling_index > 0.5
 
     # --- Hard Guardrail: Phase 2 Blast Radius Constraint ---

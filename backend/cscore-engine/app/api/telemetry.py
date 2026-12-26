@@ -14,7 +14,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core import db
-from app.core.config import THRESHOLD
+from app.core.config import THRESHOLD, compute_advisory_coupling_index
 from app.ml.scorer import predict_cscore
 from app.phases.phase3 import map_telemetry_to_phase3_features
 from app.services.live_logs import add_log, get_live_logs
@@ -287,7 +287,7 @@ def get_phase3_dashboard():
 
     c_freq = full_features["commit_freq"]
     c_deploy = full_features["co_deploy_rate"]
-    coupling_idx = round(0.5 * min(c_freq / 24.0, 1.0) + 0.5 * c_deploy, 3)
+    coupling_idx = compute_advisory_coupling_index(c_freq, c_deploy)
     blast_radius = int(full_features["api_changes"] * full_features["downstream_count"])
 
     # Aggregate latest metrics per unique service across canary_rows
