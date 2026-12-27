@@ -17,7 +17,9 @@ from app.core.config import (
 )
 from app.github.checks import (
     build_batch_progress_summary,
+    build_batch_report,
     build_report,
+    classify_check_outcome,
     complete_check,
     create_check,
     find_existing_check,
@@ -282,6 +284,7 @@ def analyze_service(
             return result, p1, p2
         db.update_runner_job(job_id, status="failed", error=disp_err)
         result["phase3_error"] = disp_err
+        result.setdefault("governance_overrides", []).append("runner_dispatch_failed")
 
     if canary_meta and canary_meta.get("features") is not None:
         db.save_canary_run(
@@ -435,10 +438,16 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
             add_log("phase1", verdict_msg, level=lvl)
             add_log("phase2", verdict_msg, level=lvl)
 
-        # Priority: HIGH_RISK > INCOMPLETE > LOW_RISK (never let incomplete become LOW_RISK)
+        # Priority: HIGH_RISK/failure (2) > INCOMPLETE neutral (1) > LOW_RISK success (0)
         def _service_priority(item):
             r = item[1]
-            tier = 2 if r["decision"] == "HIGH_RISK" else (1 if r["decision"] == "INCOMPLETE" else 0)
+            conc, _ = classify_check_outcome(r)
+            if r["decision"] == "HIGH_RISK" or conc == "failure":
+                tier = 2
+            elif conc == "neutral":
+                tier = 1
+            else:
+                tier = 0
             score_val = r["cscore"] if r["cscore"] is not None else -1.0
             return (tier, score_val)
 
@@ -468,8 +477,12 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
             return
 
         service, result, p1, p2 = max(analysed, key=_service_priority)
-
-        report = build_report(service, result, p1, p2)
+        conclusion, title = classify_check_outcome(result)
+        report = (
+            build_batch_report(analysed, conclusion, title)
+            if len(analysed) > 1
+            else build_report(service, result, p1, p2)
+        )
         set_result(service, result["cscore"], result["threshold"], result["decision"], p1, p2)
 
         # Final PR-level verdict = the RISKIEST changed service (this is what GitHub shows)
@@ -485,29 +498,16 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
         add_log("phase1", final_msg, level=final_lvl)
         add_log("phase2", final_msg, level=final_lvl)
 
+        ok, err = _safe_complete_check(
+            inst, full_name, check_id, conclusion, title, report,
+            pr_number=pr_number, head_sha=head_sha,
+        )
         if result["decision"] == "HIGH_RISK":
-            ok, err = _safe_complete_check(
-                inst, full_name, check_id, "failure",
-                f"High Risk - C-Score {result['cscore']}", report,
-                pr_number=pr_number, head_sha=head_sha,
-            )
             try:
                 post_pr_comment(inst, full_name, pr_number, report)
             except Exception as exc:
                 print(f"[pipeline] Failed to post PR comment: {exc}")
                 add_log("phase1", f"[github] Failed to post PR comment: {_sanitize_github_error(str(exc))}", level="warn")
-        elif result["decision"] == "INCOMPLETE":
-            ok, err = _safe_complete_check(
-                inst, full_name, check_id, "failure",
-                "Incomplete Risk Assessment - Blocked (Fail-Closed)", report,
-                pr_number=pr_number, head_sha=head_sha,
-            )
-        else:
-            ok, err = _safe_complete_check(
-                inst, full_name, check_id, "success",
-                f"Low Risk - C-Score {result['cscore']}", report,
-                pr_number=pr_number, head_sha=head_sha,
-            )
 
         github_status = "reported" if ok else ("in_progress_orphaned" if check_id is not None else "failed")
         reporting_error = err or reporting_error

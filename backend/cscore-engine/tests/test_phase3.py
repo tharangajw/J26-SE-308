@@ -571,7 +571,7 @@ def test_pipeline_scoring_gate_blocks_incomplete_and_static_evidence(monkeypatch
     conclusions = []
     monkeypatch.setattr(pipeline, "complete_check", lambda inst, fn, cid, conc, title, summary: conclusions.append((conc, title)))
     pipeline.run_pipeline(repo, 94, "sha94", "main")
-    assert conclusions[0][0] == "failure"
+    assert conclusions[0][0] == "neutral"
     assert "Incomplete" in conclusions[0][1]
 
 

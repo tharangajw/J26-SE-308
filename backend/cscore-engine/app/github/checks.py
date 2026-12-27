@@ -366,21 +366,71 @@ def _format_resource_analysis(resource_usage: dict | None) -> list[str]:
     return lines
 
 
+def classify_check_outcome(result: dict) -> tuple[str, str]:
+    """Map an assessment result to (github_conclusion, check_title) without hiding failures."""
+    dec = result.get("decision", "INCOMPLETE")
+    overrides = set(result.get("governance_overrides") or [])
+    errors = set(result.get("errors") or [])
+    err_text = str(result.get("phase3_error") or "").lower()
+    build_status = str(result.get("build_status") or "").lower()
+    p3_status = str(result.get("phase3_status") or "").lower()
+
+    if dec == "HIGH_RISK":
+        if "phase3_execution_failed" in overrides:
+            return "failure", "High Risk - Phase 3 Execution Failed"
+        return "failure", f"High Risk - C-Score {result.get('cscore')}"
+
+    if dec == "LOW_RISK":
+        return "success", f"Low Risk - C-Score {result.get('cscore')}"
+
+    # Security / integrity / artifact validation failures must always block
+    if (
+        result.get("validation_failed")
+        or result.get("integrity_failure")
+        or "runner_validation_failed" in overrides
+        or "sha_mismatch" in err_text
+    ):
+        return "failure", "C-Score Validation Failed - Blocked (Integrity/Security)"
+
+    # Technical execution, dispatch, build, startup, and timeout failures block by default
+    if (
+        "runner_job_timeout" in overrides
+        or "runner_job_timeout" in errors
+        or "runner_dispatch_failed" in overrides
+        or "phase3_execution_failed" in overrides
+        or build_status == "build_failed"
+        or p3_status == "startup_timeout"
+        or "build failed" in err_text
+        or "timed out" in err_text
+    ):
+        return "failure", "C-Score Technical Execution Failure - Blocked"
+
+    # Explicitly classified missing-evidence INCOMPLETE is non-blocking (neutral warning)
+    if "incomplete_phase3_evidence" in overrides or "phase2_incomplete_spec_evidence" in overrides:
+        return "neutral", "Incomplete Risk Assessment - Non-Blocking Warning"
+
+    # Any unclassified INCOMPLETE fails closed
+    return "failure", "Incomplete Risk Assessment - Blocked (Unclassified Failure)"
+
+
 def build_report(service, result, p1, p2):
     """Markdown text for the check summary / PR comment."""
-    if result["decision"] == "HIGH_RISK":
+    dec = result.get("decision", "INCOMPLETE")
+    conclusion, _ = classify_check_outcome(result)
+    if dec == "HIGH_RISK":
         icon = "🔴 HIGH RISK"
-    elif result["decision"] == "INCOMPLETE":
-        icon = "🟡 INCOMPLETE ASSESSMENT"
+    elif dec == "INCOMPLETE":
+        icon = "🟡 INCOMPLETE ASSESSMENT (Non-Blocking Warning)" if conclusion == "neutral" else "🔴 INCOMPLETE ASSESSMENT (Blocked)"
     else:
         icon = "🟢 LOW RISK"
-    f = result["features"]
+    f = result.get("features") or {}
     p3_source = result.get("phase3_evidence_source", "unknown")
     p3_status = result.get("phase3_status", "unknown")
+    coupling_idx = (p1 or {}).get("coupling_index", 0.0)
     coupling_status = (
-        f"**{p1['coupling_index']}** ⚠️ *(High Coupling Advisory > 0.50)*"
-        if p1["coupling_index"] > 0.5
-        else f"**{p1['coupling_index']}** ✅"
+        f"**{coupling_idx}** ⚠️ *(High Coupling Advisory > 0.50)*"
+        if coupling_idx > 0.5
+        else f"**{coupling_idx}** ✅"
     )
     err_rate = f.get("error_rate_pct")
     err_rate_str = f"{err_rate}%" if err_rate is not None else "Unavailable (Incomplete)"
@@ -408,8 +458,8 @@ def build_report(service, result, p1, p2):
         "|---|---|",
         f"| Blast Radius | **{p2['blast_radius']}** ({p2['api_changes']} breaking changes x {p2['downstream_count']} consumers) |",
         f"| Coupling Index | {coupling_status} |",
-        f"| Commit Frequency (30d) | {f['commit_freq']} |",
-        f"| Co-Deploy Rate | {f['co_deploy_rate']} |",
+        f"| Commit Frequency (30d) | {f.get('commit_freq', 0.0)} |",
+        f"| Co-Deploy Rate | {f.get('co_deploy_rate', 0.0)} |",
         f"| Downstream Services | {', '.join(p2['downstream_services']) or 'none'} |",
         f"| Phase 3 Evidence Source | `{p3_source}` ({p3_status}) |",
         f"| Max Call Depth (Phase 3) | {int(f.get('max_call_depth', 0))} hops |",
@@ -429,9 +479,46 @@ def build_report(service, result, p1, p2):
     overrides = ", ".join(result.get("governance_overrides") or []) or "none"
     lines.append(f"| ML Raw C-Score | {ml_raw_str} |")
     lines.append(f"| Governance Override | `{overrides}` |")
+    if dec == "INCOMPLETE":
+        missing_list = ", ".join(result.get("missing_features") or []) or "unspecified"
+        if conclusion == "neutral":
+            lines += [
+                "",
+                f"> **Developer Warning (Non-Blocking):** C-Score could not generate a risk score (`cscore=None`) because required assessment evidence is unavailable (missing: `{missing_list}`). This check is marked `neutral` and does not block merge.",
+            ]
+        else:
+            lines += [
+                "",
+                f"> **Blocked (Execution/Integrity Failure):** Assessment could not complete safely (`{result.get('phase3_error') or 'technical/security failure'}`).",
+            ]
     if result.get("phase3_error"):
         lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
-    if p2["breaking_messages"]:
+    if (p2 or {}).get("breaking_messages"):
         lines += ["", "**Breaking API changes:**"] + [f"- {m}" for m in p2["breaking_messages"]]
     lines += _format_resource_analysis(result.get("resource_usage"))
+    return "\n".join(lines)
+
+
+def build_batch_report(entries: list[tuple[str, dict, dict, dict]], overall_conclusion: str, overall_title: str) -> str:
+    """Build a deterministic multi-service GitHub Check report with per-service P1/P2/P3 sections."""
+    ordered = sorted(entries, key=lambda item: str(item[0]))
+    lines = [
+        f"## C-Score Multi-Service Report ({len(ordered)} services)",
+        f"### {overall_title} (`{overall_conclusion}`)",
+        "",
+        "| Service | Decision | C-Score | Coupling | Blast Radius | Error Rate | Conclusion |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for svc_name, res, svc_p1, svc_p2 in ordered:
+        conc, _ = classify_check_outcome(res)
+        cscore_str = str(res["cscore"]) if res.get("cscore") is not None else "N/A"
+        f = res.get("features") or {}
+        err_val = f.get("error_rate_pct")
+        err_str = f"{err_val}%" if err_val is not None else "Unavailable"
+        c_idx = (svc_p1 or {}).get("coupling_index", 0.0)
+        br = (svc_p2 or {}).get("blast_radius", res.get("blast_radius", 0))
+        lines.append(f"| `{svc_name}` | {res.get('decision', 'INCOMPLETE')} | {cscore_str} | {c_idx} | {br} | {err_str} | `{conc}` |")
+
+    for svc_name, res, svc_p1, svc_p2 in ordered:
+        lines += ["", "---", "", build_report(svc_name, res, svc_p1, svc_p2)]
     return "\n".join(lines)

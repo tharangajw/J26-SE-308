@@ -21,7 +21,9 @@ from app.github.checks import (
     PROGRESS_STAGE_ORDER,
     PROGRESS_STAGES,
     build_batch_progress_summary,
+    build_batch_report,
     build_report,
+    classify_check_outcome,
     complete_check,
     compute_batch_overall_stage,
     post_pr_comment,
@@ -287,6 +289,28 @@ def dispatch_central_runner_workflow(
     return True, None
 
 
+def _default_p1() -> dict[str, Any]:
+    return {"commit_freq": 0.0, "co_deploy_rate": 0.0, "coupling_index": 0.0}
+
+
+def _default_p2() -> dict[str, Any]:
+    return {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "downstream_services": [], "breaking_messages": []}
+
+
+def _batch_priority(res: dict[str, Any]) -> tuple[int, float]:
+    """Precedence: HIGH_RISK/failure (2) > INCOMPLETE neutral (1) > LOW_RISK success (0)."""
+    conc, _ = classify_check_outcome(res)
+    dec = res.get("decision", "INCOMPLETE")
+    if dec == "HIGH_RISK" or conc == "failure":
+        tier = 2
+    elif conc == "neutral":
+        tier = 1
+    else:
+        tier = 0
+    score_val = res.get("cscore") if res.get("cscore") is not None else -1.0
+    return (tier, float(score_val))
+
+
 def _finalize_batch_github_check(job: dict[str, Any], result: dict[str, Any], p1: dict, p2: dict):
     """Complete the PR-level GitHub Check Run once all jobs in a batch have finished."""
     if not (job.get("check_id") and job.get("installation_id")):
@@ -296,31 +320,32 @@ def _finalize_batch_github_check(job: dict[str, Any], result: dict[str, Any], p1
         peers = db.get_runner_jobs_by_batch(batch_id)
         if any(p["status"] in ("pending", "dispatched") for p in peers):
             return
-        # Pick highest-priority verdict across all finished batch jobs
-        def _prio(p):
+        entries: list[tuple[str, dict, dict, dict]] = []
+        for p in sorted(peers, key=lambda item: (str(item.get("service_name") or ""), int(item.get("id") or 0))):
             rj = json.loads(p["result_json"]) if p.get("result_json") else {"decision": "INCOMPLETE", "cscore": None}
-            dec = rj.get("decision", "INCOMPLETE")
-            tier = 2 if dec == "HIGH_RISK" else (1 if dec == "INCOMPLETE" else 0)
-            return (tier, rj.get("cscore") if rj.get("cscore") is not None else -1.0)
-        winner = max(peers, key=_prio)
-        win_res = json.loads(winner["result_json"]) if winner.get("result_json") else result
-        svc_name = winner["service_name"]
+            svc = rj.get("service_name") or p["service_name"]
+            svc_p1 = rj.get("p1") if isinstance(rj.get("p1"), dict) else (p1 if svc == job.get("service_name") else _default_p1())
+            svc_p2 = rj.get("p2") if isinstance(rj.get("p2"), dict) else (p2 if svc == job.get("service_name") else _default_p2())
+            entries.append((svc, rj, svc_p1, svc_p2))
+
+        svc_name, win_res, win_p1, win_p2 = max(entries, key=lambda item: _batch_priority(item[1]))
+        conclusion, title = classify_check_outcome(win_res)
+        if len(entries) > 1:
+            report = build_batch_report(entries, conclusion, title)
+        else:
+            report = build_report(svc_name, win_res, win_p1, win_p2)
     else:
         win_res = result
         svc_name = job["service_name"]
+        conclusion, title = classify_check_outcome(win_res)
+        report = build_report(svc_name, win_res, p1, p2)
 
-    report = build_report(svc_name, win_res, p1, p2)
-    dec = win_res.get("decision", "INCOMPLETE")
-    if dec == "HIGH_RISK":
-        complete_check(job["installation_id"], job["repo_full_name"], job["check_id"], "failure", f"High Risk - C-Score {win_res.get('cscore')}", report)
+    complete_check(job["installation_id"], job["repo_full_name"], job["check_id"], conclusion, title, report)
+    if win_res.get("decision") == "HIGH_RISK":
         try:
             post_pr_comment(job["installation_id"], job["repo_full_name"], job["pr_number"], report)
         except Exception:
             pass
-    elif dec == "INCOMPLETE":
-        complete_check(job["installation_id"], job["repo_full_name"], job["check_id"], "failure", "Incomplete Risk Assessment - Blocked (Fail-Closed)", report)
-    else:
-        complete_check(job["installation_id"], job["repo_full_name"], job["check_id"], "success", f"Low Risk - C-Score {win_res.get('cscore')}", report)
 
 
 def record_runner_phase3_progress(
@@ -405,7 +430,24 @@ def complete_runner_phase3_job(
     valid, val_errors = validate_runner_evidence(evidence, job)
     if not valid:
         err_msg = "; ".join(val_errors)
-        fail_out = {"job_id": job_id, "status": "failed", "decision": "INCOMPLETE", "cscore": None, "errors": val_errors, "phase3_error": err_msg}
+        fail_out = {
+            "job_id": job_id,
+            "service_name": job["service_name"],
+            "status": "failed",
+            "decision": "INCOMPLETE",
+            "cscore": None,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
+            "validation_failed": True,
+            "governance_overrides": ["runner_validation_failed"],
+            "errors": val_errors,
+            "phase3_error": err_msg,
+            "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0},
+            "error_rate_source": "unavailable",
+            "error_rate_complete": False,
+            "p1": _default_p1(),
+            "p2": _default_p2(),
+        }
         claim = db.finish_runner_job_and_claim_finalization(
             job_id,
             status="failed",
@@ -418,12 +460,7 @@ def complete_runner_phase3_job(
             replayed["idempotent_replay"] = True
             return replayed
         if complete_github_check and claim["claimed_finalization"]:
-            _finalize_batch_github_check(
-                job,
-                {"decision": "INCOMPLETE", "cscore": None, "threshold": THRESHOLD, "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0}, "phase3_error": err_msg},
-                {"coupling_index": 0.0},
-                {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []},
-            )
+            _finalize_batch_github_check(job, fail_out, _default_p1(), _default_p2())
         elif complete_github_check and job.get("check_id") and job.get("installation_id") and claim.get("peers"):
             try:
                 peers = claim["peers"]
@@ -480,6 +517,7 @@ def complete_runner_phase3_job(
         result = predict_cscore(full_features)
 
     result["blast_radius"] = p2.get("blast_radius", 0)
+    result["build_status"] = evidence.get("build_status", "unknown")
     result["phase3_status"] = evidence.get("runtime_status", "unknown")
     result["phase3_evidence_source"] = mapped["evidence_source"]
     result["error_rate_source"] = mapped.get("error_rate_source", "unavailable")
@@ -513,6 +551,7 @@ def complete_runner_phase3_job(
 
     summary_out = {
         "job_id": job_id,
+        "service_name": job["service_name"],
         "status": "completed",
         "decision": result["decision"],
         "cscore": result["cscore"],
@@ -521,6 +560,20 @@ def complete_runner_phase3_job(
         "governance_overrides": result.get("governance_overrides", []),
         "threshold": THRESHOLD,
         "features": result.get("features", full_features),
+        "p1": {
+            "commit_freq": p1.get("commit_freq", 0.0),
+            "co_deploy_rate": p1.get("co_deploy_rate", 0.0),
+            "coupling_index": p1.get("coupling_index", 0.0),
+        },
+        "p2": {
+            "api_changes": p2.get("api_changes", 0),
+            "downstream_count": p2.get("downstream_count", 0),
+            "blast_radius": p2.get("blast_radius", 0),
+            "downstream_services": p2.get("downstream_services", []),
+            "breaking_messages": p2.get("breaking_messages", []),
+        },
+        "blast_radius": p2.get("blast_radius", 0),
+        "build_status": evidence.get("build_status", "unknown"),
         "phase3_evidence_source": result["phase3_evidence_source"],
         "phase3_status": result["phase3_status"],
         "phase3_error": result["phase3_error"],
@@ -605,7 +658,23 @@ def expire_stale_runner_jobs(max_age_seconds: int = RUNNER_JOB_TIMEOUT_SECONDS) 
     expired_ids: list[str] = []
     for job in db.get_stale_runner_jobs(max_age_seconds=max_age_seconds):
         job_id = job["job_id"]
-        fail_out = {"job_id": job_id, "status": "failed", "decision": "INCOMPLETE", "cscore": None, "errors": ["runner_job_timeout"], "phase3_error": "Runner job timed out (fail-closed INCOMPLETE)."}
+        fail_out = {
+            "job_id": job_id,
+            "service_name": job["service_name"],
+            "status": "failed",
+            "decision": "INCOMPLETE",
+            "cscore": None,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
+            "governance_overrides": ["runner_job_timeout"],
+            "errors": ["runner_job_timeout"],
+            "phase3_error": "Runner job timed out (fail-closed INCOMPLETE).",
+            "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0},
+            "error_rate_source": "unavailable",
+            "error_rate_complete": False,
+            "p1": _default_p1(),
+            "p2": _default_p2(),
+        }
         claim = db.finish_runner_job_and_claim_finalization(
             job_id,
             status="failed",
@@ -613,11 +682,6 @@ def expire_stale_runner_jobs(max_age_seconds: int = RUNNER_JOB_TIMEOUT_SECONDS) 
             error="Runner job timed out (fail-closed INCOMPLETE).",
         )
         if claim["claimed_finalization"]:
-            _finalize_batch_github_check(
-                job,
-                {"decision": "INCOMPLETE", "cscore": None, "threshold": THRESHOLD, "features": {"commit_freq": 0.0, "co_deploy_rate": 0.0}, "phase3_error": "Runner job timed out (fail-closed INCOMPLETE)."},
-                {"coupling_index": 0.0},
-                {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []},
-            )
+            _finalize_batch_github_check(job, fail_out, _default_p1(), _default_p2())
         expired_ids.append(job_id)
     return expired_ids
