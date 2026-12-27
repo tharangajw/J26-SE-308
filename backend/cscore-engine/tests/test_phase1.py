@@ -592,3 +592,120 @@ services:
     )
     pr_services = phase1.get_pr_services(1, "tharangajw/spring-petclinic-microservices", 10, discovery=res)
     assert pr_services == ["spring-petclinic-visits-service"]
+
+
+def test_phase1_history_eligibility_and_ml_isolation(monkeypatch):
+    """Empty, unavailable, and invalid Phase 1 history must return INCOMPLETE (neutral) without calling ML models."""
+    from app.github.checks import classify_check_outcome
+    from app.services import pipeline
+
+    # 1. Shorter/sparse valid history (2 commits over 3 days) preserves observed span and remains eligible
+    now = datetime(2026, 4, 15, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        phase1,
+        "discover_services",
+        lambda *a, **kw: {"confirmed_services": ["order-service"], "discovery_status": "confirmed", "uncertain_directories": [], "limitations": []},
+    )
+
+    def sparse_gh_get(inst, path, params=None):
+        if path.endswith("/commits"):
+            return [
+                {"sha": "s1", "commit": {"committer": {"date": "2026-04-12T12:00:00Z"}}},
+                {"sha": "s2", "commit": {"committer": {"date": "2026-04-15T12:00:00Z"}}},
+            ]
+        return {"files": [{"filename": "order-service/app.py"}]}
+
+    monkeypatch.setattr(phase1, "gh_get", sparse_gh_get)
+    p1_sparse = phase1.get_phase1_features(1, "org/repo", "order-service", now=now)
+    assert p1_sparse["evidence"]["history_status"] == "complete"
+    assert p1_sparse["evidence"]["history_eligible"] is True
+    assert p1_sparse["evidence"]["sparse_history"] is True
+    assert p1_sparse["evidence"]["observed_span_days"] == 3.0
+
+    # 2. Empty, unavailable, and invalid_evidence history must NOT invoke production or candidate ML
+    ml_calls = []
+    monkeypatch.setattr(pipeline, "predict_cscore", lambda f: ml_calls.append(f) or {"cscore": 10.0, "decision": "LOW_RISK"})
+
+    p2_ok = {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "spec_status": "no_breaking_changes", "spec_deleted": False}
+    feats = {"commit_freq": 0, "co_deploy_rate": 0.0, "api_changes": 0, "downstream_count": 0, "max_call_depth": 1, "sync_call_count": 0, "error_rate_pct": 0.0, "pod_restarts": 0}
+
+    for bad_status in ("empty", "unavailable", "invalid_evidence"):
+        p1_bad = {
+            "commit_freq": 0,
+            "co_deploy_rate": 0.0,
+            "coupling_index": 0.0,
+            "evidence": {
+                "history_status": bad_status,
+                "history_eligible": False,
+                "commits_processed": 0,
+                "limitations": [f"History {bad_status}"],
+            },
+        }
+        res = pipeline.evaluate_service_risk(p1_bad, p2_ok, feats, evidence_complete=True)
+        assert res["decision"] == "INCOMPLETE"
+        assert res["cscore"] is None
+        assert res["ml_cscore"] is None
+        assert "shadow_predictions" not in res
+        assert "incomplete_phase1_history_evidence" in res["governance_overrides"]
+        assert res["phase1_history_status"] == bad_status
+        conc, _ = classify_check_outcome(res)
+        assert conc == "neutral"
+
+    assert ml_calls == []
+
+    # 3. Valid eligible history DOES invoke ML scorer
+    res_ok = pipeline.evaluate_service_risk(p1_sparse, p2_ok, feats, evidence_complete=True)
+    assert res_ok["decision"] == "LOW_RISK"
+    assert len(ml_calls) == 1
+
+    # 4. Partial collection failures (pagination truncation, commit-detail failure, 300-file cap) -> history_eligible=False & ML blocked
+    ml_calls.clear()
+
+    # 4a. Pagination truncation (max_pages=1, 100 commits returned -> incomplete)
+    def truncated_gh_get(inst, path, params=None):
+        if path.endswith("/commits"):
+            return [{"sha": f"p{i}", "commit": {"committer": {"date": "2026-04-14T12:00:00Z"}}} for i in range(phase1.PER_PAGE)]
+        return {"files": [{"filename": "order-service/app.py"}]}
+
+    monkeypatch.setattr(phase1, "gh_get", truncated_gh_get)
+    p1_trunc = phase1.get_phase1_features(1, "org/repo", "order-service", now=now, max_pages=1)
+    assert p1_trunc["evidence"]["history_status"] == "incomplete"
+    assert p1_trunc["evidence"]["history_eligible"] is False
+    res_trunc = pipeline.evaluate_service_risk(p1_trunc, p2_ok, feats, evidence_complete=True)
+    assert res_trunc["decision"] == "INCOMPLETE"
+    assert classify_check_outcome(res_trunc)[0] == "neutral"
+
+    # 4b. Individual commit-detail fetch failure
+    def detail_fail_gh_get(inst, path, params=None):
+        if path.endswith("/commits"):
+            return [
+                {"sha": "ok1", "commit": {"committer": {"date": "2026-04-14T12:00:00Z"}}},
+                {"sha": "bad1", "commit": {"committer": {"date": "2026-04-14T13:00:00Z"}}},
+            ]
+        if path.endswith("/commits/bad1"):
+            raise RuntimeError("502 Bad Gateway")
+        return {"files": [{"filename": "order-service/app.py"}]}
+
+    monkeypatch.setattr(phase1, "gh_get", detail_fail_gh_get)
+    p1_detail_fail = phase1.get_phase1_features(1, "org/repo", "order-service", now=now)
+    assert p1_detail_fail["evidence"]["history_status"] == "incomplete"
+    assert p1_detail_fail["evidence"]["history_eligible"] is False
+    res_df = pipeline.evaluate_service_risk(p1_detail_fail, p2_ok, feats, evidence_complete=True)
+    assert res_df["decision"] == "INCOMPLETE"
+    assert classify_check_outcome(res_df)[0] == "neutral"
+
+    # 4c. 300-file cap on a commit
+    def file_cap_gh_get(inst, path, params=None):
+        if path.endswith("/commits"):
+            return [{"sha": "big1", "commit": {"committer": {"date": "2026-04-14T12:00:00Z"}}}]
+        return {"files": [{"filename": f"order-service/f{i}.py"} for i in range(300)]}
+
+    monkeypatch.setattr(phase1, "gh_get", file_cap_gh_get)
+    p1_cap = phase1.get_phase1_features(1, "org/repo", "order-service", now=now)
+    assert p1_cap["evidence"]["history_status"] == "incomplete"
+    assert p1_cap["evidence"]["history_eligible"] is False
+    res_cap = pipeline.evaluate_service_risk(p1_cap, p2_ok, feats, evidence_complete=True)
+    assert res_cap["decision"] == "INCOMPLETE"
+    assert classify_check_outcome(res_cap)[0] == "neutral"
+
+    assert ml_calls == []

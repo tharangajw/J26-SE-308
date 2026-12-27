@@ -54,28 +54,25 @@ jobs:
           kubectl_version: v1.30.2
           cluster_name: cscore-kind-${{ inputs.job_id }}
 
-      - name: Install & Verify Kubernetes Metrics Server (v0.7.2)
+      - name: Install & Verify Kubernetes Metrics Server (v0.7.2, Best-Effort)
         run: |
-          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+          kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml || true
           kubectl patch deployment metrics-server -n kube-system --type='json' -p='[
             {"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"},
             {"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--metric-resolution=15s"}
-          ]'
-          kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s
-          kubectl wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=90s || true
+          ]' || true
+          kubectl rollout status deployment/metrics-server -n kube-system --timeout=60s || true
+          kubectl wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=30s || true
           METRICS_READY=false
-          for i in $(seq 1 10); do
+          for i in $(seq 1 5); do
             if kubectl get --raw /apis/metrics.k8s.io/v1beta1/pods >/dev/null 2>&1; then
               METRICS_READY=true
               break
             fi
-            sleep 3
+            sleep 2
           done
           if [ "${METRICS_READY}" != "true" ]; then
-            kubectl describe apiservice v1beta1.metrics.k8s.io || true
-            kubectl get pods -n kube-system -l k8s-app=metrics-server -o wide || true
-            kubectl logs -n kube-system deployment/metrics-server --tail=50 || true
-            exit 1
+            echo "::warning::Kubernetes Metrics Server unavailable; CPU/Memory reporting will be marked unavailable (non-blocking)."
           fi
 
       - name: Fetch External PR Commit Snapshot

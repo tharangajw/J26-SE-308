@@ -408,7 +408,11 @@ def classify_check_outcome(result: dict) -> tuple[str, str]:
         return "failure", "C-Score Technical Execution Failure - Blocked"
 
     # Explicitly classified missing-evidence INCOMPLETE is non-blocking (neutral warning)
-    if "incomplete_phase3_evidence" in overrides or "phase2_incomplete_spec_evidence" in overrides:
+    if (
+        "incomplete_phase1_history_evidence" in overrides
+        or "incomplete_phase3_evidence" in overrides
+        or "phase2_incomplete_spec_evidence" in overrides
+    ):
         return "neutral", "Incomplete Risk Assessment - Non-Blocking Warning"
 
     # Any unclassified INCOMPLETE fails closed
@@ -513,6 +517,20 @@ def build_report(service, result, p1, p2):
     if (p2 or {}).get("limitations"):
         lines += ["", "**Phase 2 Limitations:**"] + [f"- {lim}" for lim in p2["limitations"][:5]]
     lines += _format_resource_analysis(result.get("resource_usage"))
+    shadow_preds = result.get("shadow_predictions")
+    if isinstance(shadow_preds, dict) and shadow_preds:
+        lines += [
+            "",
+            "### Research Model Comparison (Non-Authoritative)",
+            "| Candidate Model | Status | C-Score | Threshold | Decision |",
+            "|---|---|---|---|---|",
+        ]
+        for key, pred in shadow_preds.items():
+            st = pred.get("status", "unknown")
+            cs = f"{pred['cscore']}%" if pred.get("cscore") is not None else "N/A"
+            th = f"{pred['threshold']}%" if pred.get("threshold") is not None else "N/A"
+            dc = pred.get("decision") or "N/A"
+            lines.append(f"| `{key}` | `{st}` | {cs} | {th} | {dc} |")
     return "\n".join(lines)
 
 

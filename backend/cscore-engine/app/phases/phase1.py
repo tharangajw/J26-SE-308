@@ -269,6 +269,7 @@ def collect_repo_history(
 
     seen_shas: set[str] = set()
     valid_shas: list[str] = []
+    observed_timestamps: list[datetime] = []
     commit_touched_services: dict[str, list[str]] = {}
 
     if not api_failed:
@@ -288,6 +289,7 @@ def collect_repo_history(
                 continue
             if ts < window_start or ts > window_end:
                 continue
+            observed_timestamps.append(ts)
             valid_shas.append(sha)
 
         def _fetch_detail(sha: str):
@@ -355,6 +357,19 @@ def collect_repo_history(
     else:
         history_status = "complete"
 
+    observed_span_days = (
+        round((max(observed_timestamps) - min(observed_timestamps)).total_seconds() / 86400.0, 2)
+        if observed_timestamps
+        else 0.0
+    )
+    sparse_history = 0 < commits_processed < 5
+    if sparse_history:
+        limitations.append(
+            f"Sparse commit history ({commits_processed} commit(s) over {observed_span_days} day(s)); "
+            "coupling metrics reflect limited observations."
+        )
+    history_eligible = history_status == "complete" and commits_processed > 0
+
     all_services = sorted(set(confirmed_set) | set(service_commits.keys()))
     all_pairwise = compute_pairwise_co_change(all_services, service_commits)
 
@@ -367,6 +382,9 @@ def collect_repo_history(
         "window_start": window_start,
         "window_end": window_end,
         "days": days,
+        "observed_span_days": observed_span_days,
+        "sparse_history": sparse_history,
+        "history_eligible": history_eligible,
         "commits_examined": commits_examined,
         "commits_processed": commits_processed,
         "duplicate_commits_removed": duplicate_commits_removed,
@@ -457,6 +475,9 @@ def get_phase1_features(
             "uncertain_directories": discovery_res["uncertain_directories"],
             "history_status": ctx["history_status"],
             "history_complete": ctx["history_complete"],
+            "history_eligible": ctx.get("history_eligible", True),
+            "observed_span_days": ctx.get("observed_span_days", 0.0),
+            "sparse_history": ctx.get("sparse_history", False),
             "errors": ctx["errors"],
             "limitations": ctx["limitations"],
         },

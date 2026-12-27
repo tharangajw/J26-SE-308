@@ -107,6 +107,113 @@ def _classify_http_retry(exc: Exception, attempt: int) -> tuple[bool, bool, floa
     return False, False, 0.0
 
 
+def _is_phase1_history_ineligible(p1: dict) -> bool:
+    """Return True when Phase 1 evidence explicitly indicates empty, unavailable, or invalid history."""
+    ev = (p1 or {}).get("evidence")
+    if not isinstance(ev, dict):
+        return False
+    if ev.get("history_eligible") is False:
+        return True
+    status = ev.get("history_status")
+    if status in ("unavailable", "empty", "invalid_evidence", "incomplete"):
+        return True
+    if status is not None and ev.get("commits_processed") == 0:
+        return True
+    return False
+
+
+def evaluate_service_risk(
+    p1: dict,
+    p2: dict,
+    features: dict,
+    *,
+    evidence_complete: bool,
+    execution_failed: bool = False,
+) -> dict:
+    """Shared risk scoring, Phase 1/2 eligibility, guardrail, and fail-closed INCOMPLETE classification."""
+    p1_ineligible = _is_phase1_history_ineligible(p1)
+    p1_status = ((p1 or {}).get("evidence") or {}).get("history_status")
+
+    if p2.get("spec_status") in ("source_inferred", "source_inferred_partial"):
+        # Never feed source-derived api_changes/blast_radius into production ML scorer/scaler
+        result = evaluate_source_contract_guardrail(p2, p1, features)
+    elif p2.get("blast_radius", 0) > 0:
+        if p1_ineligible:
+            # Phase 2 hard guardrail without invoking ML on missing/empty Phase 1 history
+            result = {
+                "cscore": 98.0,
+                "ml_cscore": None,
+                "threshold": THRESHOLD,
+                "decision": "HIGH_RISK",
+                "ml_decision": None,
+                "governance_overrides": ["phase2_blast_radius_guardrail", "incomplete_phase1_history_evidence"],
+                "coupling_warning": False,
+                "features": features,
+            }
+        else:
+            result = predict_cscore(features)
+    elif execution_failed:
+        # Never call ML scorer or emit LOW_RISK on Docker execution failure
+        result = {
+            "cscore": 100.0,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
+            "decision": "HIGH_RISK",
+            "ml_decision": None,
+            "governance_overrides": ["phase3_execution_failed"],
+            "coupling_warning": False,
+            "features": features,
+        }
+    elif p1_ineligible:
+        # Fail closed: never invoke production or candidate ML models on empty/unavailable/invalid Phase 1 history
+        result = {
+            "cscore": None,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
+            "decision": "INCOMPLETE",
+            "ml_decision": None,
+            "governance_overrides": ["incomplete_phase1_history_evidence"],
+            "coupling_warning": False,
+            "features": features,
+        }
+    elif not evidence_complete:
+        # Fail closed: never call ML scorer or emit LOW_RISK / HIGH_RISK from incomplete evidence
+        result = {
+            "cscore": None,
+            "ml_cscore": None,
+            "threshold": THRESHOLD,
+            "decision": "INCOMPLETE",
+            "ml_decision": None,
+            "governance_overrides": ["incomplete_phase3_evidence"],
+            "coupling_warning": False,
+            "features": features,
+        }
+    else:
+        result = predict_cscore(features)
+
+    # Fail closed on incomplete/invalid/unverified Phase 2 contract evidence: never emit LOW_RISK
+    if result["decision"] in ("LOW_RISK", "INCOMPLETE") and (
+        p2.get("spec_deleted")
+        or p2.get("spec_status") in (
+            "missing",
+            "source_inferred",
+            "source_inferred_partial",
+            "invalid",
+            "fetch_error",
+            "comparison_error",
+        )
+    ):
+        result["cscore"] = None
+        result["ml_cscore"] = None
+        result["decision"] = "INCOMPLETE"
+        result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
+
+    if p1_status is not None:
+        result["phase1_history_status"] = p1_status
+        result["phase1_limitations"] = list(((p1 or {}).get("evidence") or {}).get("limitations") or [])
+    return result
+
+
 def analyze_service(
     repo,
     full_name,
@@ -195,55 +302,13 @@ def analyze_service(
     for key in PHASE3_KEYS:
         features[key] = p3.get(key, 0)
 
-    if p2.get("spec_status") in ("source_inferred", "source_inferred_partial"):
-        # Never feed source-derived api_changes/blast_radius into production ML scorer/scaler
-        result = evaluate_source_contract_guardrail(p2, p1, features)
-    elif p2["blast_radius"] > 0:
-        # Phase 2 Hard Guardrail triggers regardless of Phase 3, while preserving Phase 3 evidence
-        result = predict_cscore(features)
-    elif phase3_status == "execution_failed":
-        # Never call ML scorer or emit LOW_RISK on Docker execution failure
-        result = {
-            "cscore": 100.0,
-            "ml_cscore": None,
-            "threshold": THRESHOLD,
-            "decision": "HIGH_RISK",
-            "ml_decision": None,
-            "governance_overrides": ["phase3_execution_failed"],
-            "coupling_warning": False,
-            "features": features,
-        }
-    elif not canary_meta or canary_meta.get("evidence_complete") is not True:
-        # Fail closed: never call ML scorer or emit LOW_RISK / HIGH_RISK from incomplete evidence
-        result = {
-            "cscore": None,
-            "ml_cscore": None,
-            "threshold": THRESHOLD,
-            "decision": "INCOMPLETE",
-            "ml_decision": None,
-            "governance_overrides": ["incomplete_phase3_evidence"],
-            "coupling_warning": False,
-            "features": features,
-        }
-    else:
-        result = predict_cscore(features)
-
-    # Fail closed on incomplete/invalid/unverified Phase 2 contract evidence: never emit LOW_RISK
-    if result["decision"] == "LOW_RISK" and (
-        p2.get("spec_deleted")
-        or p2.get("spec_status") in (
-            "missing",
-            "source_inferred",
-            "source_inferred_partial",
-            "invalid",
-            "fetch_error",
-            "comparison_error",
-        )
-    ):
-        result["cscore"] = None
-        result["ml_cscore"] = None
-        result["decision"] = "INCOMPLETE"
-        result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
+    result = evaluate_service_risk(
+        p1,
+        p2,
+        features,
+        evidence_complete=bool(canary_meta and canary_meta.get("evidence_complete") is True),
+        execution_failed=(phase3_status == "execution_failed"),
+    )
 
     result["blast_radius"] = p2["blast_radius"]
     result["phase3_status"] = phase3_status

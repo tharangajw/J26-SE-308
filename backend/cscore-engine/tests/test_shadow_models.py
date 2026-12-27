@@ -130,3 +130,34 @@ def test_missing_or_corrupted_candidate_does_not_affect_others_or_production(mon
     assert sp["logistic_regression"]["status"] == "ok"
     assert sp["random_forest"]["status"] == "error"
     assert sp["xgboost"]["status"] == "error"
+
+
+def test_incompatible_candidate_features_and_github_report_section(monkeypatch):
+    from app.github.checks import build_report
+
+    shadow.reset_shadow_cache()
+
+    class WrongFeatureModel:
+        feature_names_in_ = ["commit_freq", "wrong_feature"]
+        def predict_proba(self, df):
+            raise AssertionError("Should not run predict_proba on incompatible model")
+
+    monkeypatch.setattr(shadow, "_load_single_candidate", lambda key, *a: WrongFeatureModel())
+    res = shadow.predict_shadow_models([1.0] * 10)
+    for k in ("logistic_regression", "random_forest", "xgboost"):
+        assert res[k]["status"] == "incompatible"
+        assert "Feature contract mismatch" in res[k]["error"]
+
+    shadow.reset_shadow_cache()
+    monkeypatch.setattr(config, "SHADOW_MODELS_ENABLED", True)
+    prod = scorer.predict_cscore(_sample_features())
+    report = build_report(
+        "orders-service",
+        prod,
+        {"coupling_index": 0.25},
+        {"blast_radius": 0, "api_changes": 0, "downstream_count": 2, "downstream_services": ["gateway"], "breaking_messages": []},
+    )
+    assert "### Research Model Comparison (Non-Authoritative)" in report
+    assert "`logistic_regression`" in report
+    assert "`random_forest`" in report
+    assert "`xgboost`" in report

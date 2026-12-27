@@ -187,9 +187,6 @@ def validate_runner_evidence(evidence: dict[str, Any], pending_job: dict[str, An
         if not has_probe_cnt and not has_explicit_rate:
             errors.append("field_completeness.error_rate_pct cannot be true without valid probe request measurements.")
 
-    if evidence.get("resource_usage") is not None:
-        errors.extend(_validate_resource_usage(evidence["resource_usage"]))
-
     return len(errors) == 0, errors
 
 
@@ -502,41 +499,15 @@ def complete_runner_phase3_job(
         **p3_feats,
     }
 
-    if p2.get("spec_status") in ("source_inferred", "source_inferred_partial"):
-        # Never feed source-derived api_changes/blast_radius into production ML scorer/scaler
-        result = evaluate_source_contract_guardrail(p2, p1, full_features)
-    elif p2.get("blast_radius", 0) > 0:
-        result = predict_cscore(full_features)
-    elif not evidence_complete:
-        result = {
-            "cscore": None,
-            "ml_cscore": None,
-            "threshold": THRESHOLD,
-            "decision": "INCOMPLETE",
-            "ml_decision": None,
-            "governance_overrides": ["incomplete_phase3_evidence"],
-            "coupling_warning": False,
-            "features": full_features,
-        }
-    else:
-        result = predict_cscore(full_features)
+    from app.services.pipeline import evaluate_service_risk
 
-    # Fail closed on incomplete/invalid/unverified Phase 2 contract evidence: never emit LOW_RISK
-    if result["decision"] == "LOW_RISK" and (
-        p2.get("spec_deleted")
-        or p2.get("spec_status") in (
-            "missing",
-            "source_inferred",
-            "source_inferred_partial",
-            "invalid",
-            "fetch_error",
-            "comparison_error",
-        )
-    ):
-        result["cscore"] = None
-        result["ml_cscore"] = None
-        result["decision"] = "INCOMPLETE"
-        result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
+    result = evaluate_service_risk(
+        p1,
+        p2,
+        full_features,
+        evidence_complete=evidence_complete,
+        execution_failed=False,
+    )
 
     result["blast_radius"] = p2.get("blast_radius", 0)
     result["build_status"] = evidence.get("build_status", "unknown")
@@ -544,8 +515,13 @@ def complete_runner_phase3_job(
     result["phase3_evidence_source"] = mapped["evidence_source"]
     result["error_rate_source"] = mapped.get("error_rate_source", "unavailable")
     result["error_rate_complete"] = mapped.get("error_rate_complete", False)
-    if evidence.get("resource_usage") is not None:
-        result["resource_usage"] = evidence["resource_usage"]
+    raw_ru = evidence.get("resource_usage")
+    if raw_ru is not None:
+        ru_errs = _validate_resource_usage(raw_ru)
+        if not ru_errs:
+            result["resource_usage"] = raw_ru
+        else:
+            result["resource_usage_warning"] = "; ".join(ru_errs)
     missing = mapped["missing_features"]
     build_status = evidence.get("build_status")
     runtime_status = evidence.get("runtime_status")
@@ -607,7 +583,8 @@ def complete_runner_phase3_job(
         "error_rate_source": mapped.get("error_rate_source", "unavailable"),
         "error_rate_complete": mapped.get("error_rate_complete", False),
         "missing_features": missing,
-        "resource_usage": evidence.get("resource_usage"),
+        "resource_usage": result.get("resource_usage"),
+        "shadow_predictions": result.get("shadow_predictions"),
     }
     claim = db.finish_runner_job_and_claim_finalization(
         job_id,

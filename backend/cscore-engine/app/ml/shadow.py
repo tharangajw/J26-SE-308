@@ -76,6 +76,16 @@ def _load_single_candidate(key: str, filename: str, loader_kind: str, model_dir:
     return joblib.load(path)
 
 
+def _verify_candidate_features(model: Any) -> Optional[str]:
+    """Verify candidate model's feature_names_in_ matches MODEL_FEATURES order when available."""
+    feat_in = getattr(model, "feature_names_in_", None)
+    if feat_in is not None:
+        actual = [str(f) for f in list(feat_in)]
+        if actual != list(MODEL_FEATURES):
+            return f"Feature contract mismatch: expected {list(MODEL_FEATURES)}, got {actual}"
+    return None
+
+
 def predict_shadow_models(raw_model_row: list[float]) -> dict[str, dict[str, Any]]:
     """Run all candidate models on raw, unscaled `MODEL_FEATURES` with per-model isolation."""
     global _LOADED_THRESHOLDS, _LOADED_DIR
@@ -105,6 +115,11 @@ def predict_shadow_models(raw_model_row: list[float]) -> dict[str, dict[str, Any
                 if model is None:
                     model = _load_single_candidate(key, filename, loader_kind, model_dir)
                     _LOADED_MODELS[key] = model
+
+            incompat_reason = _verify_candidate_features(model)
+            if incompat_reason:
+                results[key] = {"status": "incompatible", "error": incompat_reason}
+                continue
 
             prob = float(model.predict_proba(raw_df)[0][1])
             thresh = thresholds[meta_key]

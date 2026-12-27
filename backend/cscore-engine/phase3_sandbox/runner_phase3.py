@@ -1074,6 +1074,9 @@ def run_runner_phase3(
             mem_limit_mi=mem_lim_mi,
             cpu_request_m=cpu_req_m,
             mem_request_mi=mem_req_mi,
+            min_distinct_timestamps=1,
+            observation_timeout_s=5.0,
+            poll_interval_s=2.0,
         )
         evidence["telemetry"]["cpu_spike_pct"] = cpu_pct
         evidence["telemetry"]["mem_spike_pct"] = mem_pct

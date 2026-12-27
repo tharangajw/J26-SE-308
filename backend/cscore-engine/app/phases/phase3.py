@@ -114,48 +114,6 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
     return extracted
 
 
-def _compute_trace_depths(spans: list[dict]) -> tuple[dict[str, int], int, bool]:
-    """Compute depth per span without mutating traversal state across branches.
-
-    Returns (depths_by_span_id, missing_parent_count, cycle_detected).
-    """
-    by_id = {s.get("spanId"): s for s in spans if s.get("spanId")}
-    depths: dict[str, int] = {}
-    missing_parent_count = 0
-    cycle_detected = False
-
-    for sp in spans:
-        pid = sp.get("parentSpanId") or ""
-        if pid and pid not in by_id:
-            missing_parent_count += 1
-
-    def depth_of(span_id: str, visiting: frozenset[str]) -> int:
-        nonlocal cycle_detected
-        if span_id in depths:
-            return depths[span_id]
-        span = by_id.get(span_id)
-        if not span:
-            return 1
-        if isinstance(span.get("depth"), (int, float)) and span["depth"] > 0:
-            depths[span_id] = int(span["depth"])
-            return depths[span_id]
-        parent_id = span.get("parentSpanId") or ""
-        if not parent_id or parent_id not in by_id:
-            depths[span_id] = 1
-            return 1
-        if parent_id in visiting:
-            cycle_detected = True
-            depths[span_id] = 1
-            return 1
-        d = 1 + depth_of(parent_id, visiting | {span_id})
-        depths[span_id] = d
-        return d
-
-    for sid in by_id:
-        depth_of(sid, frozenset())
-    return depths, missing_parent_count, cycle_detected
-
-
 _HEALTH_PATH_RE = re.compile(
     r"(?:^|\s|/)(?:actuator/health(?:/\S*)?|healthz?|readyz?|livez?)(?:\?|\s|$)",
     re.IGNORECASE,

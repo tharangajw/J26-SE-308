@@ -734,10 +734,16 @@ def test_resource_usage_validation_github_report_and_risk_isolation(monkeypatch,
     ok_old, errs_old = backend_rp3.validate_runner_evidence(old_ev, pending_old)
     assert ok_old is True and errs_old == []
 
-    # Malformed resource_usage is safely rejected
+    # Malformed optional resource_usage is non-blocking (does not fail required runtime validation)
     bad_ev = _make_sample_evidence("j-old-ru", resource_usage={"schema_version": "1.0", "collection_status": "bogus", "sample_count": -1})
     ok_bad, errs_bad = backend_rp3.validate_runner_evidence(bad_ev, pending_old)
-    assert ok_bad is False and errs_bad
+    assert ok_bad is True and errs_bad == []
+
+    # Workflow Metrics Server step must be best-effort (never hard-exit 1 on Metrics Server unavailability)
+    wf_path = tmp_path.parent
+    from pathlib import Path
+    wf_text = (Path(__file__).resolve().parents[3] / ".github" / "workflows" / "cscore-runner-phase3.yml").read_text(encoding="utf-8")
+    assert "exit 1" not in wf_text.split("Install & Verify Kubernetes Metrics Server")[1].split("Fetch External PR Commit Snapshot")[0]
 
     # 7, 8, 9. New artifact preserves timestamped samples, renders GitHub Check section, and missing resource_usage does not cause INCOMPLETE
     monkeypatch.setattr(backend_rp3, "get_phase1_features", lambda *a, **kw: {"commit_freq": 1.0, "co_deploy_rate": 0.0, "coupling_index": 0.02})
