@@ -271,7 +271,7 @@ def test_telemetry_isolation_and_otlp_collector_compatibility():
     res_local = ingest_telemetry(
         TelemetryIngestRequest(
             service_name="billing-service",
-            spans=[{"traceId": "t1", "spanId": "s1", "service": "billing-service", "kind": "SERVER", "status": "OK"}],
+            spans=[{"traceId": "t1", "spanId": "s1", "service": "billing-service", "kind": "SERVER", "type": "SYNC_HTTP", "status": "OK"}],
             prometheus={"cpu_spike_pct": 10.0, "mem_spike_pct": 20.0, "error_rate_pct": 0.0, "pod_restarts": 0},
         ),
         x_cscore_api_key=None,

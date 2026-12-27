@@ -451,6 +451,10 @@ def build_report(service, result, p1, p2):
     if err_complete is None:
         err_complete = err_rate is not None
     err_complete_str = "Complete" if err_complete else "Incomplete"
+    depth_val = f.get("max_call_depth")
+    depth_str = f"{int(depth_val)} hops" if depth_val is not None else "Unavailable (Incomplete)"
+    sync_val = f.get("sync_call_count")
+    sync_str = str(int(sync_val)) if sync_val is not None else "Unavailable (Incomplete)"
     score_str = f"**{result['cscore']}**" if result.get("cscore") is not None else "**N/A (Incomplete)**"
     lines = [
         f"## C-Score Report: `{service}`",
@@ -465,8 +469,8 @@ def build_report(service, result, p1, p2):
         f"| Co-Deploy Rate | {f.get('co_deploy_rate', 0.0)} |",
         f"| Downstream Services | {', '.join(p2['downstream_services']) or 'none'} |",
         f"| Phase 3 Evidence Source | `{p3_source}` ({p3_status}) |",
-        f"| Max Call Depth (Phase 3) | {int(f.get('max_call_depth', 0))} hops |",
-        f"| Sync Call Count (Phase 3) | {int(f.get('sync_call_count', 0))} |",
+        f"| Max Call Depth (Phase 3) | {depth_str} |",
+        f"| Sync Call Count (Phase 3) | {sync_str} |",
         f"| Error Rate % (Phase 3) | {err_rate_str} |",
         f"| Error Rate Source | {err_src_display} |",
         f"| Error Rate Evidence | {err_complete_str} |",

@@ -31,6 +31,7 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
                 svc_name = attr.get("value", {}).get("stringValue") or svc_name
 
         for scope_span in res_span.get("scopeSpans", []):
+            scope_name = str((scope_span.get("scope") or {}).get("name") or "")
             for sp in scope_span.get("spans", []):
                 attrs = {}
                 for a in sp.get("attributes", []):
@@ -64,7 +65,34 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
                 is_client_error = (http_status is not None and 400 <= http_status < 500)
                 is_server_error = (http_status is not None and http_status >= 500) or (explicit_error and not is_client_error)
 
+                op_name = str(sp.get("name") or "unknown")
                 http_method = attrs.get("http.request.method") or attrs.get("http.method")
+                has_http_semconv = bool(
+                    http_method
+                    or http_status is not None
+                    or any(k in attrs for k in ("url.full", "http.url", "url.path", "http.target", "http.route"))
+                    or (is_server and re.match(r"^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b", op_name))
+                )
+                has_rpc_semconv = bool(attrs.get("rpc.system") or attrs.get("rpc.service") or attrs.get("rpc.method"))
+                has_db_attrs = bool(
+                    attrs.get("db.system")
+                    or attrs.get("db.statement")
+                    or attrs.get("db.query.text")
+                    or attrs.get("db.name")
+                    or attrs.get("db.operation")
+                )
+                has_messaging_attrs = any(str(k).startswith("messaging.") for k in attrs)
+                if has_db_attrs:
+                    span_type = "DB"
+                elif has_messaging_attrs:
+                    span_type = "MESSAGING"
+                elif has_http_semconv:
+                    span_type = "SYNC_HTTP"
+                elif has_rpc_semconv:
+                    span_type = "RPC"
+                else:
+                    span_type = "INTERNAL"
+
                 start_ns = int(sp.get("startTimeUnixNano", 0) or 0)
                 end_ns = int(sp.get("endTimeUnixNano", 0) or 0)
                 duration_ms = round((end_ns - start_ns) / 1_000_000, 2) if end_ns > start_ns else 0.0
@@ -74,12 +102,13 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
                     "spanId": sp.get("spanId", ""),
                     "parentSpanId": sp.get("parentSpanId", ""),
                     "service": attrs.get("peer.service") or svc_name,
-                    "operation": sp.get("name", "unknown"),
+                    "operation": op_name,
                     "durationMs": duration_ms,
                     "kind": "CLIENT" if is_client else ("SERVER" if is_server else "INTERNAL"),
-                    "type": "SYNC_HTTP" if (is_client or http_method is not None) else "INTERNAL",
+                    "type": span_type,
                     "status": "ERROR" if is_server_error else ("CLIENT_ERROR" if is_client_error else "OK"),
                     "httpStatusCode": http_status,
+                    "scopeName": scope_name,
                     "attributes": attrs,
                 })
     return extracted
@@ -162,23 +191,115 @@ def _is_health_check_span(sp: dict) -> bool:
     return bool(_HEALTH_PATH_RE.search(_span_text(sp)))
 
 
+_DB_SCOPE_RE = re.compile(r"(?:jdbc|hikari|hibernate|jpa|sql|mongo|redis|database|h2)", re.IGNORECASE)
+_EXPORTER_SCOPE_RE = re.compile(r"(?:exporter|batchspanprocessor|zipkin|otlp)", re.IGNORECASE)
+_MESSAGING_SCOPE_RE = re.compile(r"(?:kafka|rabbitmq|amqp|jms|sqs|sns|pubsub|nats|pulsar)", re.IGNORECASE)
+_HTTP_VERB_PATH_RE = re.compile(r"^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/\S*", re.IGNORECASE)
+
+
+def _is_messaging_span(sp: dict) -> bool:
+    attrs = sp.get("attributes") if isinstance(sp.get("attributes"), dict) else {}
+    scope_name = str(sp.get("scopeName") or "")
+    if str(sp.get("type") or "").upper() == "MESSAGING":
+        return True
+    if any(str(k).startswith("messaging.") for k in attrs):
+        return True
+    if _MESSAGING_SCOPE_RE.search(scope_name):
+        return True
+    return False
+
+
 def _is_startup_or_db_init_span(sp: dict) -> bool:
     attrs = sp.get("attributes") if isinstance(sp.get("attributes"), dict) else {}
     op = str(sp.get("operation") or "")
-    if _DB_INIT_OP_RE.search(op) or _DB_INIT_OP_RE.search(str(attrs.get("db.statement") or "")):
+    scope_name = str(sp.get("scopeName") or "")
+    if str(sp.get("type") or "").upper() == "DB":
         return True
-    kind = str(sp.get("kind") or "").upper()
-    if attrs.get("db.system") and not sp.get("parentSpanId") and kind not in ("SERVER", "SPAN_KIND_SERVER"):
+    if any(k in attrs for k in ("db.system", "db.statement", "db.query.text", "db.name", "db.operation")):
+        return True
+    if _DB_SCOPE_RE.search(scope_name):
+        return True
+    if _DB_INIT_OP_RE.search(op) or _DB_INIT_OP_RE.search(str(attrs.get("db.statement") or "")):
         return True
     return False
 
 
 def _is_exporter_span(sp: dict) -> bool:
+    scope_name = str(sp.get("scopeName") or "")
+    if _EXPORTER_SCOPE_RE.search(scope_name):
+        return True
     return bool(_EXPORTER_RE.search(_span_text(sp)))
 
 
+def _is_http_or_rpc_comm_span(sp: dict) -> bool:
+    """Return True only when span is a confidently identified HTTP or RPC communication span (not DB/exporter/messaging/internal)."""
+    if _is_startup_or_db_init_span(sp) or _is_exporter_span(sp) or _is_messaging_span(sp):
+        return False
+    kind = str(sp.get("kind") or "").upper()
+    span_type = str(sp.get("type") or "").upper()
+    attrs = sp.get("attributes") if isinstance(sp.get("attributes"), dict) else {}
+    op = str(sp.get("operation") or sp.get("name") or "")
+
+    has_http_attrs = any(
+        k in attrs
+        for k in ("http.request.method", "http.method", "http.response.status_code", "http.status_code", "url.full", "http.url", "url.path", "http.target", "http.route")
+    )
+    has_rpc_attrs = bool(attrs.get("rpc.system") or attrs.get("rpc.service") or attrs.get("rpc.method"))
+
+    if kind in ("INTERNAL", "SPAN_KIND_INTERNAL", "PRODUCER", "SPAN_KIND_PRODUCER", "CONSUMER", "SPAN_KIND_CONSUMER"):
+        return False
+    if span_type in ("SYNC_HTTP", "HTTP", "RPC", "GRPC"):
+        return True
+    if has_http_attrs or has_rpc_attrs:
+        return True
+    if (not kind or kind in ("SERVER", "SPAN_KIND_SERVER")) and _HTTP_VERB_PATH_RE.match(op):
+        return True
+    return False
+
+
+def _compute_comm_depths(spans: list[dict], eligible_ids: set[str]) -> tuple[dict[str, int], int, bool]:
+    """Compute HTTP/RPC communication call depth across eligible spans only.
+
+    Walks past non-eligible intermediate spans (e.g. INTERNAL servlet wrappers) to the nearest
+    eligible ancestor so internal nesting never inflates max_call_depth.
+    """
+    by_id = {s.get("spanId"): s for s in spans if s.get("spanId")}
+    depths: dict[str, int] = {}
+    missing_parent_count = 0
+    cycle_detected = False
+
+    for sp in spans:
+        pid = sp.get("parentSpanId") or ""
+        if pid and pid not in by_id:
+            missing_parent_count += 1
+
+    def depth_of(span_id: str, visiting: frozenset[str]) -> int:
+        nonlocal cycle_detected
+        if span_id in depths:
+            return depths[span_id]
+        span = by_id.get(span_id)
+        if not span:
+            return 0
+        if isinstance(span.get("depth"), (int, float)) and span["depth"] > 0 and span_id in eligible_ids:
+            depths[span_id] = int(span["depth"])
+            return depths[span_id]
+        parent_id = span.get("parentSpanId") or ""
+        if parent_id in visiting:
+            cycle_detected = True
+            return 1 if span_id in eligible_ids else 0
+        parent_depth = depth_of(parent_id, visiting | {span_id}) if (parent_id and parent_id in by_id) else 0
+        d = parent_depth + (1 if span_id in eligible_ids else 0)
+        if span_id in eligible_ids:
+            depths[span_id] = max(d, 1)
+        return d
+
+    for sid in eligible_ids:
+        depth_of(sid, frozenset())
+    return depths, missing_parent_count, cycle_detected
+
+
 def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
-    """Deduplicate and aggregate OTel spans into depth, outbound client calls, and inbound request error rate."""
+    """Deduplicate and aggregate OTel spans into HTTP/RPC depth, outbound calls, and inbound request error rate."""
     if not spans:
         return {
             "max_call_depth": None,
@@ -192,6 +313,11 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
             "cycle_detected": False,
             "outbound_error_count": 0,
             "excluded_error_spans": [],
+            "eligible_http_rpc_client_spans": 0,
+            "excluded_db_client_spans": 0,
+            "excluded_exporter_client_spans": 0,
+            "excluded_non_http_rpc_client_spans": 0,
+            "excluded_internal_spans": 0,
             "metric_note": "No OpenTelemetry spans available.",
         }
 
@@ -209,32 +335,69 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
         seen_keys.add(key)
         unique_spans.append({**sp, "traceId": tid, "spanId": sid})
 
-    computed_depths, missing_parents, cycle_detected = _compute_trace_depths(unique_spans)
+    def _classify_span_role(sp: dict) -> tuple[bool, bool, bool]:
+        kind = str(sp.get("kind") or "").upper()
+        op = str(sp.get("operation") or sp.get("name") or "")
+        span_type = str(sp.get("type") or "").upper()
+        parent_id = sp.get("parentSpanId") or ""
+        is_server = kind in ("SERVER", "SPAN_KIND_SERVER") or (
+            not kind and bool(_HTTP_VERB_PATH_RE.match(op))
+        )
+        is_client = kind in ("CLIENT", "SPAN_KIND_CLIENT", "PRODUCER", "SPAN_KIND_PRODUCER")
+        is_outbound_kind = is_client or (
+            not is_server and bool(parent_id) and span_type in ("SYNC_HTTP", "HTTP", "RPC", "GRPC")
+        )
+        return is_server, is_client, is_outbound_kind
+
+    eligible_comm_ids: set[str] = set()
+    for sp in unique_spans:
+        is_server, _, is_outbound_kind = _classify_span_role(sp)
+        if (is_server or is_outbound_kind) and _is_http_or_rpc_comm_span(sp):
+            eligible_comm_ids.add(sp["spanId"])
+
+    computed_depths, missing_parents, cycle_detected = _compute_comm_depths(unique_spans, eligible_comm_ids)
     traces_outbound_counts: dict[str, int] = defaultdict(int)
     app_traces_seen: set[str] = set()
     failed_app_traces: set[str] = set()
     excluded_error_spans: list[dict[str, Any]] = []
     outbound_error_count = 0
-    max_depth = 1
+    eligible_http_rpc_client_spans = 0
+    excluded_db_client_spans = 0
+    excluded_exporter_client_spans = 0
+    excluded_non_http_rpc_client_spans = 0
+    excluded_internal_spans = 0
+    max_depth: Optional[int] = None
     error_spans = 0
     normalized_spans: list[dict] = []
 
     for sp in unique_spans:
         trace_id = sp["traceId"]
         span_id = sp["spanId"]
-        depth = int(sp.get("depth") or computed_depths.get(span_id, 1))
-        max_depth = max(max_depth, depth)
-
         span_type = str(sp.get("type") or "").upper()
         kind = str(sp.get("kind") or "").upper()
-        parent_id = sp.get("parentSpanId") or ""
+        is_server, is_client, is_outbound_kind = _classify_span_role(sp)
+        is_health = _is_health_check_span(sp)
+        is_startup_db = _is_startup_or_db_init_span(sp)
+        is_exporter = _is_exporter_span(sp)
+        is_comm = span_id in eligible_comm_ids
 
-        # Distinguish outbound client calls from inbound server/root spans
-        is_server = kind in ("SERVER", "SPAN_KIND_SERVER")
-        is_client = kind in ("CLIENT", "SPAN_KIND_CLIENT", "PRODUCER", "SPAN_KIND_PRODUCER")
-        is_outbound = is_client or (not is_server and bool(parent_id) and span_type in ("SYNC_HTTP", "HTTP", "GRPC"))
-        if is_outbound:
+        is_eligible_outbound = is_comm and is_outbound_kind
+        if is_eligible_outbound:
             traces_outbound_counts[trace_id] += 1
+            eligible_http_rpc_client_spans += 1
+        elif is_client:
+            if is_startup_db:
+                excluded_db_client_spans += 1
+            elif is_exporter:
+                excluded_exporter_client_spans += 1
+            else:
+                excluded_non_http_rpc_client_spans += 1
+        elif not is_comm and not is_server:
+            excluded_internal_spans += 1
+
+        depth = int(sp.get("depth") or computed_depths.get(span_id, 1)) if is_comm else 0
+        if is_comm:
+            max_depth = depth if max_depth is None else max(max_depth, depth)
 
         raw_status = str(sp.get("status") or "OK").upper()
         http_code = sp.get("httpStatusCode")
@@ -253,9 +416,6 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
         else:
             status = "OK"
 
-        is_health = _is_health_check_span(sp)
-        is_startup_db = _is_startup_or_db_init_span(sp)
-        is_exporter = _is_exporter_span(sp)
         is_inbound_app_request = is_server and not is_health and not is_startup_db and not is_exporter
 
         if is_inbound_app_request:
@@ -263,7 +423,7 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
             if status == "ERROR":
                 failed_app_traces.add(trace_id)
         elif status == "ERROR":
-            if is_outbound or is_client:
+            if is_client:
                 outbound_error_count += 1
                 category = "outbound_client"
             elif is_exporter:
@@ -282,6 +442,13 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
                 "category": category,
             })
 
+        norm_type = (
+            "DB" if is_startup_db else (
+                "RPC" if span_type in ("RPC", "GRPC") else (
+                    "SYNC_HTTP" if is_eligible_outbound else ("INTERNAL" if not is_comm else (span_type or "INTERNAL"))
+                )
+            )
+        )
         normalized_spans.append({
             "spanId": span_id,
             "traceId": trace_id,
@@ -289,13 +456,18 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
             "operation": sp.get("operation", "request"),
             "durationMs": float(sp.get("durationMs", 0.0) or 0.0),
             "depth": depth,
-            "kind": kind or ("CLIENT" if is_outbound else "INTERNAL"),
-            "type": "SYNC_HTTP" if is_outbound else (span_type or "INTERNAL"),
+            "kind": kind or ("CLIENT" if is_eligible_outbound else "INTERNAL"),
+            "type": norm_type,
             "status": status,
             "httpStatusCode": http_code,
         })
 
-    max_outbound_calls = max(traces_outbound_counts.values()) if traces_outbound_counts else 0
+    if eligible_comm_ids:
+        max_outbound_calls: Optional[int] = max(traces_outbound_counts.values()) if traces_outbound_counts else 0
+    else:
+        max_outbound_calls = None
+        max_depth = None
+
     total_app_traces = len(app_traces_seen)
     request_error_rate = round((len(failed_app_traces) / total_app_traces) * 100.0, 2) if total_app_traces > 0 else None
     span_error_rate = round((error_spans / len(unique_spans)) * 100.0, 2)
@@ -306,15 +478,20 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
         "trace_error_rate_pct": request_error_rate,
         "span_error_rate_pct": span_error_rate,
         "normalized_spans": normalized_spans[:50],
-        "trace_complete": missing_parents == 0 and not cycle_detected,
+        "trace_complete": missing_parents == 0 and not cycle_detected and bool(eligible_comm_ids),
         "duplicate_spans_removed": duplicate_count,
         "missing_parent_spans": missing_parents,
         "cycle_detected": cycle_detected,
         "outbound_error_count": outbound_error_count,
         "excluded_error_spans": excluded_error_spans[:25],
+        "eligible_http_rpc_client_spans": eligible_http_rpc_client_spans,
+        "excluded_db_client_spans": excluded_db_client_spans,
+        "excluded_exporter_client_spans": excluded_exporter_client_spans,
+        "excluded_non_http_rpc_client_spans": excluded_non_http_rpc_client_spans,
+        "excluded_internal_spans": excluded_internal_spans,
         "metric_note": (
-            "sync_call_count reflects max outbound client spans per trace; "
-            "trace_error_rate_pct counts inbound SERVER application spans only (excluding CLIENT, startup/DB, health-check, and exporter spans)."
+            "sync_call_count counts eligible outbound HTTP/RPC CLIENT spans per trace; "
+            "max_call_depth measures HTTP/RPC SERVER/CLIENT nesting (excluding JDBC, exporter, and INTERNAL spans)."
         ),
     }
 
@@ -457,8 +634,8 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
         missing_features.append("pod_restarts")
 
     features = {
-        "max_call_depth": max_call_depth if max_call_depth is not None else 0,
-        "sync_call_count": sync_call_count if sync_call_count is not None else 0,
+        "max_call_depth": max_call_depth,
+        "sync_call_count": sync_call_count,
         "cpu_spike_pct": prom_agg["cpu_spike_pct"] if prom_agg["cpu_spike_pct"] is not None else 0.0,
         "mem_spike_pct": prom_agg["mem_spike_pct"] if prom_agg["mem_spike_pct"] is not None else 0.0,
         "error_rate_pct": error_rate_pct,
@@ -493,6 +670,11 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
             "request_error_rate_pct": trace_agg["trace_error_rate_pct"],
             "outbound_error_count": trace_agg.get("outbound_error_count", 0),
             "excluded_error_spans": trace_agg.get("excluded_error_spans", []),
+            "eligible_http_rpc_client_spans": trace_agg.get("eligible_http_rpc_client_spans", 0),
+            "excluded_db_client_spans": trace_agg.get("excluded_db_client_spans", 0),
+            "excluded_exporter_client_spans": trace_agg.get("excluded_exporter_client_spans", 0),
+            "excluded_non_http_rpc_client_spans": trace_agg.get("excluded_non_http_rpc_client_spans", 0),
+            "excluded_internal_spans": trace_agg.get("excluded_internal_spans", 0),
             "metric_note": trace_agg["metric_note"],
         },
         "prometheus_metrics": prom_agg,

@@ -96,9 +96,9 @@ def _build_developer_warning(service: str, cscore: float, features: dict, blast_
         reasons.append(f"Pod Restarts={int(features['pod_restarts'])}")
     if (features.get("error_rate_pct") or 0.0) > 2.0:
         reasons.append(f"Error Rate={features['error_rate_pct']}%")
-    if features.get("max_call_depth", 0) > 3:
+    if (features.get("max_call_depth") or 0) > 3:
         reasons.append(f"Max Call Depth={int(features['max_call_depth'])} hops")
-    if features.get("sync_call_count", 0) > 4:
+    if (features.get("sync_call_count") or 0) > 4:
         reasons.append(f"Sync Calls={int(features['sync_call_count'])} (N+1 risk)")
     detail = ", ".join(reasons) if reasons else "Combined 10-feature architectural & runtime risk"
     return (
