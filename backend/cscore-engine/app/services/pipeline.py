@@ -29,7 +29,7 @@ from app.github.checks import (
 from app.services.live_logs import add_log, finish_webhook_session, set_result
 from app.phases.discovery import discover_services
 from app.phases.phase1 import collect_repo_history, get_phase1_features, get_pr_services
-from app.phases.phase2 import get_phase2_features
+from app.phases.phase2 import evaluate_source_contract_guardrail, get_phase2_features
 from app.phases.phase3 import run_ephemeral_pr_sandbox
 from app.ml.scorer import predict_cscore
 
@@ -118,6 +118,7 @@ def analyze_service(
     history_context=None,
     discovery=None,
     batch_id=None,
+    base_sha=None,
 ):
     p1 = get_phase1_features(
         installation_id,
@@ -140,7 +141,7 @@ def analyze_service(
     )
 
     try:
-        p2 = get_phase2_features(installation_id, full_name, service, repo["id"], base_branch, head_sha)
+        p2 = get_phase2_features(installation_id, full_name, service, repo["id"], base_branch, head_sha, base_sha=base_sha)
     except Exception as exc:
         # Phase 2 failure must NOT silently bypass Phase 3 execution
         p2 = {
@@ -194,7 +195,10 @@ def analyze_service(
     for key in PHASE3_KEYS:
         features[key] = p3.get(key, 0)
 
-    if p2["blast_radius"] > 0:
+    if p2.get("spec_status") in ("source_inferred", "source_inferred_partial"):
+        # Never feed source-derived api_changes/blast_radius into production ML scorer/scaler
+        result = evaluate_source_contract_guardrail(p2, p1, features)
+    elif p2["blast_radius"] > 0:
         # Phase 2 Hard Guardrail triggers regardless of Phase 3, while preserving Phase 3 evidence
         result = predict_cscore(features)
     elif phase3_status == "execution_failed":
@@ -224,12 +228,20 @@ def analyze_service(
     else:
         result = predict_cscore(features)
 
-    # Fail closed on incomplete/invalid Phase 2 contract evidence: never emit LOW_RISK
+    # Fail closed on incomplete/invalid/unverified Phase 2 contract evidence: never emit LOW_RISK
     if result["decision"] == "LOW_RISK" and (
         p2.get("spec_deleted")
-        or p2.get("spec_status") in ("invalid", "fetch_error", "comparison_error")
+        or p2.get("spec_status") in (
+            "missing",
+            "source_inferred",
+            "source_inferred_partial",
+            "invalid",
+            "fetch_error",
+            "comparison_error",
+        )
     ):
         result["cscore"] = None
+        result["ml_cscore"] = None
         result["decision"] = "INCOMPLETE"
         result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
 
@@ -259,6 +271,7 @@ def analyze_service(
             head_sha=head_sha,
             service_name=service,
             base_branch=base_branch,
+            base_sha=base_sha,
             batch_id=batch_id,
             central_repo=CENTRAL_WORKFLOW_REPO,
             workflow_file=CENTRAL_WORKFLOW_FILE,
@@ -379,7 +392,7 @@ def _safe_complete_check(
     return False, last_err
 
 
-def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
+def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str, base_sha: Optional[str] = None):
     full_name, inst = repo["full_name"], repo["installation_id"]
     pipeline_msg = f"[pipeline] {full_name} PR=#{pr_number} sha={head_sha[:7]} base={base_branch}"
     print(pipeline_msg)
@@ -427,7 +440,7 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str):
         for service in services:
             result, p1, p2 = analyze_service(
                 repo, full_name, inst, pr_number, service, base_branch, head_sha,
-                history_context=history_context, discovery=discovery, batch_id=batch_id,
+                history_context=history_context, discovery=discovery, batch_id=batch_id, base_sha=base_sha,
             )
             if not result.get("runner_dispatched"):
                 db.save_run(repo["id"], pr_number, head_sha, service, result)

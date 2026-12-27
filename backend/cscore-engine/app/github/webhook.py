@@ -69,8 +69,9 @@ async def github_webhook(
 
         # Run pipeline synchronously in one ordered background task so Phase 2
         # dependency discovery completes before downstream consumers are queried.
+        base_sha = (pr.get("base") or {}).get("sha")
         background_tasks.add_task(
-            run_pipeline, repo, pr["number"], pr["head"]["sha"], pr["base"]["ref"]
+            run_pipeline, repo, pr["number"], pr["head"]["sha"], pr["base"]["ref"], base_sha=base_sha
         )
 
     elif x_github_event == "workflow_run" and payload.get("action") == "completed":

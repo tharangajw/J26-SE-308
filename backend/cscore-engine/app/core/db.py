@@ -142,6 +142,7 @@ def init_db():
     for col_name, col_def in (
         ("batch_id", "TEXT"),
         ("base_branch", "TEXT DEFAULT 'main'"),
+        ("base_sha", "TEXT"),
         ("result_json", "TEXT"),
     ):
         if col_name not in rj_cols:
@@ -418,6 +419,7 @@ def create_runner_job(
     head_sha: str,
     service_name: str,
     base_branch: str = "main",
+    base_sha: str | None = None,
     batch_id: str | None = None,
     check_id: int | None = None,
     central_repo: str = "",
@@ -428,11 +430,11 @@ def create_runner_job(
         conn.execute(
             """INSERT INTO phase3_runner_jobs
                (job_id, batch_id, repo_id, repo_full_name, installation_id, pr_number, head_sha,
-                base_branch, service_name, check_id, central_repo, workflow_file, status)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                base_branch, base_sha, service_name, check_id, central_repo, workflow_file, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 job_id, batch_id, repo_id, repo_full_name, installation_id, pr_number,
-                head_sha, base_branch or "main", service_name, check_id, central_repo, workflow_file, status,
+                head_sha, base_branch or "main", base_sha, service_name, check_id, central_repo, workflow_file, status,
             ),
         )
         row = conn.execute("SELECT * FROM phase3_runner_jobs WHERE job_id=?", (job_id,)).fetchone()

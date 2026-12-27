@@ -16,6 +16,7 @@ from app.core.config import (
     CENTRAL_WORKFLOW_REPO,
     RUNNER_JOB_TIMEOUT_SECONDS,
     THRESHOLD,
+    compute_advisory_coupling_index,
 )
 from app.github.checks import (
     PROGRESS_STAGE_ORDER,
@@ -32,7 +33,7 @@ from app.github.checks import (
 from app.github.client import API, get_installation_token
 from app.ml.scorer import predict_cscore
 from app.phases.phase1 import get_phase1_features
-from app.phases.phase2 import get_phase2_features
+from app.phases.phase2 import evaluate_source_contract_guardrail, get_phase2_features
 from app.phases.phase3 import map_telemetry_to_phase3_features
 from app.services.live_logs import add_log
 
@@ -477,6 +478,7 @@ def complete_runner_phase3_job(
     p3_feats = mapped["features"]
     evidence_complete = bool(mapped["evidence_complete"])
     base_branch = job.get("base_branch") or "main"
+    base_sha = job.get("base_sha")
 
     p1 = (
         get_phase1_features(job["installation_id"], job["repo_full_name"], job["service_name"], base_branch=base_branch, repo_id=job["repo_id"])
@@ -485,7 +487,7 @@ def complete_runner_phase3_job(
     )
     try:
         p2 = (
-            get_phase2_features(job["installation_id"], job["repo_full_name"], job["service_name"], job["repo_id"], base_branch, job["head_sha"])
+            get_phase2_features(job["installation_id"], job["repo_full_name"], job["service_name"], job["repo_id"], base_branch, job["head_sha"], base_sha=base_sha)
             if job.get("installation_id")
             else {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "breaking_messages": [], "downstream_services": []}
         )
@@ -500,7 +502,10 @@ def complete_runner_phase3_job(
         **p3_feats,
     }
 
-    if p2.get("blast_radius", 0) > 0:
+    if p2.get("spec_status") in ("source_inferred", "source_inferred_partial"):
+        # Never feed source-derived api_changes/blast_radius into production ML scorer/scaler
+        result = evaluate_source_contract_guardrail(p2, p1, full_features)
+    elif p2.get("blast_radius", 0) > 0:
         result = predict_cscore(full_features)
     elif not evidence_complete:
         result = {
@@ -515,6 +520,23 @@ def complete_runner_phase3_job(
         }
     else:
         result = predict_cscore(full_features)
+
+    # Fail closed on incomplete/invalid/unverified Phase 2 contract evidence: never emit LOW_RISK
+    if result["decision"] == "LOW_RISK" and (
+        p2.get("spec_deleted")
+        or p2.get("spec_status") in (
+            "missing",
+            "source_inferred",
+            "source_inferred_partial",
+            "invalid",
+            "fetch_error",
+            "comparison_error",
+        )
+    ):
+        result["cscore"] = None
+        result["ml_cscore"] = None
+        result["decision"] = "INCOMPLETE"
+        result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
 
     result["blast_radius"] = p2.get("blast_radius", 0)
     result["build_status"] = evidence.get("build_status", "unknown")
@@ -571,6 +593,10 @@ def complete_runner_phase3_job(
             "blast_radius": p2.get("blast_radius", 0),
             "downstream_services": p2.get("downstream_services", []),
             "breaking_messages": p2.get("breaking_messages", []),
+            "spec_status": p2.get("spec_status"),
+            "confirmed_consumer_count": p2.get("confirmed_consumer_count", 0),
+            "api_evidence_metadata": p2.get("api_evidence_metadata"),
+            "limitations": p2.get("limitations", []),
         },
         "blast_radius": p2.get("blast_radius", 0),
         "build_status": evidence.get("build_status", "unknown"),

@@ -378,6 +378,8 @@ def classify_check_outcome(result: dict) -> tuple[str, str]:
     if dec == "HIGH_RISK":
         if "phase3_execution_failed" in overrides:
             return "failure", "High Risk - Phase 3 Execution Failed"
+        if "phase2_source_contract_break_guardrail" in overrides:
+            return "failure", "High Risk - Source Contract Break Guardrail"
         return "failure", f"High Risk - C-Score {result.get('cscore')}"
 
     if dec == "LOW_RISK":
@@ -457,6 +459,7 @@ def build_report(service, result, p1, p2):
         "| Metric | Value |",
         "|---|---|",
         f"| Blast Radius | **{p2['blast_radius']}** ({p2['api_changes']} breaking changes x {p2['downstream_count']} consumers) |",
+        f"| API Contract Evidence | `{p2.get('spec_status') or 'unspecified'}` |",
         f"| Coupling Index | {coupling_status} |",
         f"| Commit Frequency (30d) | {f.get('commit_freq', 0.0)} |",
         f"| Co-Deploy Rate | {f.get('co_deploy_rate', 0.0)} |",
@@ -495,6 +498,16 @@ def build_report(service, result, p1, p2):
         lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
     if (p2 or {}).get("breaking_messages"):
         lines += ["", "**Breaking API changes:**"] + [f"- {m}" for m in p2["breaking_messages"]]
+    api_meta = (p2 or {}).get("api_evidence_metadata")
+    if isinstance(api_meta, dict) and api_meta.get("source_type") == "spring_boot_static_annotations":
+        lines += [
+            "",
+            f"**Phase 2 Source Inventory:** `spring_boot_static_annotations` "
+            f"(controllers={api_meta.get('controllers_examined', 0)}, routes={api_meta.get('routes_discovered', 0)}, "
+            f"breaking={api_meta.get('breaking_changes_detected', 0)}, unsupported={len(api_meta.get('unsupported_patterns') or [])})",
+        ]
+    if (p2 or {}).get("limitations"):
+        lines += ["", "**Phase 2 Limitations:**"] + [f"- {lim}" for lim in p2["limitations"][:5]]
     lines += _format_resource_analysis(result.get("resource_usage"))
     return "\n".join(lines)
 
