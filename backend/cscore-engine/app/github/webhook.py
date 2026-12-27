@@ -14,8 +14,8 @@ router = APIRouter()
 
 
 def verify_signature(body: bytes, signature: str) -> bool:
-    """GitHub signs every webhook with our secret (HMAC SHA-256)."""
-    if not signature:
+    """GitHub signs every webhook with our secret (HMAC SHA-256). Fail closed if secret is unset."""
+    if not GITHUB_WEBHOOK_SECRET or not signature:
         return False
     expected = "sha256=" + hmac.new(GITHUB_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
@@ -32,7 +32,10 @@ async def github_webhook(
     if not verify_signature(body, x_hub_signature_256):
         raise HTTPException(status_code=401, detail="Invalid signature")
 
-    payload = json.loads(body)
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
     print(f"[webhook] event={x_github_event} action={payload.get('action')}")
 
     # Client installed, updated, or uninstalled the GitHub App
@@ -64,37 +67,11 @@ async def github_webhook(
         repo = db.add_repo(full_name, payload["installation"]["id"])
         from app.services.live_logs import start_webhook_session
         start_webhook_session(pr["number"], full_name, pr["head"]["sha"], payload.get("action", "opened"))
-        
-        # Auto-discover architecture dependencies from repo in background
-        from app.phases.phase2 import auto_discover_dependencies
-        background_tasks.add_task(
-            auto_discover_dependencies, payload["installation"]["id"], full_name, repo["id"], pr["base"]["ref"]
-        )
-        
+
+        # Run pipeline synchronously in one ordered background task so Phase 2
+        # dependency discovery completes before downstream consumers are queried.
         background_tasks.add_task(
             run_pipeline, repo, pr["number"], pr["head"]["sha"], pr["base"]["ref"]
         )
-
-    # Merged Pull Request -> record deployment in deploy_events & notify Latency Drift
-    elif (
-        x_github_event == "pull_request"
-        and payload.get("action") == "closed"
-        and payload.get("pull_request", {}).get("merged") is True
-    ):
-        pr = payload["pull_request"]
-        full_name = payload["repository"]["full_name"]
-        installation_id = (payload.get("installation") or {}).get("id")
-        repo = db.add_repo(full_name, installation_id)
-        background_tasks.add_task(record_pr_merge_deployment, repo, pr, installation_id)
-
-    # Direct push to main/master/dev -> record deployment & notify Latency Drift
-    elif x_github_event == "push" and not payload.get("deleted"):
-        ref = str(payload.get("ref") or "")
-        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
-        if branch in DEPLOY_BRANCHES:
-            full_name = payload["repository"]["full_name"]
-            installation_id = (payload.get("installation") or {}).get("id")
-            repo = db.add_repo(full_name, installation_id)
-            background_tasks.add_task(record_push_deployment, repo, payload)
 
     return {"received": True}

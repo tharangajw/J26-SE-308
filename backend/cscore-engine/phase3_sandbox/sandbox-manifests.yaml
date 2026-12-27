@@ -19,12 +19,16 @@ data:
     exporters:
       prometheus:
         endpoint: "0.0.0.0:8889"
+      otlphttp/cscore:
+        endpoint: "${CSCORE_ENGINE_URL:-http://host.docker.internal:8000}"
+        traces_endpoint: "${CSCORE_ENGINE_URL:-http://host.docker.internal:8000}/v1/telemetry"
+        compression: none
     service:
       pipelines:
         traces:
           receivers: [otlp]
           processors: [batch]
-          exporters: []
+          exporters: [otlphttp/cscore]
         metrics:
           receivers: [otlp]
           processors: [batch]

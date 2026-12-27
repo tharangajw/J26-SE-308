@@ -17,14 +17,15 @@ from app.api.dashboards import router as dashboards_router
 from app.api.routes import router as basic_router
 from app.api.telemetry import router as telemetry_router
 from app.core import db
+from app.core.config import CORS_ORIGINS
 from app.github.webhook import router as webhook_router
 
 app = FastAPI(title="C-Score Engine")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Adjust for production
-    allow_credentials=True,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=("*" not in CORS_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )

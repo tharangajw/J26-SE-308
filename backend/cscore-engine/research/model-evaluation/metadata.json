@@ -1,0 +1,27 @@
+{
+    "dataset": "V2 principle-based synthetic dataset",
+    "training_rows": 8000,
+    "testing_rows": 2000,
+    "features": [
+        "commit_freq",
+        "co_deploy_rate",
+        "coupling_index",
+        "api_changes",
+        "downstream_count",
+        "blast_radius",
+        "max_call_depth",
+        "sync_call_count",
+        "error_rate_pct",
+        "pod_restarts"
+    ],
+    "target": "deployment_failure",
+    "thresholds": {
+        "Logistic Regression": 0.405,
+        "Random Forest": 0.425,
+        "XGBoost": 0.36
+    },
+    "sklearn_version": "1.6.1",
+    "xgboost_version": "3.4.1",
+    "joblib_version": "1.6.0",
+    "note": "Research artifacts only. Not production models."
+}

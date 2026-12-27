@@ -7,14 +7,15 @@
 - GET /api/phase3/dashboard: Serves live persisted canary runs & runtime telemetry
   for the Phase 3 Runtime Topology & Infrastructure Monitor.
 """
+import hmac
 import json
 from typing import Any, Optional
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core import db
-from app.core.config import THRESHOLD
+from app.core.config import RUNNER_CALLBACK_SECRET, THRESHOLD, compute_advisory_coupling_index
 from app.ml.scorer import predict_cscore
 from app.phases.phase3 import map_telemetry_to_phase3_features
 from app.services.live_logs import add_log, get_live_logs
@@ -23,11 +24,11 @@ router = APIRouter()
 
 
 class TelemetryIngestRequest(BaseModel):
-    service_name: str = Field(..., description="Target microservice under canary test")
+    service_name: Optional[str] = Field(default=None, description="Target microservice under canary test (or extracted from OTLP resourceSpans)")
     repo: Optional[str] = Field(default=None, description="Repository full_name (e.g. owner/repo)")
     repo_id: Optional[int] = Field(default=None, description="Internal repo ID")
     pr_number: Optional[int] = Field(default=None, description="Pull request number")
-    commit_sha: Optional[str] = Field(default="canary-sandbox", description="Commit SHA")
+    commit_sha: Optional[str] = Field(default=None, description="Commit SHA")
     sandbox_id: Optional[str] = Field(default="k8s-canary-ns", description="Ephemeral KinD/vcluster ID")
     spans: list[dict[str, Any]] = Field(default_factory=list, description="Flat OpenTelemetry span list")
     resourceSpans: list[dict[str, Any]] = Field(default_factory=list, description="OTLP resourceSpans")
@@ -40,25 +41,49 @@ class TelemetryIngestRequest(BaseModel):
     persist_run: bool = Field(default=True, description="Whether to record evaluation in feature_runs")
 
 
-def _resolve_repo_id(req: TelemetryIngestRequest, api_key: Optional[str]) -> int:
+def _extract_otlp_resource_identity(payload: TelemetryIngestRequest) -> tuple[Optional[str], Optional[str]]:
+    """Extract service.name and optional cscore.repo from OTLP resourceSpans attributes."""
+    svc = None
+    repo = None
+    for rs in payload.resourceSpans:
+        for attr in rs.get("resource", {}).get("attributes", []):
+            key = attr.get("key")
+            val = attr.get("value", {}).get("stringValue")
+            if key == "service.name" and val and not svc:
+                svc = val
+            elif key == "cscore.repo" and val and not repo:
+                repo = val
+    return svc, repo
+
+
+def _resolve_repo_id(req: TelemetryIngestRequest, api_key: Optional[str], otlp_repo: Optional[str] = None) -> tuple[int, bool]:
+    """Resolve repo_id safely with API-key enforcement when a repo has a configured key."""
     if api_key:
         repo = db.get_repo_by_api_key(api_key)
-        if repo:
-            return repo["id"]
+        if not repo:
+            raise HTTPException(status_code=401, detail="Invalid X-Cscore-Api-Key.")
+        if req.repo_id and req.repo_id != repo["id"]:
+            raise HTTPException(status_code=403, detail="API key does not match requested repo_id.")
+        if req.repo and req.repo != repo["full_name"]:
+            raise HTTPException(status_code=403, detail="API key does not match requested repo.")
+        return repo["id"], True
     if req.repo_id:
-        return req.repo_id
-    if req.repo:
-        repo = db.get_repo(req.repo)
+        repo = db.get_repo_by_id(req.repo_id)
+        if not repo:
+            raise HTTPException(status_code=404, detail=f"Repository id {req.repo_id} not found.")
+        if repo.get("api_key"):
+            raise HTTPException(status_code=401, detail="X-Cscore-Api-Key is required for this repository.")
+        return repo["id"], False
+    repo_name = req.repo or otlp_repo
+    if repo_name:
+        repo = db.get_repo(repo_name)
         if repo:
-            return repo["id"]
-        return db.add_repo(req.repo)["id"]
-    # Default to most recently active repo in DB or create a local default
-    conn = db.get_conn()
-    row = conn.execute("SELECT id FROM repos WHERE is_active=1 ORDER BY id DESC LIMIT 1").fetchone()
-    conn.close()
-    if row:
-        return row["id"]
-    return db.add_repo("local/canary-sandbox")["id"]
+            if repo.get("api_key"):
+                raise HTTPException(status_code=401, detail="X-Cscore-Api-Key is required for this repository.")
+            return repo["id"], False
+        return db.add_repo(repo_name)["id"], False
+    # Isolated local sandbox repo only; never attach to an arbitrary active repository
+    return db.add_repo("local/canary-sandbox")["id"], False
 
 
 def _build_developer_warning(service: str, cscore: float, features: dict, blast_radius: float) -> Optional[str]:
@@ -89,27 +114,40 @@ def ingest_telemetry(
     x_cscore_api_key: Optional[str] = Header(default=None),
 ):
     """Ingest OTel spans + Prometheus metrics, map to 10-feature vector, and evaluate C-Score gate."""
-    repo_id = _resolve_repo_id(payload, x_cscore_api_key)
+    otlp_svc, otlp_repo = _extract_otlp_resource_identity(payload)
+    service_name = payload.service_name or otlp_svc
+    if not service_name:
+        raise HTTPException(
+            status_code=422,
+            detail="service_name is required (in request body or OTLP resourceSpans service.name).",
+        )
+
+    repo_id, repo_identity_verified = _resolve_repo_id(payload, x_cscore_api_key, otlp_repo=otlp_repo)
     raw_dict = payload.model_dump()
     mapped = map_telemetry_to_phase3_features(raw_dict)
     p3_features = mapped["features"]
 
-    # Persist individual Phase 3 telemetry metrics so pipeline.py can also read them
-    for metric_name, val in p3_features.items():
-        db.add_telemetry(repo_id, payload.service_name, metric_name, float(val))
+    # Persist individual Phase 3 telemetry metrics only for valid non-unavailable measurements
+    if mapped["evidence_source"] != "unavailable":
+        for metric_name, val in p3_features.items():
+            if metric_name not in mapped["missing_features"]:
+                db.add_telemetry(repo_id, service_name, metric_name, float(val))
 
-    # Resolve Phase 1 & Phase 2 features from explicit payload, latest DB run, or defaults
+    # Resolve Phase 1 & Phase 2 features scoped by repo_id + service_name (+ pr_number if provided)
     latest_p1 = {"commit_freq": 0.0, "co_deploy_rate": 0.0}
     latest_p2 = {"api_changes": 0.0, "downstream_count": 0.0}
-    recent_runs = db.get_runs(repo_id=repo_id, limit=20)
+    recent_runs = db.get_runs(repo_id=repo_id, limit=50)
     for r in recent_runs:
-        if r["service_name"] == payload.service_name:
-            feats = json.loads(r["features"])
-            latest_p1["commit_freq"] = float(feats.get("commit_freq", 0.0) or 0.0)
-            latest_p1["co_deploy_rate"] = float(feats.get("co_deploy_rate", 0.0) or 0.0)
-            latest_p2["api_changes"] = float(feats.get("api_changes", 0.0) or 0.0)
-            latest_p2["downstream_count"] = float(feats.get("downstream_count", 0.0) or 0.0)
-            break
+        if r["service_name"] != service_name:
+            continue
+        if payload.pr_number is not None and r.get("pr_number") not in (None, payload.pr_number):
+            continue
+        feats = json.loads(r["features"])
+        latest_p1["commit_freq"] = float(feats.get("commit_freq", 0.0) or 0.0)
+        latest_p1["co_deploy_rate"] = float(feats.get("co_deploy_rate", 0.0) or 0.0)
+        latest_p2["api_changes"] = float(feats.get("api_changes", 0.0) or 0.0)
+        latest_p2["downstream_count"] = float(feats.get("downstream_count", 0.0) or 0.0)
+        break
 
     if payload.phase1:
         latest_p1.update({k: float(v) for k, v in payload.phase1.items() if k in latest_p1})
@@ -122,16 +160,31 @@ def ingest_telemetry(
         **p3_features,
     }
 
-    result = predict_cscore(full_vector)
     blast_radius = latest_p2["api_changes"] * latest_p2["downstream_count"]
-    result["blast_radius"] = blast_radius
-
-    gate_action = "ABORT" if result["cscore"] > THRESHOLD else "PROCEED"
-    warning = _build_developer_warning(payload.service_name, result["cscore"], full_vector, blast_radius)
+    if mapped["evidence_source"] == "unavailable" or mapped["evidence_complete"] is not True:
+        result = {
+            "cscore": None,
+            "threshold": THRESHOLD,
+            "decision": "INCOMPLETE",
+            "coupling_warning": False,
+            "features": full_vector,
+            "blast_radius": blast_radius,
+        }
+        gate_action = "INCOMPLETE"
+        warning = (
+            f"INCOMPLETE ASSESSMENT: {service_name} has incomplete Phase 3 evidence "
+            f"(source={mapped['evidence_source']}, missing={mapped['missing_features']}); "
+            "cannot declare LOW_RISK or PROCEED."
+        )
+    else:
+        result = predict_cscore(full_vector)
+        result["blast_radius"] = blast_radius
+        gate_action = "ABORT" if result["cscore"] > THRESHOLD else "PROCEED"
+        warning = _build_developer_warning(service_name, result["cscore"], full_vector, blast_radius)
 
     db.save_canary_run(
         repo_id=repo_id,
-        service_name=payload.service_name,
+        service_name=service_name,
         features=p3_features,
         pr_number=payload.pr_number,
         sandbox_id=payload.sandbox_id,
@@ -141,31 +194,41 @@ def ingest_telemetry(
         decision=result["decision"],
     )
 
-    if payload.persist_run:
+    if payload.persist_run and result["cscore"] is not None:
         db.save_run(
             repo_id=repo_id,
             pr_number=payload.pr_number or 0,
             commit_sha=payload.commit_sha or "canary-sandbox",
-            service_name=payload.service_name,
+            service_name=service_name,
             result=result,
         )
 
     add_log(
         "phase3",
-        f"[phase3] {payload.service_name} ({payload.sandbox_id}): "
+        f"[phase3] {service_name} ({payload.sandbox_id}) source={mapped['evidence_source']}: "
         f"depth={p3_features['max_call_depth']}, sync={p3_features['sync_call_count']}, "
         f"err={p3_features['error_rate_pct']}%, restarts={p3_features['pod_restarts']} -> "
-        f"C-Score={result['cscore']}% ({gate_action})",
-        level="error" if gate_action == "ABORT" else "success",
+        f"C-Score={result['cscore']} ({gate_action})",
+        level="error" if gate_action == "ABORT" else ("warn" if gate_action == "INCOMPLETE" else "success"),
     )
 
     return {
-        "service_name": payload.service_name,
+        "service_name": service_name,
+        "repo_id": repo_id,
+        "repo_identity_verified": repo_identity_verified,
         "sandbox_id": payload.sandbox_id,
         "cscore": result["cscore"],
+        "ml_cscore": result.get("ml_cscore"),
         "threshold": result["threshold"],
         "decision": result["decision"],
+        "ml_decision": result.get("ml_decision"),
+        "governance_overrides": result.get("governance_overrides", []),
         "gate_action": gate_action,
+        "evidence_source": mapped["evidence_source"],
+        "evidence_complete": mapped["evidence_complete"],
+        "missing_features": mapped["missing_features"],
+        "trace_metadata": mapped["trace_metadata"],
+        "prometheus_status": mapped["prometheus_metrics"].get("prometheus_status"),
         "coupling_warning": result["coupling_warning"],
         "warning": warning,
         "phase3_features": p3_features,
@@ -211,7 +274,9 @@ def get_phase3_dashboard():
         **latest_p3,
     }
     for fr in feature_runs:
-        if fr["service_name"] == latest_row["service_name"]:
+        if fr["repo_id"] == latest_row["repo_id"] and fr["service_name"] == latest_row["service_name"]:
+            if latest_row.get("pr_number") is not None and fr.get("pr_number") not in (None, latest_row.get("pr_number")):
+                continue
             fr_feats = json.loads(fr["features"] or "{}")
             full_features.update({
                 "commit_freq": float(fr_feats.get("commit_freq", 0.0) or 0.0),
@@ -223,7 +288,7 @@ def get_phase3_dashboard():
 
     c_freq = full_features["commit_freq"]
     c_deploy = full_features["co_deploy_rate"]
-    coupling_idx = round(0.5 * min(c_freq / 24.0, 1.0) + 0.5 * c_deploy, 3)
+    coupling_idx = compute_advisory_coupling_index(c_freq, c_deploy)
     blast_radius = int(full_features["api_changes"] * full_features["downstream_count"])
 
     # Aggregate latest metrics per unique service across canary_rows
@@ -326,3 +391,92 @@ def get_phase3_dashboard():
         },
         "liveLogs": get_live_logs("phase3"),
     }
+
+
+class RunnerCompletionRequest(BaseModel):
+    job_id: str
+    workflow_run_id: Optional[int] = None
+    evidence: dict[str, Any]
+    complete_github_check: bool = True
+
+
+class RunnerProgressRequest(BaseModel):
+    job_id: str
+    external_repo: str
+    pr_number: int
+    expected_sha: str
+    stage: str
+    details: Optional[str] = None
+    workflow_run_id: Optional[int] = None
+
+
+def _verify_runner_callback_auth(
+    job_id: str,
+    x_cscore_api_key: Optional[str],
+    x_cscore_runner_secret: Optional[str],
+) -> dict[str, Any]:
+    job = db.get_runner_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Runner job '{job_id}' not found.")
+    repo = db.get_repo_by_id(job["repo_id"])
+    repo_key = repo.get("api_key") if repo else None
+
+    if not RUNNER_CALLBACK_SECRET and not repo_key:
+        raise HTTPException(status_code=503, detail="Runner callback authentication is not configured (fail-closed).")
+
+    secret_ok = bool(
+        RUNNER_CALLBACK_SECRET
+        and x_cscore_runner_secret
+        and hmac.compare_digest(x_cscore_runner_secret, RUNNER_CALLBACK_SECRET)
+    )
+    api_key_ok = bool(
+        repo_key
+        and x_cscore_api_key
+        and hmac.compare_digest(x_cscore_api_key, repo_key)
+    )
+    if not (secret_ok or api_key_ok):
+        raise HTTPException(status_code=401, detail="Invalid or missing runner callback authentication.")
+    return job
+
+
+@router.post("/api/phase3/runner/progress")
+def runner_progress_endpoint(
+    payload: RunnerProgressRequest,
+    x_cscore_api_key: Optional[str] = Header(default=None),
+    x_cscore_runner_secret: Optional[str] = Header(default=None),
+):
+    """Record a validated runner progress stage and update the in-progress GitHub Check."""
+    _verify_runner_callback_auth(payload.job_id, x_cscore_api_key, x_cscore_runner_secret)
+    from app.phases.runner_phase3 import record_runner_phase3_progress
+
+    try:
+        return record_runner_phase3_progress(
+            job_id=payload.job_id,
+            external_repo=payload.external_repo,
+            pr_number=payload.pr_number,
+            expected_sha=payload.expected_sha,
+            stage=payload.stage,
+            details=payload.details,
+            workflow_run_id=payload.workflow_run_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/phase3/runner/complete")
+def complete_runner_job_endpoint(
+    payload: RunnerCompletionRequest,
+    x_cscore_api_key: Optional[str] = Header(default=None),
+    x_cscore_runner_secret: Optional[str] = Header(default=None),
+):
+    """Correlate and finalize a pending runner-native Phase 3 job with mandatory auth."""
+    _verify_runner_callback_auth(payload.job_id, x_cscore_api_key, x_cscore_runner_secret)
+
+    from app.phases.runner_phase3 import complete_runner_phase3_job
+
+    return complete_runner_phase3_job(
+        payload.job_id,
+        payload.evidence,
+        workflow_run_id=payload.workflow_run_id,
+        complete_github_check=payload.complete_github_check,
+    )

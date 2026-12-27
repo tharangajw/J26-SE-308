@@ -20,7 +20,9 @@ _load_env_file()
 MODEL_PATH = os.path.join(BASE_DIR, "models", "xgboost_c_score_model.pkl")
 SCALER_PATH = os.path.join(BASE_DIR, "models", "minmax_scaler.pkl")
 
-# EXACT feature order the model was trained with (see the Colab training notebook)
+# EXACT feature order the XGBoost model & MinMaxScaler were trained with.
+# Note: 'coupling_index' here is the raw interaction (commit_freq * co_deploy_rate, max=25.306),
+# distinct from the normalized [0,1] advisory_coupling_index used in Phase 1 & dashboards.
 MODEL_FEATURES = [
     "commit_freq", "co_deploy_rate", "coupling_index",
     "api_changes", "downstream_count", "blast_radius",
@@ -44,12 +46,35 @@ DEPLOY_BRANCHES = {
     if b.strip()
 }
 
-# C-Score > THRESHOLD  -> High Risk (pipeline fails)
+# C-Score (0-100% scale) > THRESHOLD -> High Risk (pipeline fails)
 THRESHOLD = float(os.environ.get("CSCORE_THRESHOLD", 28.9))
 
-# EXACT order used when the model was trained (Excel columns):
-# Commit_Freq, Co_Deploy_Rate, API_Changes, Downstream_Count, Max_Call_Depth,
-# Sync_Call_Count, CPU_Spike_%, Mem_Spike_%, Error_Rate_%, Pod_Restarts
+# CORS allowed origins (comma-separated, defaults to local dev origins; '*' disables credentials)
+CORS_ORIGINS = [
+    o.strip()
+    for o in os.environ.get(
+        "CSCORE_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
+]
+
+# Dockerfile-less runner-native Phase 3 (central GitHub Actions workflow + ephemeral KinD)
+RUNNER_PHASE3_ENABLED = os.environ.get("CSCORE_RUNNER_PHASE3_ENABLED", "").lower() == "true"
+CENTRAL_WORKFLOW_REPO = os.environ.get("CSCORE_CENTRAL_WORKFLOW_REPO", "")
+CENTRAL_WORKFLOW_FILE = os.environ.get("CSCORE_CENTRAL_WORKFLOW_FILE", "cscore-runner-phase3.yml")
+CENTRAL_WORKFLOW_REF = os.environ.get("CSCORE_CENTRAL_WORKFLOW_REF", "main")
+RUNNER_CALLBACK_SECRET = os.environ.get("CSCORE_RUNNER_CALLBACK_SECRET", "")
+RUNNER_JOB_TIMEOUT_SECONDS = int(os.environ.get("CSCORE_RUNNER_JOB_TIMEOUT_SECONDS", 900))
+
+# Strict Shadow Mode for candidate research models (disabled by default; never alters production decisions)
+SHADOW_MODELS_ENABLED = os.environ.get("CSCORE_SHADOW_MODELS_ENABLED", "").lower() == "true"
+SHADOW_MODEL_DIR = os.environ.get(
+    "CSCORE_SHADOW_MODEL_DIR", os.path.join(BASE_DIR, "research", "model-evaluation")
+)
+
+# EXACT 10 raw features persisted in feature_runs & accepted by /score.
+# Note: cpu_spike_pct and mem_spike_pct are NOT in MODEL_FEATURES; they govern Phase 3 SLO checks.
 FEATURE_NAMES = [
     "commit_freq",       # Phase 1
     "co_deploy_rate",    # Phase 1
@@ -62,3 +87,8 @@ FEATURE_NAMES = [
     "error_rate_pct",    # Phase 3
     "pod_restarts",      # Phase 3
 ]
+
+
+def compute_advisory_coupling_index(commit_freq: float, co_deploy_rate: float) -> float:
+    """Normalized [0, 1] Phase 1 advisory coupling index (distinct from ML model coupling_index)."""
+    return round(0.5 * min(commit_freq / 24.0, 1.0) + 0.5 * co_deploy_rate, 3)

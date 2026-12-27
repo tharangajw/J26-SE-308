@@ -12,6 +12,7 @@ Usage:
   python phase3_sandbox/run_canary_gate.py --service order-service --scenario pod_crash --mode k8s
 """
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any, Optional
 
 import requests
 
@@ -76,9 +78,149 @@ def collect_k8s_pod_metrics(namespace: str) -> dict:
     return {"pod_restarts": restarts}
 
 
+def _prom_scalar(prometheus_url: str, query: str, timeout: float = 10.0) -> Optional[float]:
+    """Query Prometheus /api/v1/query and return first scalar/vector float value, or None."""
+    resp = requests.get(
+        f"{prometheus_url.rstrip('/')}/api/v1/query",
+        params={"query": query},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") != "success":
+        return None
+    results = data.get("data", {}).get("result", [])
+    if not results:
+        return None
+    val = results[0].get("value", [None, None])[1]
+    return float(val) if val is not None else None
+
+
+def query_prometheus_metrics(prometheus_url: str, service_name: str, namespace: str = "") -> dict[str, Any]:
+    """Query real Prometheus HTTP API for CPU, memory, 5xx error rate, and pod restarts."""
+    ns_filter = f', namespace="{namespace}"' if namespace else ""
+    pod_re = f"{service_name}.*"
+    try:
+        cpu = _prom_scalar(
+            prometheus_url,
+            f'avg(rate(container_cpu_usage_seconds_total{{pod=~"{pod_re}"{ns_filter}}}[2m])) * 100',
+        )
+        mem = _prom_scalar(
+            prometheus_url,
+            f'avg(container_memory_working_set_bytes{{pod=~"{pod_re}"{ns_filter}}} / '
+            f'kube_pod_container_resource_limits{{resource="memory", pod=~"{pod_re}"{ns_filter}}}) * 100',
+        )
+        restarts = _prom_scalar(
+            prometheus_url,
+            f'sum(kube_pod_container_status_restarts_total{{pod=~"{pod_re}"{ns_filter}}})',
+        )
+        total_req = _prom_scalar(
+            prometheus_url,
+            f'sum(increase(http_requests_total{{service="{service_name}"}}[5m]))',
+        )
+        err_5xx = _prom_scalar(
+            prometheus_url,
+            f'sum(increase(http_requests_total{{service="{service_name}", status=~"5.."}}[5m]))',
+        )
+        prom: dict[str, Any] = {}
+        if cpu is not None:
+            prom["cpu_spike_pct"] = round(cpu, 2)
+        if mem is not None:
+            prom["mem_spike_pct"] = round(mem, 2)
+        if restarts is not None:
+            prom["pod_restarts"] = int(restarts)
+        if total_req is not None:
+            prom["total_requests"] = float(total_req)
+            prom["http_5xx_count"] = float(err_5xx or 0.0)
+        return prom
+    except Exception as exc:
+        return {"query_error": f"Prometheus query failed: {exc}"}
+
+
+def query_trace_backend(trace_url: str, service_name: str, limit: int = 10) -> list[dict]:
+    """Query Tempo (/api/search) or Jaeger (/api/traces) for recent OTLP resourceSpans."""
+    base = trace_url.rstrip("/")
+    try:
+        # Try Jaeger API format first, then Tempo search format
+        r = requests.get(
+            f"{base}/api/traces",
+            params={"service": service_name, "limit": limit},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            body = r.json()
+            if isinstance(body, dict) and isinstance(body.get("data"), list):
+                spans: list[dict] = []
+                for tr in body["data"]:
+                    tid = tr.get("traceID", "jaeger-trace")
+                    procs = tr.get("processes", {})
+                    for sp in tr.get("spans", []):
+                        proc_svc = procs.get(sp.get("processID", ""), {}).get("serviceName", service_name)
+                        refs = sp.get("references", [])
+                        parent_id = refs[0].get("spanID", "") if refs else ""
+                        tags = {t.get("key"): t.get("value") for t in sp.get("tags", []) if isinstance(t, dict)}
+                        is_err = bool(tags.get("error"))
+                        spans.append({
+                            "traceId": tid,
+                            "spanId": sp.get("spanID", ""),
+                            "parentSpanId": parent_id,
+                            "service": proc_svc,
+                            "operation": sp.get("operationName", "op"),
+                            "durationMs": round(float(sp.get("duration", 0)) / 1000.0, 2),
+                            "kind": str(tags.get("span.kind", "INTERNAL")).upper(),
+                            "type": "SYNC_HTTP" if tags.get("http.method") else "INTERNAL",
+                            "status": "ERROR" if is_err else "OK",
+                        })
+                return spans
+    except Exception:
+        pass
+    return []
+
+
+def run_live_canary_probe(
+    probe_url: Optional[str],
+    prometheus_url: Optional[str],
+    trace_url: Optional[str],
+    service_name: str,
+    namespace: str = "",
+) -> dict[str, Any]:
+    """Execute live HTTP smoke traffic (if probe_url given) and query Prometheus + trace backend."""
+    probe_total = 0
+    probe_5xx = 0
+    probe_4xx = 0
+    if probe_url:
+        for _ in range(5):
+            try:
+                resp = requests.get(probe_url, timeout=5)
+                probe_total += 1
+                if resp.status_code >= 500:
+                    probe_5xx += 1
+                elif 400 <= resp.status_code < 500:
+                    probe_4xx += 1
+            except Exception:
+                probe_total += 1
+                probe_5xx += 1
+        time.sleep(2.0)
+
+    prom = query_prometheus_metrics(prometheus_url, service_name, namespace=namespace) if prometheus_url else {}
+    if probe_total > 0 and "total_requests" not in prom and not prom.get("query_error"):
+        prom["total_requests"] = probe_total
+        prom["http_5xx_count"] = probe_5xx
+        prom["http_4xx_count"] = probe_4xx
+
+    spans = query_trace_backend(trace_url, service_name) if trace_url else []
+    return {
+        "spans": spans,
+        "prometheus": prom,
+        "evidence_mode": "live_observability",
+        "scenario_id": "live",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def run_controlled_traffic_scenario(service_name: str, scenario: str) -> dict:
-    """Step 3: Execute repeatable smoke/load or fault-injection traffic and capture OTel + Prometheus signals."""
-    print(f"[phase3][step3] Running controlled traffic scenario '{scenario}' against '{service_name}'...")
+    """Step 3: Execute controlled simulation scenario (explicitly labeled as non-production)."""
+    print(f"[phase3][step3] Running controlled simulation scenario '{scenario}' against '{service_name}'...")
 
     if scenario == "healthy":
         spans = [
@@ -118,7 +260,13 @@ def run_controlled_traffic_scenario(service_name: str, scenario: str) -> dict:
     else:
         raise ValueError(f"Unknown scenario: {scenario}")
 
-    return {"spans": spans, "prometheus": prometheus}
+    return {
+        "spans": spans,
+        "prometheus": prometheus,
+        "evidence_mode": "controlled_simulation",
+        "scenario_id": scenario,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def main() -> int:
@@ -129,9 +277,13 @@ def main() -> int:
     parser.add_argument(
         "--scenario",
         default="healthy",
-        choices=["healthy", "pod_crash", "deep_trace_cascade", "error_spike"],
-        help="Controlled traffic / fault scenario",
+        choices=["live", "healthy", "pod_crash", "deep_trace_cascade", "error_spike"],
+        help="Live observability query ('live') or controlled simulation scenario",
     )
+    parser.add_argument("--prometheus-url", default=os.environ.get("CSCORE_PROMETHEUS_URL", ""), help="Prometheus HTTP API base URL")
+    parser.add_argument("--trace-url", default=os.environ.get("CSCORE_TRACE_URL", ""), help="Jaeger/Tempo HTTP API base URL")
+    parser.add_argument("--live-probe-url", default="", help="Optional HTTP URL to smoke-probe before querying metrics")
+    parser.add_argument("--api-key", default=os.environ.get("CSCORE_API_KEY", ""), help="Optional X-Cscore-Api-Key")
     parser.add_argument("--mode", default="local", choices=["local", "k8s"], help="Sandbox mode: local or k8s (KinD/vcluster)")
     parser.add_argument("--use-kind", action="store_true", help="Create & destroy an ephemeral KinD cluster in k8s mode")
     parser.add_argument("--engine-url", default="http://127.0.0.1:8000", help="FastAPI C-Score Engine URL")
@@ -149,10 +301,20 @@ def main() -> int:
         if args.mode == "k8s":
             spin_up_k8s_sandbox(sandbox_id, cluster_name, args.use_kind)
 
-        telemetry = run_controlled_traffic_scenario(args.service, args.scenario)
+        if args.scenario == "live":
+            telemetry = run_live_canary_probe(
+                probe_url=args.live_probe_url or None,
+                prometheus_url=args.prometheus_url or None,
+                trace_url=args.trace_url or None,
+                service_name=args.service,
+                namespace=sandbox_id if args.mode == "k8s" else "",
+            )
+        else:
+            telemetry = run_controlled_traffic_scenario(args.service, args.scenario)
+
         if args.mode == "k8s":
             k8s_metrics = collect_k8s_pod_metrics(sandbox_id)
-            if k8s_metrics.get("pod_restarts", 0) > telemetry["prometheus"]["pod_restarts"]:
+            if k8s_metrics.get("pod_restarts", 0) > telemetry["prometheus"].get("pod_restarts", 0):
                 telemetry["prometheus"]["pod_restarts"] = k8s_metrics["pod_restarts"]
 
         ingest_payload = {
@@ -172,7 +334,7 @@ def main() -> int:
             },
         }
 
-        print(f"[phase3][step4] Sending runtime telemetry to FastAPI (/v1/telemetry)...")
+        print(f"[phase3][step4] Sending runtime telemetry to FastAPI (/v1/telemetry) [mode={telemetry['evidence_mode']}]...")
         if args.in_process:
             sys.path.insert(0, str(ENGINE_DIR))
             from app.api.telemetry import TelemetryIngestRequest, ingest_telemetry
@@ -181,10 +343,11 @@ def main() -> int:
             db.init_db()
             verdict = ingest_telemetry(
                 TelemetryIngestRequest(**ingest_payload),
-                x_cscore_api_key=None,
+                x_cscore_api_key=args.api_key or None,
             )
         else:
-            resp = requests.post(f"{args.engine_url}/v1/telemetry", json=ingest_payload, timeout=30)
+            headers = {"X-Cscore-Api-Key": args.api_key} if args.api_key else {}
+            resp = requests.post(f"{args.engine_url}/v1/telemetry", json=ingest_payload, headers=headers, timeout=30)
             resp.raise_for_status()
             verdict = resp.json()
 
@@ -195,13 +358,18 @@ def main() -> int:
         print("=" * 65)
         print(f"  PHASE 3 CANARY GATE VERDICT | Service: {args.service}")
         print("=" * 65)
-        print(f"  Sandbox ID      : {sandbox_id}")
+        print(f"  Sandbox ID      : {sandbox_id} ({telemetry['evidence_mode']} @ {telemetry['timestamp_utc']})")
         print(f"  Phase 3 Signals : {verdict['phase3_features']}")
-        print(f"  XGBoost C-Score : {cscore:.2f}% (Gate Threshold: <= {THRESHOLD}%)")
+        score_disp = f"{cscore:.2f}%" if cscore is not None else "N/A (INCOMPLETE)"
+        print(f"  XGBoost C-Score : {score_disp} (Gate Threshold: <= {THRESHOLD}%)")
         print(f"  Decision        : {decision} -> {gate_action}")
         if verdict.get("warning"):
             print(f"  WARNING         : {verdict['warning']}")
         print("=" * 65)
+
+        if cscore is None or decision == "INCOMPLETE":
+            print("[phase3][step5] INCOMPLETE EVIDENCE: failing closed.", file=sys.stderr)
+            return 1
 
         if cscore > THRESHOLD:
             print(f"[phase3][step5] ABORTING CI/CD JOB: C-Score {cscore:.2f}% > {THRESHOLD}%", file=sys.stderr)
