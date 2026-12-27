@@ -157,7 +157,7 @@ export const Sidebar: React.FC = () => {
               <NavItem to="/dimensions/fault-tolerance/history" icon={<History />} label="R-Score History" />
               <NavItem to="/dimensions/fault-tolerance/calculation" icon={<Calculator />} label="Calculation Logic" />
             </NavGroup>
-            <NavGroup icon={<GitMerge />} label="CI/CD Integration" defaultOpen={true}>
+            <NavGroup icon={<GitMerge />} label="CI/CD Integration">
               <NavItem to="/dimensions/cicd" icon={<LayoutDashboard />} label="Overview" end={true} />
               <NavItem to="/phase1/coupling" icon={<GitPullRequest />} label="Phase 1: Coupling" />
               <NavItem to="/phase2/blast-radius" icon={<Network />} label="Phase 2: Blast Radius" />

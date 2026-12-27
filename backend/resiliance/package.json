@@ -8,6 +8,10 @@
     "start": "node --env-file=.env dist/server.js",
     "dev": "node --env-file=.env --experimental-strip-types --watch src/server.ts"
   },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "typescript": "^5.8.3"
+  },
   "keywords": [
     "resilience",
     "fault-tolerance",

@@ -11,7 +11,8 @@ import {
   Radio, 
   BarChart3,
   History,
-  Clock
+  Clock,
+  HeartPulse
 } from 'lucide-react';
 import {
   mockFaultTypes,
@@ -69,6 +70,22 @@ interface ChaosMeshTarget {
   status: string;
 }
 
+type BaselineMetricStatus = 'SUCCESS' | 'MODERATE' | 'FAIL' | 'INSUFFICIENT DATA';
+interface SelfHealingBaselineMetric {
+  name: string;
+  value: number | null;
+  unit: string;
+  success: string;
+  moderate: string;
+  status: BaselineMetricStatus;
+  detail: string;
+}
+
+const classifyHigherIsBetter = (value: number | null, success: number, moderate: number): BaselineMetricStatus =>
+  value == null ? 'INSUFFICIENT DATA' : value >= success ? 'SUCCESS' : value >= moderate ? 'MODERATE' : 'FAIL';
+const classifyLowerIsBetter = (value: number | null, success: number, moderate: number): BaselineMetricStatus =>
+  value == null ? 'INSUFFICIENT DATA' : value <= success ? 'SUCCESS' : value <= moderate ? 'MODERATE' : 'FAIL';
+
 const faultLabels: Record<string, string> = {
   HIGH_CPU: 'CPU Stress', HIGH_MEMORY: 'Memory Pressure', CASCADING_FAILURE: 'Cascading Outage',
   API_ERROR: 'API Error Spike', LATENCY: 'Network Latency', SERVICE_DOWN: 'Service Outage', RATE_LIMIT: 'Rate Limit',
@@ -115,6 +132,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
   const observedRecoveries = coreServices.reduce((total, service) => total + (service.recoveriesObserved ?? 0), 0);
   const hasProcessRestartMetrics = coreServices.some(service => service.restarts !== null);
   const isMeshActive = activeChaosEvent?.engine === 'Chaos Mesh';
+  const showKubernetesStatus = isMeshActive || kubernetesConnected;
   const composeFaultTypes = new Set(['SERVICE_DOWN', 'API_ERROR', 'LATENCY', 'RATE_LIMIT', 'HIGH_CPU', 'HIGH_MEMORY', 'CASCADING_FAILURE']);
   const [activeTab, setActiveTab] = useState<'EXPERIMENTS' | 'K8S_LOGS' | 'SELF_HEALING_AUDIT' | 'HISTORY'>('EXPERIMENTS');
   const [experimentHistory, setExperimentHistory] = useState<ChaosExperimentRecord[]>([]);
@@ -122,6 +140,48 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
   const [historyLoading, setHistoryLoading] = useState(true);
   const [chaosMeshTargets, setChaosMeshTargets] = useState<ChaosMeshTarget[]>([]);
   const [chaosMeshError, setChaosMeshError] = useState('');
+
+  const baselineMetrics: SelfHealingBaselineMetric[] = (() => {
+    const completedExperiments = experimentHistory.filter(experiment => experiment.status === 'RECOVERED');
+    const recoveryTimes = completedExperiments.map(experiment => experiment.recoveryTimeSec).filter((value): value is number => typeof value === 'number');
+    const avgRecoveryTime = recoveryTimes.length ? recoveryTimes.reduce((sum, value) => sum + value, 0) / recoveryTimes.length : null;
+    const recoverySuccessRate = experimentHistory.length
+      ? (completedExperiments.length / experimentHistory.length) * 100
+      : null;
+    const avgAvailabilityAfter = completedExperiments.length
+      ? completedExperiments.reduce((sum, experiment) => sum + (experiment.availabilityAfter ?? 0), 0) / completedExperiments.length
+      : null;
+    const avgAvailabilityRecovery = completedExperiments.length
+      ? completedExperiments.reduce((sum, experiment) => sum + Math.max(0, (experiment.availabilityAfter ?? 0) - (experiment.availabilityDuring ?? 0)), 0) / completedExperiments.length
+      : null;
+    const restartMetric = isMeshActive
+      ? kubernetesValidation ? kubernetesValidation.podRestartCount : null
+      : hasProcessRestartMetrics ? observedProcessRestarts : null;
+    const readyReplicasPct = isMeshActive
+      ? kubernetesValidation && kubernetesValidation.desiredReplicas > 0
+        ? (kubernetesValidation.readyReplicas / kubernetesValidation.desiredReplicas) * 100 : null
+      : coreProductConnected && coreServices.length
+        ? (coreHealthyCount / coreServices.length) * 100 : null;
+    const serviceRecoveryEvents = coreProductConnected
+      ? observedRecoveries
+      : isMeshActive && kubernetesConnected ? kubernetesValidation?.readyReplicas ?? null : null;
+    return [
+      { name: 'Recovery success rate', value: recoverySuccessRate, unit: '%', success: '≥ 90%', moderate: '≥ 70%', status: classifyHigherIsBetter(recoverySuccessRate, 90, 70), detail: `${completedExperiments.length} recovered of ${experimentHistory.length} recorded experiments` },
+      { name: 'Mean time to recovery (MTTR)', value: avgRecoveryTime, unit: 's', success: '≤ 30 s', moderate: '≤ 60 s', status: classifyLowerIsBetter(avgRecoveryTime, 30, 60), detail: `${recoveryTimes.length} completed recovery time sample(s)` },
+      { name: 'Post-recovery availability', value: avgAvailabilityAfter, unit: '%', success: '≥ 99%', moderate: '≥ 95%', status: classifyHigherIsBetter(avgAvailabilityAfter, 99, 95), detail: `${completedExperiments.length} recovered experiment(s)` },
+      { name: 'Availability restoration', value: avgAvailabilityRecovery, unit: 'pp', success: '≥ 20 pp', moderate: '≥ 10 pp', status: classifyHigherIsBetter(avgAvailabilityRecovery, 20, 10), detail: 'Mean availability gain from during-fault to after-recovery' },
+      { name: 'Ready service / replica ratio', value: readyReplicasPct, unit: '%', success: '≥ 99%', moderate: '≥ 90%', status: classifyHigherIsBetter(readyReplicasPct, 99, 90), detail: isMeshActive ? 'Kubernetes ready replicas / desired replicas' : 'Healthy core services / discovered core services' },
+      { name: 'Restart / recovery activity', value: restartMetric, unit: 'events', success: isMeshActive ? '≥ 1 observed' : '≥ 1 observed', moderate: '0 with recovery evidence', status: restartMetric == null ? 'INSUFFICIENT DATA' : restartMetric > 0 ? 'SUCCESS' : serviceRecoveryEvents != null && serviceRecoveryEvents > 0 ? 'MODERATE' : 'FAIL', detail: restartMetric == null ? 'Restart telemetry unavailable' : `${restartMetric} restart(s); ${serviceRecoveryEvents ?? 'N/A'} recovery/readiness events observed` },
+    ];
+  })();
+  const scoredBaselineMetrics = baselineMetrics.filter(metric => metric.status !== 'INSUFFICIENT DATA');
+  const baselineScore = scoredBaselineMetrics.length
+    ? Math.round(scoredBaselineMetrics.reduce((sum, metric) => sum + (metric.status === 'SUCCESS' ? 100 : metric.status === 'MODERATE' ? 60 : 0), 0) / scoredBaselineMetrics.length)
+    : null;
+  const overallBaseline = baselineScore == null || scoredBaselineMetrics.length < 4
+    ? 'INSUFFICIENT DATA'
+    : baselineScore >= 80 && scoredBaselineMetrics.filter(metric => metric.status === 'FAIL').length === 0
+      ? 'SUCCESS' : baselineScore >= 50 ? 'MODERATE' : 'FAIL';
 
   useEffect(() => {
     if (selectedEngine !== 'Chaos Mesh') return;
@@ -252,9 +312,10 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
         </div>
 
         {/* Navigation Tabs for Chaos Suite Views */}
-        <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '10px' }}>
+        <div className="chaos-suite-tabs" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-start', gap: '8px', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '10px' }}>
           <button
             onClick={() => setActiveTab('EXPERIMENTS')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'EXPERIMENTS' ? 'rgba(244, 63, 94, 0.15)' : 'transparent',
               border: activeTab === 'EXPERIMENTS' ? '1px solid rgba(244, 63, 94, 0.4)' : '1px solid transparent',
@@ -273,6 +334,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('K8S_LOGS')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'K8S_LOGS' ? 'rgba(14, 165, 233, 0.15)' : 'transparent',
               border: activeTab === 'K8S_LOGS' ? '1px solid rgba(14, 165, 233, 0.4)' : '1px solid transparent',
@@ -296,6 +358,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('SELF_HEALING_AUDIT')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'SELF_HEALING_AUDIT' ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
               border: activeTab === 'SELF_HEALING_AUDIT' ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid transparent',
@@ -310,10 +373,11 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
               gap: '6px'
             }}
           >
-            <ShieldCheck size={14} /> Self-Healing Assessment Engine (Validation)
+            <ShieldCheck size={14} /> Self-Healing Assessment &amp; Test
           </button>
           <button
             onClick={() => setActiveTab('HISTORY')}
+            className="chaos-suite-tab"
             style={{
               background: activeTab === 'HISTORY' ? 'rgba(168, 85, 247, 0.15)' : 'transparent',
               border: activeTab === 'HISTORY' ? '1px solid rgba(168, 85, 247, 0.4)' : '1px solid transparent',
@@ -518,7 +582,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
                         onInjectFault(f.id, activeTarget, settings.duration, settings.latencyMs, settings.errorRate, selectedEngine);
                       }}
                     >
-                      <Play size={14} fill="currentColor" /> {runningFault ? `FAULT ACTIVE · ${runningFault.remainingSec}s` : selectedEngine === 'Chaos Mesh' ? !chaosMeshTargets.length ? 'NO KUBERNETES POD TARGETS' : selectedTarget === 'all' && !selectedTargetSupported ? 'SELECT ONE POD TARGET' : !selectedTargetSupported ? 'NOT SUPPORTED BY CHAOS MESH' : 'INJECT CHAOS MESH FAULT' : !canInjectChaos ? 'CHECK TOKEN AND SERVICE TARGETS' : requiresSingleTarget && selectedTarget === 'all' ? 'SELECT ONE SERVICE TARGET' : !selectedTargetSupported ? 'SELECT SUPPORTED TARGET' : !composeFaultTypes.has(f.id) ? 'NOT SUPPORTED FOR COMPOSE TARGET' : 'INJECT REAL SERVICE FAULT'}
+                      <Play size={14} fill="currentColor" /> {runningFault ? `FAULT ACTIVE · ${runningFault.remainingSec}s` : selectedEngine === 'Chaos Mesh' ? !chaosMeshTargets.length ? 'NO KUBERNETES POD TARGETS' : selectedTarget === 'all' && !selectedTargetSupported ? 'SELECT ONE SERVICE TARGET' : !selectedTargetSupported ? 'NOT SUPPORTED BY CHAOS MESH' : 'INJECT CHAOS MESH FAULT' : !canInjectChaos ? 'CHECK TOKEN AND SERVICE TARGETS' : requiresSingleTarget && selectedTarget === 'all' ? 'SELECT ONE SERVICE TARGET' : !selectedTargetSupported ? 'SELECT SUPPORTED TARGET' : !composeFaultTypes.has(f.id) ? 'NOT SUPPORTED FOR COMPOSE TARGET' : 'INJECT REAL SERVICE FAULT'}
                     </button>
                   </div>
                 );
@@ -588,7 +652,7 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
 
         {/* TAB 3: SELF-HEALING ASSESSMENT ENGINE (KUBERNETES VALIDATION) */}
         {activeTab === 'SELF_HEALING_AUDIT' && (
-          <div style={{ background: 'rgba(15, 23, 42, 0.8)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '20px' }}>
+          <div className="self-healing-signals-panel" style={{ background: 'rgba(15, 23, 42, 0.8)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '20px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
               <div>
                 <h3 style={{ margin: 0, fontSize: '16px', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -600,9 +664,9 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
                 </p>
               </div>
 
-              <div style={{ background: coreProductConnected ? 'rgba(16, 185, 129, 0.1)' : 'rgba(245, 158, 11, 0.1)', border: `1px solid ${coreProductConnected ? 'rgba(16, 185, 129, 0.3)' : 'rgba(245, 158, 11, 0.3)'}`, padding: '6px 14px', borderRadius: '8px' }}>
-                <span style={{ fontSize: '11px', color: coreProductConnected ? '#6ee7b7' : '#fcd34d', fontWeight: 700 }}>
-                  {isMeshActive ? `KUBERNETES: ${kubernetesConnected ? 'CONNECTED' : 'NOT CONNECTED'}` : `CORE PROMETHEUS: ${coreProductConnected ? 'CONNECTED' : 'NOT CONNECTED'}`}
+              <div style={{ background: (showKubernetesStatus ? kubernetesConnected : coreProductConnected) ? 'rgba(16, 185, 129, 0.1)' : 'rgba(245, 158, 11, 0.1)', border: `1px solid ${(showKubernetesStatus ? kubernetesConnected : coreProductConnected) ? 'rgba(16, 185, 129, 0.3)' : 'rgba(245, 158, 11, 0.3)'}`, padding: '6px 14px', borderRadius: '8px' }}>
+                <span style={{ fontSize: '11px', color: (showKubernetesStatus ? kubernetesConnected : coreProductConnected) ? '#6ee7b7' : '#fcd34d', fontWeight: 700 }}>
+                  {showKubernetesStatus ? `KUBERNETES: ${kubernetesConnected ? 'CONNECTED' : 'NOT CONNECTED'}` : `CORE PROMETHEUS: ${coreProductConnected ? 'CONNECTED' : 'NOT CONNECTED'}`}
                 </span>
               </div>
             </div>
@@ -739,6 +803,87 @@ export const ChaosEngineeringSuite: React.FC<ChaosEngineeringSuiteProps> = ({
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'SELF_HEALING_AUDIT' && (
+          <div className="self-healing-assessment-panel" style={{ background: 'rgba(15, 23, 42, 0.75)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)', padding: '18px', marginBottom: '20px' }}>
+            <div style={{ marginBottom: '16px' }}>
+              <h3 style={{ margin: 0, fontSize: '16px', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <HeartPulse size={18} style={{ color: '#6ee7b7' }} /> Test Self-Healing
+              </h3>
+              <p style={{ margin: '6px 0 0', color: '#94a3b8', fontSize: '12px', lineHeight: 1.5 }}>
+                Quantitative baseline from recorded chaos recovery outcomes and current service telemetry.
+              </p>
+            </div>
+            <div className="self-healing-baseline" style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
+              <div>
+                <div style={{ color: '#94a3b8', fontSize: '10px', fontWeight: 700, letterSpacing: '0.08em' }}>SELF-HEALING BASELINE</div>
+                <div style={{ color: overallBaseline === 'SUCCESS' ? '#6ee7b7' : overallBaseline === 'MODERATE' ? '#fcd34d' : overallBaseline === 'FAIL' ? '#fda4af' : '#cbd5e1', fontSize: '20px', fontWeight: 800, marginTop: '4px' }}>{overallBaseline}{baselineScore != null ? ` · ${baselineScore}/100` : ''}</div>
+                <div style={{ color: '#94a3b8', fontSize: '11px', marginTop: '4px' }}>{scoredBaselineMetrics.length}/6 metrics measured · at least 4 required for a decision</div>
+              </div>
+              <div style={{ color: '#94a3b8', fontSize: '11px', lineHeight: 1.7 }}>
+                <div><strong style={{ color: '#6ee7b7' }}>Success</strong> = 100 points</div>
+                <div><strong style={{ color: '#fcd34d' }}>Moderate</strong> = 60 points</div>
+                <div><strong style={{ color: '#fda4af' }}>Fail</strong> = 0 points</div>
+              </div>
+            </div>
+            <div style={{ overflowX: 'auto', marginBottom: '18px' }}>
+              <table style={{ width: '100%', minWidth: '760px', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
+                <thead style={{ color: '#94a3b8' }}>
+                  <tr>{['Quantitative metric', 'Measured value', 'Success band', 'Moderate band', 'Result', 'Evidence'].map(label => <th key={label} style={{ padding: '9px 10px', borderBottom: '1px solid rgba(255,255,255,0.1)' }}>{label}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {baselineMetrics.map(metric => {
+                    const color = metric.status === 'SUCCESS' ? '#6ee7b7' : metric.status === 'MODERATE' ? '#fcd34d' : metric.status === 'FAIL' ? '#fda4af' : '#94a3b8';
+                    return <tr key={metric.name} style={{ borderBottom: '1px solid rgba(255,255,255,0.06)', color: '#cbd5e1' }}>
+                      <td style={{ padding: '10px' }}>{metric.name}</td>
+                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>{metric.value == null ? '—' : `${metric.value.toFixed(metric.unit === 's' ? 1 : 2)} ${metric.unit}`}</td>
+                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>{metric.success}</td>
+                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>{metric.moderate}</td>
+                      <td style={{ padding: '10px', color, fontWeight: 700, whiteSpace: 'nowrap' }}>{metric.status}</td>
+                      <td style={{ padding: '10px', color: '#94a3b8' }}>{metric.detail}</td>
+                    </tr>;
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <p style={{ margin: '0 0 16px', color: '#64748b', fontSize: '11px', lineHeight: 1.5 }}>
+              Decision rule: average the measured metric points (success 100, moderate 60, fail 0). Overall success requires score ≥80 with no failed metrics; moderate requires ≥50; otherwise fail. Fewer than four measured metrics yields insufficient data. These thresholds are an initial project baseline and can be tuned to the service SLO.
+            </p>
+            {displayedServices.length === 0 ? (
+              <p style={{ margin: 0, color: '#fcd34d', fontSize: '13px' }}>
+                {selectedEngine === 'Chaos Mesh' ? 'No Kubernetes pod targets are available. Connect Kubernetes and deploy the core services to run this test.' : 'No live service targets are available. Start the core product and Prometheus to run this test.'}
+              </p>
+            ) : (
+              <div className="self-healing-service-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 230px), 1fr))', gap: '12px' }}>
+                {displayedServices.map(service => {
+                  const canHeal = service.chaosSupported !== false && (service.status === 'OFFLINE' || service.status === 'DEGRADED');
+                  return (
+                    <div key={service.id} style={{ background: 'rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '10px', padding: '14px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px', alignItems: 'center' }}>
+                        <strong style={{ color: '#e2e8f0', fontSize: '13px' }}>{service.name}</strong>
+                        <span style={{ color: service.status === 'ONLINE' ? '#6ee7b7' : service.status === 'DEGRADED' ? '#fcd34d' : '#fda4af', fontSize: '11px', fontWeight: 700 }}>{service.status}</span>
+                      </div>
+                      <div style={{ margin: '8px 0 12px', color: '#94a3b8', fontSize: '11px' }}>
+                        Restarts: {service.restarts ?? 'N/A'}{service.faultType ? ` · Active fault: ${service.faultType}` : ''}
+                      </div>
+                      {canHeal ? (
+                        <button type="button" className="btn-heal-card" onClick={() => onHealService(service.id)}>
+                          Run Self-Healing Test
+                        </button>
+                      ) : service.chaosSupported === false ? (
+                        <span className="chaos-unavailable">Recovery action unavailable for this monitoring-only target.</span>
+                      ) : (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#6ee7b7', fontSize: '11px' }}>
+                          <CheckCircle2 size={13} /> Healthy — induce a fault first to test recovery.
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

@@ -63,6 +63,18 @@ docker compose up --build -d resilience-api
 
 The service runs on **`http://localhost:3010`**.
 
+### Monitor an API from another repository
+
+`EXTERNAL_HEALTH_TARGETS` lets the dashboard monitor external HTTP health endpoints alongside Prometheus-discovered services. The Smart Solar Microgrid repository documents a `/health` endpoint and an IIS deployment on port `8090`. Run that API locally, then add this line to the project-root `.env` file:
+
+```dotenv
+EXTERNAL_HEALTH_TARGETS='[{"id":"solargrid-api","name":"SolarGrid API","healthUrl":"http://host.docker.internal:8090/health"}]'
+```
+
+`host.docker.internal` is used when the resilience API runs in Docker Compose. If running the Node API directly on the host, use `http://localhost:8090/health` instead. Recreate the resilience API container with `docker compose up -d --force-recreate resilience-api`; the external API will appear in the services list and its health, latency, and observed offline-to-healthy recoveries will be monitored.
+
+This is health monitoring only. The Smart Solar Microgrid repository describes a centralized ASP.NET Core API, rather than a collection of microservices, and its documented interface does not include fault-injection controls or Prometheus metrics. The dashboard therefore cannot inject faults into it or report internal CPU, memory, or restart counts through this setting. Use an isolated test deployment and add an explicit, authenticated fault-injection mechanism to that API before running chaos experiments against it.
+
 ---
 
 ## ðŸ“¡ API Endpoints

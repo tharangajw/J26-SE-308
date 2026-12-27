@@ -34,6 +34,7 @@ export class ResilienceCollector {
   private readonly coreServiceRecoveries = new Map<string, number>();
 
   private activeChaos: ActiveChaosEvent | null = null;
+  private lastRecoveryResult: { recovered: boolean; recoveryTimeSec: number; details: string } | null = null;
   private chaosTimeout: NodeJS.Timeout | null = null;
 
   // Initializes the Prometheus, Kubernetes, and host monitoring clients.
@@ -122,6 +123,63 @@ export class ResilienceCollector {
     }
   }
 
+  // Monitors externally configured HTTP health endpoints, such as an API from another repository.
+  private async discoverExternalServices(): Promise<Service[]> {
+    const rawTargets = process.env.EXTERNAL_HEALTH_TARGETS;
+    if (!rawTargets?.trim()) return [];
+
+    let targets: Array<{ id?: string; name?: string; healthUrl?: string }>;
+    try {
+      const parsed: unknown = JSON.parse(rawTargets);
+      if (!Array.isArray(parsed)) return [];
+      targets = parsed;
+    } catch {
+      console.warn('[Resilience] EXTERNAL_HEALTH_TARGETS must be a JSON array.');
+      return [];
+    }
+
+    return Promise.all(targets.map(async (target, index): Promise<Service | null> => {
+      if (!target || typeof target.healthUrl !== 'string') return null;
+      let url: URL;
+      try {
+        url = new URL(target.healthUrl);
+        if (!['http:', 'https:'].includes(url.protocol)) return null;
+      } catch {
+        return null;
+      }
+
+      const id = target.id?.trim() || `external-api-${index + 1}`;
+      const name = target.name?.trim() || id;
+      const startedAt = Date.now();
+      let status: Service['status'] = 'OFFLINE';
+      let errorRate = 100;
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(2500) });
+        status = response.ok ? 'HEALTHY' : 'DEGRADED';
+        errorRate = response.ok ? 0 : 100;
+      } catch {
+        // Keep OFFLINE when the configured external endpoint cannot be reached.
+      }
+
+      const recoveriesObserved = this.trackCoreServiceHealth(id, status);
+      return {
+        id,
+        name,
+        type: 'External API',
+        status,
+        cpu: 0,
+        memory: 0,
+        latency: Date.now() - startedAt,
+        errorRate,
+        restarts: null,
+        processUptimeSeconds: null,
+        recoveriesObserved,
+        port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80),
+        chaosSupported: false
+      };
+    })).then(services => services.filter((service): service is Service => service !== null));
+  }
+
   // Counts observed transitions from offline to healthy for a core service.
   private trackCoreServiceHealth(id: string, status: Service['status']): number {
     const previous = this.coreServiceHealth.get(id);
@@ -170,6 +228,42 @@ export class ResilienceCollector {
     } catch {
       return false;
     }
+  }
+
+  // Confirms that a core service has recovered using its authenticated chaos control endpoint.
+  private async waitForCoreServiceRecovery(service: Service, timeoutMs = 15_000): Promise<boolean> {
+    const port = service.port;
+    if (!port || !this.coreChaosToken) return false;
+    const faultType = this.activeChaos?.faultType;
+    const requestedErrorRate = this.activeChaos?.errorRatePercent ?? 35;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const stateResponse = await fetch(`http://${this.coreProductHost}:${port}/__chaos/status`, {
+          headers: { 'x-chaos-token': this.coreChaosToken }, signal: AbortSignal.timeout(1_000)
+        });
+        if (!stateResponse.ok) throw new Error('Chaos status unavailable.');
+        const state = await stateResponse.json() as { enabled?: boolean; active?: boolean; faultActive?: boolean };
+        if (state.enabled !== true || state.active === true || state.faultActive === true) throw new Error('Fault remains active.');
+
+        // Probe a normal application endpoint after the fault is cleared. For injected error/rate-limit
+        // faults, retry enough times to distinguish recovery from a configured partial failure rate.
+        const attempts = faultType === 'API_ERROR' || faultType === 'RATE_LIMIT' ? 5 : 1;
+        let healthyResponses = 0;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          const probe = await fetch(`http://${this.coreProductHost}:${port}/`, { signal: AbortSignal.timeout(1_000) });
+          if (probe.ok) healthyResponses += 1;
+        }
+        const requiredSuccesses = faultType === 'API_ERROR'
+          ? Math.max(1, Math.ceil(attempts * (1 - requestedErrorRate / 100)))
+          : faultType === 'RATE_LIMIT' ? attempts : 1;
+        if (healthyResponses >= requiredSuccesses) return true;
+      } catch {
+        // The service may need time to restart after the injected fault is removed.
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return false;
   }
 
   // Injects a time-limited fault into supported Docker Compose services.
@@ -260,14 +354,21 @@ export class ResilienceCollector {
   }
 
   // Clears the active Docker Compose fault from one core service.
-  private async clearCoreServiceFault(service: Service): Promise<void> {
+  private async clearCoreServiceFault(service: Service): Promise<boolean> {
     const port = service.port;
-    if (!port || !this.coreChaosToken) return;
-    await fetch(`http://${this.coreProductHost}:${port}/__chaos/clear`, {
-      method: 'POST',
-      headers: { 'x-chaos-token': this.coreChaosToken },
-      signal: AbortSignal.timeout(2500)
-    }).catch(() => undefined);
+    if (!port || !this.coreChaosToken) return false;
+    try {
+      const response = await fetch(`http://${this.coreProductHost}:${port}/__chaos/clear`, {
+        method: 'POST',
+        headers: { 'x-chaos-token': this.coreChaosToken },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!response.ok) return false;
+      const state = await response.json().catch(() => ({})) as { success?: boolean };
+      return state.success !== false;
+    } catch {
+      return false;
+    }
   }
 
   // Registers a Chaos Mesh experiment and schedules its automatic cleanup.
@@ -441,13 +542,14 @@ export class ResilienceCollector {
   }
 
   // Stops active chaos, clears faults, and records the recovery outcome.
-  public async clearChaos(): Promise<void> {
+  public async clearChaos(): Promise<{ recovered: boolean; recoveryTimeSec: number; details: string }> {
     if (this.chaosTimeout) {
       clearTimeout(this.chaosTimeout);
       this.chaosTimeout = null;
     }
 
-    await Promise.all(this.activeCoreTargets.map(service => this.clearCoreServiceFault(service)));
+    const targets = this.activeCoreTargets;
+    const clearResults = await Promise.all(targets.map(service => this.clearCoreServiceFault(service)));
     this.activeCoreTargets = [];
 
     // Terminate any active Python chaos process immediately
@@ -458,10 +560,20 @@ export class ResilienceCollector {
       this.activeChaosProcess = null;
     }
 
-    const recoveryTimeSec = this.deviceMonitor.recordFaultRecovered();
+    const chaosEvent = this.activeChaos;
+    const isChaosMeshExperiment = chaosEvent?.engine === 'Chaos Mesh';
+
+    const composeRecovery = targets.length > 0 && clearResults.every(Boolean)
+      ? (await Promise.all(targets.map(service => this.waitForCoreServiceRecovery(service)))).every(Boolean)
+      : targets.length === 0;
+    const meshRecovery = !isChaosMeshExperiment || this.lastRecoveryResult?.recovered === true;
+    const recoveryTimeSec = composeRecovery && meshRecovery
+      ? this.deviceMonitor.recordFaultRecovered()
+      : this.deviceMonitor.getRealMetrics().mttrSeconds;
     const currentMetrics = this.deviceMonitor.getRealMetrics();
 
     if (this.activeChaos) {
+      const verified = isChaosMeshExperiment ? meshRecovery : composeRecovery;
       const source: KubernetesChaosLog['source'] = this.activeChaos.engine;
       const recoveredLogs: KubernetesChaosLog[] = [
         ...this.activeChaos.kubernetesLogs,
@@ -469,7 +581,9 @@ export class ResilienceCollector {
           timestamp: new Date().toLocaleTimeString(),
           level: 'INFO',
           source,
-          message: `[${source}] Experiment ended after ${recoveryTimeSec}s. Host CPU ${currentMetrics.cpuUsagePercent}%, RAM ${currentMetrics.memoryUsagePercent}%.`
+          message: verified
+            ? `[${source}] Experiment recovered and target health was verified after ${recoveryTimeSec}s.`
+            : `[${source}] Fault cleanup or target health verification failed; recovery is unconfirmed.`
         },
         {
           timestamp: new Date().toLocaleTimeString(),
@@ -487,7 +601,9 @@ export class ResilienceCollector {
 
       this.activeChaos = {
         ...this.activeChaos,
-        status: `Self-Healed (${recoveryTimeSec}s recovery)`,
+        status: verified
+          ? `Self-Healed (${recoveryTimeSec}s recovery)`
+          : 'Recovery not verified; check target health and chaos control status.',
         kubernetesLogs: recoveredLogs,
         metricsSnapshot: {
           ...this.activeChaos.metricsSnapshot!,
@@ -498,21 +614,50 @@ export class ResilienceCollector {
           replicaReplaced: false,
           hpaTriggered: false,
           circuitBreakerTripped: false,
-          validationStatus: 'RECOVERED'
+          validationStatus: verified ? 'RECOVERED' : 'FAILED'
         }
       };
     }
 
     const real = this.deviceMonitor.getRealMetrics();
-    this.services = this.services.map(s => ({
-      ...s,
-      status: 'HEALTHY',
-      faultType: undefined,
-      cpu: real.cpuUsagePercent,
-      memory: real.memoryUsagePercent,
-      latency: real.responseTimeMs,
-      errorRate: real.errorRatePercent
-    }));
+    this.services = this.services.map(s => {
+      const verified = !targets.some(target => target.id === s.id) || composeRecovery;
+      return {
+        ...s,
+        status: verified ? 'HEALTHY' : 'DEGRADED',
+        faultType: verified ? undefined : s.faultType,
+        cpu: real.cpuUsagePercent,
+        memory: real.memoryUsagePercent,
+        latency: real.responseTimeMs,
+        errorRate: real.errorRatePercent
+      };
+    });
+    const overallRecovery = isChaosMeshExperiment ? meshRecovery : composeRecovery;
+    const result = {
+      recovered: overallRecovery,
+      recoveryTimeSec,
+      details: overallRecovery
+        ? 'Fault cleanup succeeded and target health was verified.'
+        : 'Fault cleanup or target health verification failed.'
+    };
+    this.lastRecoveryResult = result;
+    return result;
+  }
+
+  // Passes the result of deleting an external Chaos Mesh experiment to recovery validation.
+  public setChaosMeshCleanupResult(recovered: boolean): void {
+    this.lastRecoveryResult = {
+      recovered,
+      recoveryTimeSec: this.deviceMonitor.getRealMetrics().mttrSeconds,
+      details: recovered ? 'Chaos Mesh experiment deletion succeeded.' : 'Chaos Mesh experiment deletion failed.'
+    };
+  }
+
+  // Stops host and probe sampling when the resilience API shuts down.
+  public stop(): void {
+    this.deviceMonitor.stop();
+    if (this.chaosTimeout) clearTimeout(this.chaosTimeout);
+    if (this.activeChaosProcess) this.activeChaosProcess.kill();
   }
 
   // Heal an individual service
@@ -577,8 +722,10 @@ export class ResilienceCollector {
       this.queryPrometheus('avg(up) * 100'),
     ]);
     const isPrometheusUp = promCpu !== null || promAvail !== null;
-    this.services = await this.discoverCoreServices();
-    const isCoreProductPrometheusUp = this.services.length > 0;
+    const coreServices = await this.discoverCoreServices();
+    const isCoreProductPrometheusUp = coreServices.length > 0;
+    const externalServices = await this.discoverExternalServices();
+    this.services = [...coreServices, ...externalServices];
 
     let isK8sUp = false;
     let kubernetesValidation: KubernetesValidationSnapshot | null = null;
@@ -616,6 +763,7 @@ export class ResilienceCollector {
 
     // 4. Update individual microservices with current real hardware metrics
     this.services = this.services.map((s) => {
+      if (s.type === 'External API') return s;
       if (s.status === 'HEALTHY') {
         return {
           ...s,
