@@ -176,6 +176,13 @@ def validate_runner_evidence(evidence: dict[str, Any], pending_job: dict[str, An
     fc = evidence.get("field_completeness") or {}
     if fc.get("otel_spans") is True and not (tel.get("resourceSpans") or tel.get("spans")):
         errors.append("field_completeness.otel_spans cannot be true when spans are empty.")
+    probes = tel.get("http_probes") or {}
+    if fc.get("error_rate_pct") is True:
+        tested_cnt = probes.get("tested")
+        has_probe_cnt = isinstance(tested_cnt, (int, float)) and not isinstance(tested_cnt, bool) and tested_cnt > 0
+        has_explicit_rate = tel.get("error_rate_pct") is not None
+        if not has_probe_cnt and not has_explicit_rate:
+            errors.append("field_completeness.error_rate_pct cannot be true without valid probe request measurements.")
 
     if evidence.get("resource_usage") is not None:
         errors.extend(_validate_resource_usage(evidence["resource_usage"]))
@@ -187,6 +194,8 @@ def map_runner_evidence_to_phase3(evidence: dict[str, Any]) -> dict[str, Any]:
     """Map validated runner evidence through the existing Phase 3 feature mapper."""
     tel = evidence.get("telemetry") or {}
     probes = tel.get("http_probes") or {}
+    fc = evidence.get("field_completeness") or {}
+    fc_error_rate = fc.get("error_rate_pct")
     prom: dict[str, Any] = {}
     if tel.get("cpu_spike_pct") is not None:
         prom["cpu_spike_pct"] = tel["cpu_spike_pct"]
@@ -194,10 +203,13 @@ def map_runner_evidence_to_phase3(evidence: dict[str, Any]) -> dict[str, Any]:
     if tel.get("mem_spike_pct") is not None:
         prom["mem_spike_pct"] = tel["mem_spike_pct"]
         prom["mem_denominator"] = "k8s_container_mem_limit_pct"
-    if probes.get("tested"):
-        prom["total_requests"] = probes["tested"]
-        prom["http_5xx_count"] = probes.get("http_5xx_count", 0)
-        prom["http_4xx_count"] = probes.get("http_4xx_count", 0)
+    if fc_error_rate is not False:
+        tested = probes.get("tested")
+        if isinstance(tested, (int, float)) and not isinstance(tested, bool) and tested > 0:
+            prom["total_requests"] = tested
+            prom["http_5xx_count"] = probes.get("http_5xx_count", 0)
+            prom["http_4xx_count"] = probes.get("http_4xx_count", 0)
+            prom["error_rate_origin"] = probes.get("scope") or "probe_derived"
     if evidence.get("kubernetes_available") and evidence.get("pod_restarts") is not None:
         prom["pod_restarts"] = int(evidence["pod_restarts"])
 
@@ -206,7 +218,16 @@ def map_runner_evidence_to_phase3(evidence: dict[str, Any]) -> dict[str, Any]:
         "spans": tel.get("spans") or [],
         "prometheus": prom,
     }
-    return map_telemetry_to_phase3_features(raw_payload)
+    mapped = map_telemetry_to_phase3_features(raw_payload)
+    if fc_error_rate is False:
+        mapped["features"]["error_rate_pct"] = None
+        mapped["prometheus_metrics"]["error_rate_pct"] = None
+        if "error_rate_pct" not in mapped["missing_features"]:
+            mapped["missing_features"].append("error_rate_pct")
+        mapped["evidence_complete"] = False
+        mapped["error_rate_source"] = "unavailable"
+        mapped["error_rate_complete"] = False
+    return mapped
 
 
 def _central_auth_headers(central_repo: str) -> Optional[dict[str, str]]:
@@ -461,6 +482,8 @@ def complete_runner_phase3_job(
     result["blast_radius"] = p2.get("blast_radius", 0)
     result["phase3_status"] = evidence.get("runtime_status", "unknown")
     result["phase3_evidence_source"] = mapped["evidence_source"]
+    result["error_rate_source"] = mapped.get("error_rate_source", "unavailable")
+    result["error_rate_complete"] = mapped.get("error_rate_complete", False)
     if evidence.get("resource_usage") is not None:
         result["resource_usage"] = evidence["resource_usage"]
     missing = mapped["missing_features"]
@@ -493,12 +516,17 @@ def complete_runner_phase3_job(
         "status": "completed",
         "decision": result["decision"],
         "cscore": result["cscore"],
+        "ml_cscore": result.get("ml_cscore"),
+        "ml_decision": result.get("ml_decision"),
+        "governance_overrides": result.get("governance_overrides", []),
         "threshold": THRESHOLD,
         "features": result.get("features", full_features),
         "phase3_evidence_source": result["phase3_evidence_source"],
         "phase3_status": result["phase3_status"],
         "phase3_error": result["phase3_error"],
         "evidence_complete": evidence_complete,
+        "error_rate_source": mapped.get("error_rate_source", "unavailable"),
+        "error_rate_complete": mapped.get("error_rate_complete", False),
         "missing_features": missing,
         "resource_usage": evidence.get("resource_usage"),
     }

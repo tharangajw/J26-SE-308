@@ -382,6 +382,23 @@ def build_report(service, result, p1, p2):
         if p1["coupling_index"] > 0.5
         else f"**{p1['coupling_index']}** ✅"
     )
+    err_rate = f.get("error_rate_pct")
+    err_rate_str = f"{err_rate}%" if err_rate is not None else "Unavailable (Incomplete)"
+    err_src = result.get("error_rate_source") or "unknown"
+    if err_src == "probe_derived":
+        err_src_display = "`probe_derived` *(synthetic health/root-path HTTP probes only; not application-wide traffic)*"
+    elif err_src == "otel_server_traces":
+        err_src_display = "`otel_server_traces` *(inbound SERVER application spans; excludes CLIENT/startup/health/exporter spans)*"
+    elif err_src == "prometheus_metrics":
+        err_src_display = "`prometheus_metrics` *(service request telemetry)*"
+    elif err_src == "unavailable":
+        err_src_display = "`unavailable` *(no valid application request or probe error-rate measurement)*"
+    else:
+        err_src_display = f"`{err_src}`"
+    err_complete = result.get("error_rate_complete")
+    if err_complete is None:
+        err_complete = err_rate is not None
+    err_complete_str = "Complete" if err_complete else "Incomplete"
     score_str = f"**{result['cscore']}**" if result.get("cscore") is not None else "**N/A (Incomplete)**"
     lines = [
         f"## C-Score Report: `{service}`",
@@ -397,14 +414,21 @@ def build_report(service, result, p1, p2):
         f"| Phase 3 Evidence Source | `{p3_source}` ({p3_status}) |",
         f"| Max Call Depth (Phase 3) | {int(f.get('max_call_depth', 0))} hops |",
         f"| Sync Call Count (Phase 3) | {int(f.get('sync_call_count', 0))} |",
-        f"| Error Rate % (Phase 3) | {f.get('error_rate_pct', 0)}% |",
+        f"| Error Rate % (Phase 3) | {err_rate_str} |",
+        f"| Error Rate Source | {err_src_display} |",
+        f"| Error Rate Evidence | {err_complete_str} |",
         f"| Pod Restarts (Phase 3) | {int(f.get('pod_restarts', 0))} |",
     ]
     if result.get("docker_container_restart_count") is not None:
         lines.append(f"| Docker Container Restarts | {int(result['docker_container_restart_count'])} |")
-    if result.get("ml_cscore") is not None:
-        overrides = ", ".join(result.get("governance_overrides") or []) or "none"
-        lines.append(f"| ML Raw C-Score | **{result['ml_cscore']}** ({result.get('ml_decision', 'N/A')}) | Overrides: `{overrides}` |")
+    ml_raw_str = (
+        f"**{result['ml_cscore']}** ({result.get('ml_decision', 'N/A')})"
+        if result.get("ml_cscore") is not None
+        else "N/A (Not Scored)"
+    )
+    overrides = ", ".join(result.get("governance_overrides") or []) or "none"
+    lines.append(f"| ML Raw C-Score | {ml_raw_str} |")
+    lines.append(f"| Governance Override | `{overrides}` |")
     if result.get("phase3_error"):
         lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
     if p2["breaking_messages"]:

@@ -234,6 +234,8 @@ def analyze_service(
     result["blast_radius"] = p2["blast_radius"]
     result["phase3_status"] = phase3_status
     result["phase3_evidence_source"] = phase3_source
+    result["error_rate_source"] = canary_meta.get("error_rate_source", "unavailable")
+    result["error_rate_complete"] = canary_meta.get("error_rate_complete", False)
     result["phase3_error"] = phase3_error
     result["docker_container_restart_count"] = canary_meta.get("docker_container_restart_count")
     result["runner_dispatched"] = False

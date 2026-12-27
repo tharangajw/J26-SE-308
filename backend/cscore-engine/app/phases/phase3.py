@@ -49,17 +49,22 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
                 is_server = kind_raw in (2, "SPAN_KIND_SERVER", "SERVER")
                 status_code = sp.get("status", {}).get("code", 0)
                 explicit_error = status_code in (2, "STATUS_CODE_ERROR", "ERROR")
+                # Support both OTel semconv http.response.status_code and legacy http.status_code
+                raw_http_status = attrs.get("http.response.status_code")
+                if raw_http_status is None:
+                    raw_http_status = attrs.get("http.status_code")
                 http_status = None
-                if attrs.get("http.status_code") is not None:
+                if raw_http_status is not None:
                     try:
-                        http_status = int(attrs["http.status_code"])
+                        http_status = int(raw_http_status)
                     except (TypeError, ValueError):
                         http_status = None
 
-                # Treat 5xx as server error; 4xx is client_error unless span explicitly marked ERROR
-                is_server_error = explicit_error or (http_status is not None and http_status >= 500)
+                # Treat 5xx as server error; 4xx (e.g. 404) is client_error, never a server error
                 is_client_error = (http_status is not None and 400 <= http_status < 500)
+                is_server_error = (http_status is not None and http_status >= 500) or (explicit_error and not is_client_error)
 
+                http_method = attrs.get("http.request.method") or attrs.get("http.method")
                 start_ns = int(sp.get("startTimeUnixNano", 0) or 0)
                 end_ns = int(sp.get("endTimeUnixNano", 0) or 0)
                 duration_ms = round((end_ns - start_ns) / 1_000_000, 2) if end_ns > start_ns else 0.0
@@ -72,9 +77,10 @@ def _extract_otlp_spans(payload: dict) -> list[dict]:
                     "operation": sp.get("name", "unknown"),
                     "durationMs": duration_ms,
                     "kind": "CLIENT" if is_client else ("SERVER" if is_server else "INTERNAL"),
-                    "type": "SYNC_HTTP" if (is_client or "http.method" in attrs) else "INTERNAL",
+                    "type": "SYNC_HTTP" if (is_client or http_method is not None) else "INTERNAL",
                     "status": "ERROR" if is_server_error else ("CLIENT_ERROR" if is_client_error else "OK"),
                     "httpStatusCode": http_status,
+                    "attributes": attrs,
                 })
     return extracted
 
@@ -121,8 +127,58 @@ def _compute_trace_depths(spans: list[dict]) -> tuple[dict[str, int], int, bool]
     return depths, missing_parent_count, cycle_detected
 
 
+_HEALTH_PATH_RE = re.compile(
+    r"(?:^|\s|/)(?:actuator/health(?:/\S*)?|healthz?|readyz?|livez?)(?:\?|\s|$)",
+    re.IGNORECASE,
+)
+_DB_INIT_OP_RE = re.compile(
+    r"\b(?:database_version|current_schema|database_isolation_level|drop\s+table|create\s+table|alter\s+table|flyway|liquibase)\b",
+    re.IGNORECASE,
+)
+_EXPORTER_RE = re.compile(
+    r"(?:/v1/(?:traces|metrics|logs)|/api/v2/spans|otel-collector|zipkin|jaeger|:4317\b|:4318\b|:9411\b|batchspanprocessor|spanexporter)",
+    re.IGNORECASE,
+)
+
+
+def _span_text(sp: dict) -> str:
+    attrs = sp.get("attributes") if isinstance(sp.get("attributes"), dict) else {}
+    parts = [
+        str(sp.get("operation") or ""),
+        str(sp.get("service") or ""),
+        str(attrs.get("http.route") or ""),
+        str(attrs.get("url.path") or ""),
+        str(attrs.get("http.target") or ""),
+        str(attrs.get("url.full") or ""),
+        str(attrs.get("http.url") or ""),
+        str(attrs.get("server.address") or ""),
+        str(attrs.get("peer.service") or ""),
+        str(attrs.get("db.statement") or ""),
+    ]
+    return " ".join(p for p in parts if p)
+
+
+def _is_health_check_span(sp: dict) -> bool:
+    return bool(_HEALTH_PATH_RE.search(_span_text(sp)))
+
+
+def _is_startup_or_db_init_span(sp: dict) -> bool:
+    attrs = sp.get("attributes") if isinstance(sp.get("attributes"), dict) else {}
+    op = str(sp.get("operation") or "")
+    if _DB_INIT_OP_RE.search(op) or _DB_INIT_OP_RE.search(str(attrs.get("db.statement") or "")):
+        return True
+    kind = str(sp.get("kind") or "").upper()
+    if attrs.get("db.system") and not sp.get("parentSpanId") and kind not in ("SERVER", "SPAN_KIND_SERVER"):
+        return True
+    return False
+
+
+def _is_exporter_span(sp: dict) -> bool:
+    return bool(_EXPORTER_RE.search(_span_text(sp)))
+
+
 def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
-    """Deduplicate and aggregate OTel spans into depth, outbound client calls, and request error rate."""
+    """Deduplicate and aggregate OTel spans into depth, outbound client calls, and inbound request error rate."""
     if not spans:
         return {
             "max_call_depth": None,
@@ -134,6 +190,8 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
             "duplicate_spans_removed": 0,
             "missing_parent_spans": 0,
             "cycle_detected": False,
+            "outbound_error_count": 0,
+            "excluded_error_spans": [],
             "metric_note": "No OpenTelemetry spans available.",
         }
 
@@ -153,8 +211,10 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
 
     computed_depths, missing_parents, cycle_detected = _compute_trace_depths(unique_spans)
     traces_outbound_counts: dict[str, int] = defaultdict(int)
-    traces_seen: set[str] = set()
-    failed_traces: set[str] = set()
+    app_traces_seen: set[str] = set()
+    failed_app_traces: set[str] = set()
+    excluded_error_spans: list[dict[str, Any]] = []
+    outbound_error_count = 0
     max_depth = 1
     error_spans = 0
     normalized_spans: list[dict] = []
@@ -162,7 +222,6 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
     for sp in unique_spans:
         trace_id = sp["traceId"]
         span_id = sp["spanId"]
-        traces_seen.add(trace_id)
         depth = int(sp.get("depth") or computed_depths.get(span_id, 1))
         max_depth = max(max_depth, depth)
 
@@ -172,26 +231,56 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
 
         # Distinguish outbound client calls from inbound server/root spans
         is_server = kind in ("SERVER", "SPAN_KIND_SERVER")
-        is_client = kind in ("CLIENT", "SPAN_KIND_CLIENT")
+        is_client = kind in ("CLIENT", "SPAN_KIND_CLIENT", "PRODUCER", "SPAN_KIND_PRODUCER")
         is_outbound = is_client or (not is_server and bool(parent_id) and span_type in ("SYNC_HTTP", "HTTP", "GRPC"))
         if is_outbound:
             traces_outbound_counts[trace_id] += 1
 
         raw_status = str(sp.get("status") or "OK").upper()
         http_code = sp.get("httpStatusCode")
-        is_err = (
+        is_4xx = isinstance(http_code, int) and 400 <= http_code < 500
+        is_5xx = isinstance(http_code, int) and http_code >= 500
+        is_err = (not is_4xx) and (
             raw_status == "ERROR"
             or sp.get("isError") is True
-            or (isinstance(http_code, int) and http_code >= 500)
+            or is_5xx
         )
         if is_err:
             error_spans += 1
-            failed_traces.add(trace_id)
             status = "ERROR"
-        elif raw_status == "CLIENT_ERROR" or (isinstance(http_code, int) and 400 <= http_code < 500):
+        elif raw_status == "CLIENT_ERROR" or is_4xx:
             status = "CLIENT_ERROR"
         else:
             status = "OK"
+
+        is_health = _is_health_check_span(sp)
+        is_startup_db = _is_startup_or_db_init_span(sp)
+        is_exporter = _is_exporter_span(sp)
+        is_inbound_app_request = is_server and not is_health and not is_startup_db and not is_exporter
+
+        if is_inbound_app_request:
+            app_traces_seen.add(trace_id)
+            if status == "ERROR":
+                failed_app_traces.add(trace_id)
+        elif status == "ERROR":
+            if is_outbound or is_client:
+                outbound_error_count += 1
+                category = "outbound_client"
+            elif is_exporter:
+                category = "telemetry_exporter"
+            elif is_startup_db:
+                category = "startup_db_init"
+            elif is_health:
+                category = "health_check"
+            else:
+                category = "non_server_span"
+            excluded_error_spans.append({
+                "traceId": trace_id,
+                "spanId": span_id,
+                "operation": sp.get("operation", "request"),
+                "kind": kind or "UNKNOWN",
+                "category": category,
+            })
 
         normalized_spans.append({
             "spanId": span_id,
@@ -200,13 +289,15 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
             "operation": sp.get("operation", "request"),
             "durationMs": float(sp.get("durationMs", 0.0) or 0.0),
             "depth": depth,
+            "kind": kind or ("CLIENT" if is_outbound else "INTERNAL"),
             "type": "SYNC_HTTP" if is_outbound else (span_type or "INTERNAL"),
             "status": status,
+            "httpStatusCode": http_code,
         })
 
     max_outbound_calls = max(traces_outbound_counts.values()) if traces_outbound_counts else 0
-    total_traces = len(traces_seen)
-    request_error_rate = round((len(failed_traces) / total_traces) * 100.0, 2) if total_traces > 0 else 0.0
+    total_app_traces = len(app_traces_seen)
+    request_error_rate = round((len(failed_app_traces) / total_app_traces) * 100.0, 2) if total_app_traces > 0 else None
     span_error_rate = round((error_spans / len(unique_spans)) * 100.0, 2)
 
     return {
@@ -219,9 +310,11 @@ def aggregate_otel_traces(spans: list[dict]) -> dict[str, Any]:
         "duplicate_spans_removed": duplicate_count,
         "missing_parent_spans": missing_parents,
         "cycle_detected": cycle_detected,
+        "outbound_error_count": outbound_error_count,
+        "excluded_error_spans": excluded_error_spans[:25],
         "metric_note": (
             "sync_call_count reflects max outbound client spans per trace; "
-            "concurrency/blocking requires timing overlap analysis."
+            "trace_error_rate_pct counts inbound SERVER application spans only (excluding CLIENT, startup/DB, health-check, and exporter spans)."
         ),
     }
 
@@ -272,14 +365,21 @@ def aggregate_prometheus_metrics(prom: dict) -> dict[str, Any]:
         mem = round(float(raw_mem), 2)
 
     client_4xx_rate = None
+    error_rate_origin = "unavailable"
     if prom.get("error_rate_pct") is not None:
         err_rate = round(float(prom["error_rate_pct"]), 2)
+        error_rate_origin = prom.get("error_rate_origin") or "prometheus_metrics"
     elif prom.get("total_requests") is not None:
         total_req = float(prom["total_requests"])
-        err_5xx = float(prom.get("http_5xx_count") or 0.0)
-        err_4xx = float(prom.get("http_4xx_count") or 0.0)
-        err_rate = round((err_5xx / total_req) * 100.0, 2) if total_req > 0 else 0.0
-        client_4xx_rate = round((err_4xx / total_req) * 100.0, 2) if total_req > 0 else 0.0
+        if total_req > 0:
+            err_5xx = float(prom.get("http_5xx_count") or 0.0)
+            err_4xx = float(prom.get("http_4xx_count") or 0.0)
+            err_rate = round((err_5xx / total_req) * 100.0, 2)
+            client_4xx_rate = round((err_4xx / total_req) * 100.0, 2)
+            error_rate_origin = prom.get("error_rate_origin") or "prometheus_metrics"
+        else:
+            missing.append("error_rate_pct")
+            err_rate = None
     else:
         missing.append("error_rate_pct")
         err_rate = None
@@ -307,6 +407,7 @@ def aggregate_prometheus_metrics(prom: dict) -> dict[str, Any]:
         "cpu_spike_pct": cpu,
         "mem_spike_pct": mem,
         "error_rate_pct": err_rate,
+        "error_rate_origin": error_rate_origin,
         "pod_restarts": restarts,
         "client_4xx_rate_pct": client_4xx_rate,
         "prometheus_status": status,
@@ -337,10 +438,13 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
     )
 
     error_rate_pct = prom_agg["error_rate_pct"]
-    if error_rate_pct is None:
+    if error_rate_pct is not None:
+        error_rate_source = prom_agg.get("error_rate_origin") or "prometheus_metrics"
+    elif trace_agg["trace_error_rate_pct"] is not None:
         error_rate_pct = trace_agg["trace_error_rate_pct"]
-    elif error_rate_pct == 0.0 and (trace_agg["trace_error_rate_pct"] or 0.0) > 0.0:
-        error_rate_pct = trace_agg["trace_error_rate_pct"]
+        error_rate_source = "otel_server_traces"
+    else:
+        error_rate_source = "unavailable"
 
     missing_features: list[str] = []
     if max_call_depth is None:
@@ -357,7 +461,7 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
         "sync_call_count": sync_call_count if sync_call_count is not None else 0,
         "cpu_spike_pct": prom_agg["cpu_spike_pct"] if prom_agg["cpu_spike_pct"] is not None else 0.0,
         "mem_spike_pct": prom_agg["mem_spike_pct"] if prom_agg["mem_spike_pct"] is not None else 0.0,
-        "error_rate_pct": error_rate_pct if error_rate_pct is not None else 0.0,
+        "error_rate_pct": error_rate_pct,
         "pod_restarts": prom_agg["pod_restarts"] if prom_agg["pod_restarts"] is not None else 0,
     }
 
@@ -377,6 +481,8 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
         "missing_features": missing_features,
         "evidence_complete": len(missing_features) == 0 and trace_agg["trace_complete"] if has_traces else (len(missing_features) == 0 and has_prom),
         "evidence_source": evidence_source,
+        "error_rate_source": error_rate_source,
+        "error_rate_complete": error_rate_pct is not None,
         "normalized_spans": trace_agg["normalized_spans"],
         "trace_metadata": {
             "trace_complete": trace_agg["trace_complete"],
@@ -385,6 +491,8 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
             "cycle_detected": trace_agg["cycle_detected"],
             "span_error_rate_pct": trace_agg["span_error_rate_pct"],
             "request_error_rate_pct": trace_agg["trace_error_rate_pct"],
+            "outbound_error_count": trace_agg.get("outbound_error_count", 0),
+            "excluded_error_spans": trace_agg.get("excluded_error_spans", []),
             "metric_note": trace_agg["metric_note"],
         },
         "prometheus_metrics": prom_agg,
@@ -838,6 +946,7 @@ def _run_docker_ephemeral_sandbox(
             "total_requests": tested,
             "http_5xx_count": failed_5xx,
             "http_4xx_count": client_4xx,
+            "error_rate_origin": "probe_derived" if tested > 0 else "unavailable",
             "cpu_denominator": "docker_cgroup_cpu_limit_pct",
             "mem_denominator": "docker_cgroup_mem_limit_pct",
         }
@@ -967,7 +1076,7 @@ def run_ephemeral_pr_sandbox(
             f"[phase3] {service}: source={evidence_source} complete={evidence_complete} sandbox={sandbox_id} "
             f"depth={p3_features['max_call_depth']}, sync={p3_features['sync_call_count']}, "
             f"err={p3_features['error_rate_pct']}%, restarts={p3_features['pod_restarts']}",
-            level="warn" if not evidence_complete or p3_features["pod_restarts"] > 0 or p3_features["error_rate_pct"] > 2.0 else "info",
+            level="warn" if not evidence_complete or p3_features["pod_restarts"] > 0 or (p3_features.get("error_rate_pct") is not None and p3_features["error_rate_pct"] > 2.0) else "info",
         )
 
         return {
@@ -975,6 +1084,8 @@ def run_ephemeral_pr_sandbox(
             "status": "ok",
             "evidence_source": evidence_source,
             "evidence_complete": evidence_complete,
+            "error_rate_source": mapped["error_rate_source"],
+            "error_rate_complete": mapped["error_rate_complete"],
             "features": p3_features,
             "missing_features": mapped["missing_features"],
             "normalized_spans": mapped["normalized_spans"],

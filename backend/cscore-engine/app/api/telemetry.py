@@ -94,7 +94,7 @@ def _build_developer_warning(service: str, cscore: float, features: dict, blast_
         reasons.append(f"Breaking API Blast Radius={int(blast_radius)} (>0)")
     if features.get("pod_restarts", 0) > 0:
         reasons.append(f"Pod Restarts={int(features['pod_restarts'])}")
-    if features.get("error_rate_pct", 0) > 2.0:
+    if (features.get("error_rate_pct") or 0.0) > 2.0:
         reasons.append(f"Error Rate={features['error_rate_pct']}%")
     if features.get("max_call_depth", 0) > 3:
         reasons.append(f"Max Call Depth={int(features['max_call_depth'])} hops")

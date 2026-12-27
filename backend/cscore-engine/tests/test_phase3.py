@@ -335,7 +335,8 @@ def test_otel_dedup_missing_parent_inbound_outbound_4xx_5xx_and_prometheus_delta
     assert tm["missing_parent_spans"] == 1
     assert tm["trace_complete"] is False
     assert mapped["features"]["sync_call_count"] == 2  # only outbound CLIENT spans in tr1, not SERVER s1/s4
-    assert tm["request_error_rate_pct"] == 50.0  # 1 failed trace (tr1) out of 2 traces (tr2 is 404 only)
+    assert tm["request_error_rate_pct"] == 0.0  # CLIENT errors are outbound diagnostics, not inbound SERVER failures
+    assert tm["outbound_error_count"] == 2
 
     pm = mapped["prometheus_metrics"]
     assert pm["error_rate_pct"] == 1.0  # 5xx only, not 4xx
