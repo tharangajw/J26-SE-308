@@ -399,12 +399,33 @@ def analyze_service(
         combined_provenance.update(canary_meta["feature_provenance"])
     result["feature_provenance"] = combined_provenance
 
-    if (
+    adapter_info = ((discovery or {}).get("detected_adapters") or {}).get(service) or {}
+    adapter_id = adapter_info.get("adapter_id")
+    has_supported_runtime = adapter_id in (
+        "java_spring", "node_js", "python_web", "go_web", "dotnet", "php_web", "ruby_web", "rust_web"
+    ) or adapter_id is None  # None preserves backward compatibility when discovery wasn't passed
+
+    already_in_batch = False
+    if batch_id:
+        try:
+            existing_batch = db.get_runner_jobs_by_batch(batch_id)
+            already_in_batch = any(j.get("service_name") == service for j in existing_batch)
+        except Exception:
+            already_in_batch = False
+
+    should_dispatch = (
         RUNNER_PHASE3_ENABLED
         and phase3_status != "execution_failed"
+        and not bool(canary_meta.get("evidence_complete"))
         and phase3_source in ("static_estimation", "local_process_probe", "unavailable")
         and p2["blast_radius"] == 0
-    ):
+        and has_supported_runtime
+        and not already_in_batch
+    )
+    if not should_dispatch and RUNNER_PHASE3_ENABLED and not has_supported_runtime:
+        result["runner_dispatch_skipped_reason"] = "no_supported_runtime_target"
+
+    if should_dispatch:
         from app.phases.runner_phase3 import dispatch_central_runner_workflow
 
         job_id = f"p3-{repo['id']}-{pr_number}-{uuid.uuid4().hex[:8]}"

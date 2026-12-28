@@ -60,9 +60,9 @@ def make_provenance(
     if confidence is None:
         if value is None:
             resolved_conf = "low"
-        elif source in ("runtime_otel", "prometheus_metrics", "openapi_verified", "kubernetes_api"):
+        elif source in ("runtime_otel", "prometheus_metrics", "openapi_verified", "openapi_diff", "kubernetes_api"):
             resolved_conf = "high"
-        elif source in ("infra_declared", "probe_derived", "docker_container", "static_route_inventory", "git_history_proxy"):
+        elif source in ("infra_declared", "docker_compose", "probe_derived", "docker_container", "static_route_inventory", "git_history_proxy"):
             resolved_conf = "medium"
         else:
             resolved_conf = "low"

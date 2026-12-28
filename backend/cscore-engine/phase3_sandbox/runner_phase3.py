@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,19 @@ class TechAdapter:
     buildpack_env: dict[str, str]
     otel_supported: bool = True
     otel_unsupported_reason: Optional[str] = None
+
+
+def sanitize_k8s_name(raw_name: str, *, max_len: int = 63) -> str:
+    """Convert any repository/service path (e.g. 'services/order_service') into a deterministic DNS-1123 label."""
+    raw = str(raw_name or "").strip()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+    cleaned = re.sub(r"-{2,}", "-", cleaned) or "cscore-svc"
+    if len(cleaned) <= max_len and cleaned == raw.lower():
+        return cleaned
+    # Append deterministic 6-char hash suffix when normalized or truncated to avoid collisions
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+    stem = cleaned[: max(1, max_len - 7)].rstrip("-") or "svc"
+    return f"{stem}-{digest}"
 
 
 def _scrubbed_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
@@ -663,8 +677,11 @@ def _build_controlled_k8s_manifests(
     port: int,
     readiness_path: str = "/",
     is_java: bool = False,
+    otel_service_name: Optional[str] = None,
 ) -> str:
     """Generate hardened, non-privileged Kubernetes manifests controlled by C-Score."""
+    k8s_name = sanitize_k8s_name(service_name)
+    otel_svc = otel_service_name or service_name
     cpu_req = "200m" if is_java else "100m"
     cpu_lim = "1000m" if is_java else "500m"
     mem_req = "384Mi" if is_java else "256Mi"
@@ -781,22 +798,22 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {service_name}
+  name: {k8s_name}
   namespace: {namespace}
   labels:
-    app: {service_name}
+    app: {k8s_name}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: {service_name}
+      app: {k8s_name}
   template:
     metadata:
       labels:
-        app: {service_name}
+        app: {k8s_name}
     spec:
       containers:
-        - name: {service_name}
+        - name: {k8s_name}
           image: {image_tag}
           imagePullPolicy: IfNotPresent
           securityContext:
@@ -820,6 +837,8 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 20
           env:
+            - name: HOST
+              value: "0.0.0.0"
             - name: PORT
               value: "{port}"
             - name: SERVER_PORT
@@ -827,7 +846,7 @@ spec:
             - name: ASPNETCORE_URLS
               value: "http://0.0.0.0:{port}"
             - name: OTEL_SERVICE_NAME
-              value: "{service_name}"
+              value: "{otel_svc}"
             - name: OTEL_JAVAAGENT_ENABLED
               value: "true"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -846,11 +865,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {service_name}
+  name: {k8s_name}
   namespace: {namespace}
 spec:
   selector:
-    app: {service_name}
+    app: {k8s_name}
   ports:
     - port: {port}
       targetPort: {port}
@@ -1025,31 +1044,42 @@ def run_runner_phase3(
     mem_req_mi = 384.0 if is_java else 256.0
     mem_lim_mi = 1024.0 if is_java else 512.0
 
+    k8s_svc = sanitize_k8s_name(service_name)
     manifest_path = Path(tempfile.gettempdir()) / f"{ns}.yaml"
     _emit_progress(job_id, external_repo, pr_number, expected_sha, workflow_run_id, "Deploying Microservices", f"Starting {service_name} in isolated KinD cluster")
     try:
         manifest_path.write_text(
-            _build_controlled_k8s_manifests(ns, service_name, image_tag, adapter.port, readiness_path=readiness_path, is_java=is_java),
+            _build_controlled_k8s_manifests(
+                ns, k8s_svc, image_tag, adapter.port,
+                readiness_path=readiness_path, is_java=is_java, otel_service_name=service_name,
+            ),
             encoding="utf-8",
         )
-        subprocess.run(["kubectl", "apply", "-f", str(manifest_path)], capture_output=True, text=True, timeout=30, check=True)
+        apply_res = subprocess.run(["kubectl", "apply", "-f", str(manifest_path)], capture_output=True, text=True, timeout=30, check=False)
+        if apply_res.returncode != 0:
+            evidence["runtime_status"] = "execution_failed"
+            evidence["missing_evidence_reasons"].append(
+                f"kubectl_apply_failed: {_sanitize_diagnostic_text(apply_res.stderr or apply_res.stdout or '', max_len=240)}"
+            )
+            return _finalize(evidence)
+
         wait_otel = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", "deployment/otel-collector", "--timeout=60s"], capture_output=True, text=True, timeout=70, check=False)
         if wait_otel.returncode != 0:
             evidence["missing_evidence_reasons"].append(
                 f"otel_collector_not_ready: {(wait_otel.stderr or wait_otel.stdout)[:200]}"
             )
-        wait_app = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", f"deployment/{service_name}", f"--timeout={int(startup_timeout_s)}s"], capture_output=True, text=True, timeout=int(startup_timeout_s) + 15, check=False)
+        wait_app = subprocess.run(["kubectl", "wait", "-n", ns, "--for=condition=available", f"deployment/{k8s_svc}", f"--timeout={int(startup_timeout_s)}s"], capture_output=True, text=True, timeout=int(startup_timeout_s) + 15, check=False)
 
         if wait_app.returncode != 0:
             evidence["runtime_status"] = "startup_timeout"
-            diag = collect_k8s_runtime_diagnostics(ns, service_name)
+            diag = collect_k8s_runtime_diagnostics(ns, k8s_svc)
             evidence["runtime_diagnostics"] = diag
             combined = f"{diag.get('previous_logs', '')}\n{diag.get('current_logs', '')}"
             for marker in ("Connection refused", "ECONNREFUSED", "UnknownHostException", "CrashLoopBackOff"):
                 if marker.lower() in combined.lower():
                     evidence["missing_dependencies"].append(marker)
             evidence["missing_evidence_reasons"].append("kubernetes_deployment_not_ready")
-            pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(service_name, namespace=ns)
+            pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(k8s_svc, namespace=ns)
             evidence["kubernetes_available"] = pod_r is not None
             evidence["pod_restarts"] = pod_r
             evidence["pod_restarts_source"] = pod_src
@@ -1058,7 +1088,7 @@ def run_runner_phase3(
 
         evidence["runtime_status"] = "running"
         _emit_progress(job_id, external_repo, pr_number, expected_sha, workflow_run_id, "Collecting Runtime Telemetry", f"Probing {service_name} and collecting metrics/traces")
-        probe_urls = " ".join(f"http://{service_name}:{adapter.port}{p}" for p in adapter.health_paths)
+        probe_urls = " ".join(f"http://{k8s_svc}:{adapter.port}{p}" for p in adapter.health_paths)
         probe_res = subprocess.run(
             [
                 "kubectl", "run", "cscore-probe", "-n", ns, "--rm", "-i", "--restart=Never",
@@ -1085,7 +1115,7 @@ def run_runner_phase3(
 
         cpu_pct, mem_pct, samp_method, resource_usage = collect_k8s_resource_usage(
             ns,
-            service_name,
+            k8s_svc,
             cpu_limit_m=cpu_lim_m,
             mem_limit_mi=mem_lim_mi,
             cpu_request_m=cpu_req_m,
@@ -1107,13 +1137,13 @@ def run_runner_phase3(
             "scope": "probe_derived",
         }
 
-        pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(service_name, namespace=ns)
+        pod_r, pod_src, pod_ts = collect_kubernetes_pod_restarts(k8s_svc, namespace=ns)
         evidence["kubernetes_available"] = pod_r is not None
         evidence["pod_restarts"] = pod_r
         evidence["pod_restarts_source"] = pod_src
         evidence["pod_restarts_collected_at"] = pod_ts
         if (pod_r and pod_r > 0) or tested == 0:
-            evidence["runtime_diagnostics"] = collect_k8s_runtime_diagnostics(ns, service_name)
+            evidence["runtime_diagnostics"] = collect_k8s_runtime_diagnostics(ns, k8s_svc)
 
         time.sleep(2.0)
         trace_exec = subprocess.run(
@@ -1133,14 +1163,21 @@ def run_runner_phase3(
             }
             if is_java:
                 jvm_env = subprocess.run(
-                    ["kubectl", "exec", "-n", ns, f"deployment/{service_name}", "--", "printenv", "JAVA_TOOL_OPTIONS"],
+                    ["kubectl", "exec", "-n", ns, f"deployment/{k8s_svc}", "--", "printenv", "JAVA_TOOL_OPTIONS"],
                     capture_output=True, text=True, timeout=10, check=False,
                 )
                 diag["java_tool_options"] = _sanitize_diagnostic_text(jvm_env.stdout or jvm_env.stderr or "", max_len=300)
             evidence["runtime_diagnostics"] = diag
         return _finalize(evidence)
+    except Exception as exc:
+        evidence["runtime_status"] = "execution_failed"
+        evidence["missing_evidence_reasons"].append(f"runner_runtime_exception: {type(exc).__name__}: {str(exc)[:180]}")
+        return _finalize(evidence)
     finally:
-        subprocess.run(["kubectl", "delete", "namespace", ns, "--ignore-not-found=true", "--wait=false"], capture_output=True, check=False)
+        try:
+            subprocess.run(["kubectl", "delete", "namespace", ns, "--ignore-not-found=true", "--wait=false"], capture_output=True, check=False)
+        except Exception:
+            pass
         if manifest_path.exists():
             manifest_path.unlink(missing_ok=True)
 
@@ -1170,7 +1207,9 @@ def main() -> int:
     )
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
+    tmp_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    os.replace(tmp_path, out_path)
     return 0
 
 

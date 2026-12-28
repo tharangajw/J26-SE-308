@@ -108,8 +108,8 @@ def test_repo_scan_cache_avoids_duplicate_fetches():
         ),
         (
             "generic",
-            ["legacy-rust/Cargo.toml", "legacy-rust/main.rs"],
-            {"legacy-rust/main.rs": 'fn main() { let url = "http://orders:8080/orders"; }'},
+            ["legacy-elixir/mix.exs", "legacy-elixir/app.ex"],
+            {"legacy-elixir/app.ex": 'defmodule Legacy do\n  @url "http://orders:8080/orders"\nend'},
             0,
             "orders",
             1,

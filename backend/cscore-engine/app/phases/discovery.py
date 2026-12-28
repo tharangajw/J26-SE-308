@@ -210,8 +210,8 @@ def _parse_compose_services(compose_text: str) -> tuple[dict[str, Optional[str]]
 
 ENTRYPOINT_FILES = {
     "index.js", "server.js", "app.js", "main.ts", "index.ts", "server.ts",
-    "main.py", "app.py", "wsgi.py", "asgi.py", "manage.py",
-    "main.go", "Program.cs", "Startup.cs", "artisan", "config.ru",
+    "main.py", "app.py", "run.py", "wsgi.py", "asgi.py", "manage.py",
+    "main.go", "Program.cs", "Startup.cs", "artisan", "index.php", "config.ru", "main.rs",
 }
 ENTRYPOINT_DIRS = {"src", "app", "cmd", "Controllers"}
 K8S_HELM_FILES = {"Chart.yaml", "Chart.yml", "kustomization.yaml", "kustomization.yml"}

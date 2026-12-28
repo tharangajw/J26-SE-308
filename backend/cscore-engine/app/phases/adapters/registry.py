@@ -4,6 +4,7 @@ from typing import Any, Optional
 from app.core.provenance import FeatureProvenance, make_provenance
 from app.phases.adapters.base import AdapterMatch, TechAdapter
 from app.phases.adapters.dotnet import DotNetAdapter
+from app.phases.adapters.extra_langs import PhpWebAdapter, RubyWebAdapter, RustWebAdapter
 from app.phases.adapters.generic import GenericFallbackAdapter
 from app.phases.adapters.go_web import GoWebAdapter
 from app.phases.adapters.java_spring import JavaSpringAdapter
@@ -24,6 +25,9 @@ class AdapterRegistry:
                 PythonWebAdapter(),
                 GoWebAdapter(),
                 DotNetAdapter(),
+                PhpWebAdapter(),
+                RubyWebAdapter(),
+                RustWebAdapter(),
                 GenericFallbackAdapter(),
             ]
         )

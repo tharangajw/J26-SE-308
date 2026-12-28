@@ -1132,8 +1132,42 @@ def _resolve_commit_sha(installation_id: int, full_name: str, ref: str) -> Optio
         return None
 
 
-_MULTI_STACK_SOURCE_EXTS = (".java", ".kt", ".js", ".ts", ".mjs", ".py", ".go", ".cs", ".csproj", ".sln")
-_MULTI_STACK_MANIFEST_NAMES = {"package.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "requirements.txt", "go.mod"}
+_MULTI_STACK_SOURCE_EXTS = (
+    ".java", ".kt", ".js", ".ts", ".mjs", ".py", ".go", ".cs", ".csproj", ".sln",
+    ".php", ".rb", ".rs", ".proto", ".graphql", ".gql",
+)
+_MULTI_STACK_MANIFEST_NAMES = {
+    "package.json", "pom.xml", "build.gradle", "build.gradle.kts",
+    "pyproject.toml", "requirements.txt", "go.mod", "composer.json", "Gemfile", "Cargo.toml",
+}
+
+
+def _extract_contract_schema_routes(files: dict[str, str]) -> list[dict[str, Any]]:
+    """Extract gRPC (.proto) and GraphQL (.graphql/.gql) operations as source-inferred routes."""
+    ops: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    proto_svc_re = re.compile(r"\bservice\s+([A-Za-z_]\w*)\s*\{([^}]*)\}", re.DOTALL)
+    proto_rpc_re = re.compile(r"\brpc\s+([A-Za-z_]\w*)\s*\(")
+    gql_block_re = re.compile(r"\btype\s+(Query|Mutation|Subscription)\s*\{([^}]*)\}", re.DOTALL)
+    gql_field_re = re.compile(r"^\s*([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*:", re.MULTILINE)
+
+    for path, text in sorted(files.items()):
+        src = text or ""
+        if path.endswith(".proto"):
+            for svc_name, body in proto_svc_re.findall(src):
+                for rpc_name in proto_rpc_re.findall(body):
+                    key = ("GRPC", f"/{svc_name}/{rpc_name}")
+                    if key not in seen:
+                        seen.add(key)
+                        ops.append({"method": "GRPC", "path": key[1], "required_params": [], "request_body_type": None, "file": path})
+        elif path.endswith((".graphql", ".gql")):
+            for root_type, body in gql_block_re.findall(src):
+                for field_name in gql_field_re.findall(body):
+                    key = ("GRAPHQL", f"/{root_type}/{field_name}")
+                    if key not in seen:
+                        seen.add(key)
+                        ops.append({"method": "GRAPHQL", "path": key[1], "required_params": [], "request_body_type": None, "file": path})
+    return ops
 
 
 def _list_service_controller_files(
@@ -1265,16 +1299,21 @@ def _run_source_api_inventory_fallback(
     head_route_inv = adapter.extract_routes(head_files)
     head_dep_ev = adapter.extract_dependencies(head_files, service)
 
+    base_schema_ops = _extract_contract_schema_routes(base_files)
+    head_schema_ops = _extract_contract_schema_routes(head_files)
+    base_routes = list(base_route_inv.routes) + base_schema_ops
+    head_routes = list(head_route_inv.routes) + head_schema_ops
+
     base_inv = {
-        "controllers_examined": base_route_inv.controllers_examined,
-        "routes": base_route_inv.routes,
-        "route_count": base_route_inv.route_count,
+        "controllers_examined": base_route_inv.controllers_examined + (1 if base_schema_ops else 0),
+        "routes": base_routes,
+        "route_count": len(base_routes),
         "unsupported_patterns": base_route_inv.unsupported_patterns,
     }
     head_inv = {
-        "controllers_examined": head_route_inv.controllers_examined,
-        "routes": head_route_inv.routes,
-        "route_count": head_route_inv.route_count,
+        "controllers_examined": head_route_inv.controllers_examined + (1 if head_schema_ops else 0),
+        "routes": head_routes,
+        "route_count": len(head_routes),
         "unsupported_patterns": head_route_inv.unsupported_patterns,
     }
     total_controllers = base_inv["controllers_examined"] + head_inv["controllers_examined"]
