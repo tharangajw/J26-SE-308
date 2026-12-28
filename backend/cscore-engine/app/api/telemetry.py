@@ -3,7 +3,7 @@
 - POST /v1/telemetry: Ingests OpenTelemetry trace spans + Prometheus/K8s metrics
   from an ephemeral KinD/vcluster sandbox, maps them into clean numeric Phase 3
   features, combines with Phase 1 & Phase 2 features into the 10-feature vector,
-  runs XGBoost C-Score inference, and returns the 28.9% pipeline gate verdict.
+  runs Logistic Regression C-Score inference, and returns the 40.5% pipeline gate verdict.
 - GET /api/phase3/dashboard: Serves live persisted canary runs & runtime telemetry
   for the Phase 3 Runtime Topology & Infrastructure Monitor.
 """

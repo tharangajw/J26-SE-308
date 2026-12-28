@@ -48,7 +48,7 @@ export const CiCdCalculationPage: React.FC = () => {
   // Live Model Scoring State from Backend API (/score)
   const [calculatedScore, setCalculatedScore] = useState<number>(12.0);
   const [isHighRisk, setIsHighRisk] = useState<boolean>(false);
-  const [threshold, setThreshold] = useState<number>(28.9);
+  const [threshold, setThreshold] = useState<number>(40.5);
   const [isLiveEngine, setIsLiveEngine] = useState<boolean>(false);
 
   useEffect(() => {
@@ -77,7 +77,7 @@ export const CiCdCalculationPage: React.FC = () => {
           if (active) {
             setCalculatedScore(data.cscore);
             setIsHighRisk(data.decision === 'HIGH_RISK');
-            setThreshold(data.threshold || 28.9);
+            setThreshold(data.threshold || 40.5);
             setIsLiveEngine(true);
           }
           return;
@@ -91,7 +91,7 @@ export const CiCdCalculationPage: React.FC = () => {
         const blast = apiChanges * downstreamCount;
         const fallbackScore = blast > 0 ? 98.0 : (couplingIndex > 0.5 ? 23.25 : 5.18);
         setCalculatedScore(fallbackScore);
-        setIsHighRisk(fallbackScore > 28.9);
+        setIsHighRisk(fallbackScore > 40.5);
         setIsLiveEngine(false);
       }
     };
@@ -351,7 +351,7 @@ export const CiCdCalculationPage: React.FC = () => {
                   {calculatedScore}
                 </div>
                 <div className="text-[11px] font-mono text-text-muted mt-1">
-                  Threshold: <b>&gt; 28.9</b> = HIGH RISK
+                  Threshold: <b>&gt; 40.5</b> = HIGH RISK
                 </div>
               </div>
             </div>
@@ -585,7 +585,7 @@ export const CiCdCalculationPage: React.FC = () => {
         </div>
       )}
 
-      {/* ── SECTION 4: XGBOOST MASTER BRAIN & GUARDRAILS ── */}
+      {/* ── SECTION 4: LOGISTIC REGRESSION MASTER BRAIN & GUARDRAILS ── */}
       {(activeTab === 'all' || activeTab === 'xgboost') && (
         <div className="bg-surface border border-emerald-500/30 rounded-xl p-6 space-y-5">
           <div className="flex items-center justify-between border-b border-border/60 pb-3">
@@ -595,10 +595,10 @@ export const CiCdCalculationPage: React.FC = () => {
               </div>
               <div>
                 <h3 className="font-bold text-base text-text-primary">
-                  Master Brain: XGBoost 10-Feature Vector Synthesis &amp; Decision Boundary
+                  Master Brain: Logistic Regression 10-Feature Vector Synthesis &amp; Decision Boundary
                 </h3>
                 <p className="text-xs text-text-secondary">
-                  Machine Learning Model Inference (xgboost_c_score_model.pkl + minmax_scaler.pkl)
+                  Machine Learning Model Inference (logistic_regression.joblib: StandardScaler + LogisticRegression Pipeline)
                 </p>
               </div>
             </div>
@@ -624,11 +624,10 @@ export const CiCdCalculationPage: React.FC = () => {
 
               <div className="p-4 rounded-xl bg-surface-secondary/40 border border-border/50 space-y-3">
                 <div className="text-xs font-bold text-text-primary uppercase tracking-wider font-mono">
-                  2. MinMax Scaling &amp; Probability Inference
+                  2. StandardScaler Pipeline &amp; Probability Inference
                 </div>
                 <div className="p-3 rounded-lg bg-black/50 border border-border/60 font-mono text-xs text-text-secondary leading-relaxed">
-                  X_scaled = minmax_scaler.transform([X])<br />
-                  P(High_Risk) = xgboost_model.predict_proba(X_scaled)[0][1]<br />
+                  P(High_Risk) = lr_pipeline.predict_proba([X])[0][1]<br />
                   C_Score = round(P(High_Risk) * 100, 2)
                 </div>
               </div>
@@ -638,7 +637,7 @@ export const CiCdCalculationPage: React.FC = () => {
                   3. Hybrid Governance: Soft Advisory vs Hard Guardrail Enforcement
                 </div>
                 <div className="p-3 rounded-lg bg-black/50 border border-border/60 font-mono text-xs space-y-1 text-text-secondary">
-                  <div className="text-blue-400"># Phase 1 (Soft Advisory): Evaluated by XGBoost + Dashboard Warning</div>
+                  <div className="text-blue-400"># Phase 1 (Soft Advisory): Evaluated by Logistic Regression + Dashboard Warning</div>
                   <div>if (coupling_index &gt; 0.50): coupling_warning = True  # Non-blocking advisory</div>
                   <div className="text-rose-400 mt-2"># Phase 2 (Hard Guardrail): Breaking API Blast Risk Blocks PR</div>
                   <div>if (blast_radius &gt; 0): P = max(P, 0.98)       # Force C-Score &ge; 98.0</div>
@@ -655,19 +654,19 @@ export const CiCdCalculationPage: React.FC = () => {
                 <div className="p-4 rounded-lg bg-black/50 border border-border flex items-center justify-between">
                   <div>
                     <div className="text-[10px] text-text-muted uppercase">Selected Cutoff</div>
-                    <div className="text-3xl font-extrabold font-mono text-rose-400">&gt; 28.9</div>
+                    <div className="text-3xl font-extrabold font-mono text-rose-400">&gt; 40.5</div>
                   </div>
                   <div className="text-right">
                     <span className="text-[10px] font-mono px-2 py-1 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20 font-bold">
                       HIGH RISK (ABORT)
                     </span>
                     <div className="text-[11px] font-mono text-emerald-400 mt-1">
-                      &le; 28.9 = LOW RISK (PASS)
+                      &le; 40.5 = LOW RISK (PASS)
                     </div>
                   </div>
                 </div>
                 <p className="text-xs text-text-secondary leading-relaxed">
-                  The 28.9 threshold is mathematically tuned on the validation set to optimize F1-score and prioritize recall on breaking microservice failures.
+                  The 40.5 threshold is calibrated via 5-fold stratified out-of-fold validation on V2 training data (maximizing MCC = 0.2835) without tuning on the held-out test set.
                 </p>
               </div>
 

@@ -4,7 +4,7 @@ Run with:  uvicorn app.main:app --reload
 
 Project layout (app/):
   core/      config.py (settings) + db.py (SQLite helpers)
-  ml/        scorer.py (XGBoost model -> C-Score)
+  ml/        scorer.py (Logistic Regression Pipeline -> C-Score)
   phases/    phase1.py (coupling) + phase2.py (blast radius)
   github/    client.py (API auth) + checks.py (check/PR comment) + webhook.py (receiver)
   services/  pipeline.py (runs the full PR analysis) + live_logs.py (in-memory live logs)

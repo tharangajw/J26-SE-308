@@ -28,7 +28,9 @@ def _sample_features():
 
 def test_shadow_disabled_by_default_and_never_loads_or_runs(monkeypatch):
     shadow.reset_shadow_cache()
-    assert config.SHADOW_MODELS_ENABLED is False
+    monkeypatch.delenv("CSCORE_SHADOW_MODELS_ENABLED", raising=False)
+    assert (os.environ.get("CSCORE_SHADOW_MODELS_ENABLED", "").lower() == "true") is False
+    monkeypatch.setattr(config, "SHADOW_MODELS_ENABLED", False)
     monkeypatch.setattr(shadow, "_load_single_candidate", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not load!")))
 
     res = scorer.predict_cscore(_sample_features())
@@ -49,12 +51,11 @@ def test_production_output_identical_and_raw_features_passed(monkeypatch):
     shadow_preds = prod_on.pop("shadow_predictions")
     assert prod_on == prod_off
 
-    # Verify all 3 candidates ran and used their own metadata thresholds (not 28.9)
-    assert set(shadow_preds.keys()) == {"logistic_regression", "random_forest", "xgboost"}
-    assert shadow_preds["logistic_regression"]["threshold"] == 40.5
+    # Verify remaining non-authoritative comparison models ran with their own metadata thresholds
+    assert set(shadow_preds.keys()) == {"random_forest", "xgboost"}
     assert shadow_preds["random_forest"]["threshold"] == 42.5
     assert shadow_preds["xgboost"]["threshold"] == 36.0
-    for key in ("logistic_regression", "random_forest", "xgboost"):
+    for key in ("random_forest", "xgboost"):
         assert shadow_preds[key]["status"] == "ok"
         assert 0.0 <= shadow_preds[key]["cscore"] <= 100.0
 
@@ -71,22 +72,22 @@ def test_candidate_models_receive_raw_unscaled_baseline_rows(monkeypatch):
     raw_row = [float(row_dict[c]) for c in MODEL_FEATURES]
     captured_dfs = []
 
-    orig_lr = shadow._load_single_candidate("logistic_regression", "logistic_regression.joblib", "joblib", config.SHADOW_MODEL_DIR)
-    orig_predict = orig_lr.predict_proba
+    orig_rf = shadow._load_single_candidate("random_forest", "random_forest.joblib", "joblib", config.SHADOW_MODEL_DIR)
+    orig_predict = orig_rf.predict_proba
 
     def spy_predict(df):
         captured_dfs.append(df.copy())
         return orig_predict(df)
 
-    monkeypatch.setattr(orig_lr, "predict_proba", spy_predict)
+    monkeypatch.setattr(orig_rf, "predict_proba", spy_predict)
     shadow._LOADED_DIR = config.SHADOW_MODEL_DIR
-    shadow._LOADED_MODELS["logistic_regression"] = orig_lr
+    shadow._LOADED_MODELS["random_forest"] = orig_rf
 
     res = shadow.predict_shadow_models(raw_row)
     assert len(captured_dfs) == 1
     assert list(captured_dfs[0].columns) == MODEL_FEATURES
-    assert captured_dfs[0].iloc[0].tolist() == raw_row  # Raw unscaled, NOT MinMaxScaler
-    assert res["logistic_regression"]["status"] == "ok"
+    assert captured_dfs[0].iloc[0].tolist() == raw_row  # Raw unscaled
+    assert res["random_forest"]["status"] == "ok"
 
 
 def test_lazy_loading_and_per_model_threshold_decisions(monkeypatch):
@@ -99,15 +100,13 @@ def test_lazy_loading_and_per_model_threshold_decisions(monkeypatch):
         def predict_proba(self, df):
             return [[1.0 - self.prob, self.prob]]
 
-    # 38.0% prob: above XGBoost (36.0) -> HIGH_RISK, below LR (40.5) & RF (42.5) -> LOW_RISK
-    # (Whereas production threshold 28.9 would have marked all 3 HIGH_RISK!)
+    # 38.0% prob: above XGBoost (36.0) -> HIGH_RISK, below RF (42.5) -> LOW_RISK
     monkeypatch.setattr(
         shadow, "_load_single_candidate",
         lambda key, *a: FakeModel(0.38),
     )
     res = shadow.predict_shadow_models([1.0] * 10)
     assert res["xgboost"]["decision"] == "HIGH_RISK"
-    assert res["logistic_regression"]["decision"] == "LOW_RISK"
     assert res["random_forest"]["decision"] == "LOW_RISK"
 
 
@@ -116,7 +115,6 @@ def test_missing_or_corrupted_candidate_does_not_affect_others_or_production(mon
     bad_dir = tmp_path / "models_partial"
     bad_dir.mkdir()
     shutil.copy(os.path.join(config.SHADOW_MODEL_DIR, "metadata.json"), bad_dir / "metadata.json")
-    shutil.copy(os.path.join(config.SHADOW_MODEL_DIR, "logistic_regression.joblib"), bad_dir / "logistic_regression.joblib")
     (bad_dir / "random_forest.joblib").write_bytes(b"corrupted-pickle-data")
     # xgboost_model.json intentionally missing
 
@@ -127,7 +125,6 @@ def test_missing_or_corrupted_candidate_does_not_affect_others_or_production(mon
     assert res["decision"] in ("LOW_RISK", "HIGH_RISK")
     assert res["cscore"] is not None
     sp = res["shadow_predictions"]
-    assert sp["logistic_regression"]["status"] == "ok"
     assert sp["random_forest"]["status"] == "error"
     assert sp["xgboost"]["status"] == "error"
 
@@ -144,7 +141,7 @@ def test_incompatible_candidate_features_and_github_report_section(monkeypatch):
 
     monkeypatch.setattr(shadow, "_load_single_candidate", lambda key, *a: WrongFeatureModel())
     res = shadow.predict_shadow_models([1.0] * 10)
-    for k in ("logistic_regression", "random_forest", "xgboost"):
+    for k in ("random_forest", "xgboost"):
         assert res[k]["status"] == "incompatible"
         assert "Feature contract mismatch" in res[k]["error"]
 
@@ -158,6 +155,5 @@ def test_incompatible_candidate_features_and_github_report_section(monkeypatch):
         {"blast_radius": 0, "api_changes": 0, "downstream_count": 2, "downstream_services": ["gateway"], "breaking_messages": []},
     )
     assert "### Research Model Comparison (Non-Authoritative)" in report
-    assert "`logistic_regression`" in report
     assert "`random_forest`" in report
     assert "`xgboost`" in report

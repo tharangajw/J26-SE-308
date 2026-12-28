@@ -347,7 +347,7 @@ export const CiCdOverview: React.FC = () => {
           <div className="mt-3 text-[11px] text-text-muted flex items-center justify-between">
             <span>{summary.totalEvaluations} total Pull Requests</span>
             <span className="text-emerald-400 font-mono text-[10px] bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
-              Gate: C-Score &le; 28.9
+              Gate: C-Score &le; 40.5
             </span>
           </div>
           <div className="absolute -bottom-6 -right-6 w-20 h-20 bg-emerald-500/5 rounded-full blur-xl pointer-events-none" />
@@ -567,11 +567,11 @@ export const CiCdOverview: React.FC = () => {
                 </div>
                 <div className="flex justify-between">
                   <span>C-Score Threshold:</span>
-                  <span className="text-rose-400 font-bold">&gt; 28.9 (High Risk)</span>
+                  <span className="text-rose-400 font-bold">&gt; 40.5 (High Risk)</span>
                 </div>
                 <div className="flex justify-between">
                   <span>ML Model:</span>
-                  <span className="text-amber-400 font-semibold">XGBoost (AUC: 0.8269 | 78.81%)</span>
+                  <span className="text-amber-400 font-semibold">Logistic Regression (AUC: 0.7022 | MCC: 0.2858)</span>
                 </div>
               </div>
             </div>
@@ -594,7 +594,7 @@ export const CiCdOverview: React.FC = () => {
               <h3 className="font-semibold text-sm text-text-primary">Multi-Phase Risk Correlation &amp; Gatekeeper Decision Timeline</h3>
             </div>
             <p className="text-xs text-text-secondary mt-0.5">
-              Correlating Phase 1 Logical Coupling, Phase 2 Blast Radius, and Phase 3 Canary Restarts against the resulting XGBoost C-Score.
+              Correlating Phase 1 Logical Coupling, Phase 2 Blast Radius, and Phase 3 Canary Restarts against the resulting Logistic Regression C-Score.
             </p>
           </div>
           <div className="flex items-center gap-3 text-xs font-mono">
@@ -635,7 +635,7 @@ export const CiCdOverview: React.FC = () => {
                 }}
               />
               <Legend verticalAlign="bottom" height={30} wrapperStyle={{ fontSize: '11px', paddingTop: '8px' }} />
-              <ReferenceLine y={28.9} stroke="#f43f5e" strokeDasharray="4 4" label={{ value: 'Gate Abort Limit (28.9)', fill: '#f43f5e', fontSize: 10, position: 'right' }} />
+              <ReferenceLine y={40.5} stroke="#f43f5e" strokeDasharray="4 4" label={{ value: 'Gate Abort Limit (40.5)', fill: '#f43f5e', fontSize: 10, position: 'right' }} />
               <Area type="monotone" dataKey="cscore" name="C-Score" stroke="#f59e0b" strokeWidth={2} fillOpacity={1} fill="url(#cscoreGrad)" />
               <Line type="monotone" dataKey="coupling" name="Coupling Index (%)" stroke="#3b82f6" strokeWidth={2} dot={{ r: 3 }} />
               <Line type="monotone" dataKey="blast" name="Blast Radius (Scaled)" stroke="#a855f7" strokeWidth={2} dot={{ r: 3 }} />
@@ -794,7 +794,7 @@ export const CiCdOverview: React.FC = () => {
                     <div className="flex flex-col gap-1">
                       <div className="flex items-center justify-between text-xs">
                         <span className={`font-bold font-mono ${
-                          pr.cscore > 28.9 ? 'text-rose-400' : pr.cscore >= 20 ? 'text-amber-400' : 'text-emerald-400'
+                          pr.cscore > 40.5 ? 'text-rose-400' : pr.cscore >= 25 ? 'text-amber-400' : 'text-emerald-400'
                         }`}>
                           {pr.cscore.toFixed(1)}
                         </span>
@@ -803,7 +803,7 @@ export const CiCdOverview: React.FC = () => {
                       <div className="w-20 h-1.5 bg-surface-secondary rounded-full overflow-hidden">
                         <div 
                           className={`h-full rounded-full ${
-                            pr.cscore > 28.9 ? 'bg-rose-500' : pr.cscore >= 20 ? 'bg-amber-500' : 'bg-emerald-500'
+                            pr.cscore > 40.5 ? 'bg-rose-500' : pr.cscore >= 25 ? 'bg-amber-500' : 'bg-emerald-500'
                           }`}
                           style={{ width: `${Math.min(100, Math.max(5, pr.cscore))}%` }}
                         />

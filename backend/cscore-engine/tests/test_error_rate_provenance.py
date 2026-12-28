@@ -291,7 +291,7 @@ def test_multiservice_batch_independent_completeness_and_report(monkeypatch, tmp
 def test_dockerfile_phase3_compatibility_cpu_mem_and_model_contract(monkeypatch, tmp_path):
     """Req 12, 13, 14: Dockerfile Phase 3 remains compatible, CPU/Mem are reporting-only, and model/scaler/threshold contract is untouched."""
     # Req 14: Contract check
-    assert THRESHOLD == 28.9
+    assert THRESHOLD == 40.5
     assert MODEL_FEATURES == [
         "commit_freq", "co_deploy_rate", "coupling_index",
         "api_changes", "downstream_count", "blast_radius",

@@ -157,8 +157,8 @@ def test_unsupported_dynamic_routes_and_missing_spec_never_verified_zero(monkeyp
 
 
 def test_multiservice_phase2_isolation_and_contract_preserved(monkeypatch, tmp_path):
-    """Req 15, 16, 17: Multi-service Phase 2 results stay isolated and model/scaler/threshold contract is untouched."""
-    assert THRESHOLD == 28.9
+    """Req 15, 16, 17: Multi-service Phase 2 results stay isolated and model/threshold contract is preserved."""
+    assert THRESHOLD == 40.5
     assert len(MODEL_FEATURES) == 10
     assert FEATURE_NAMES[2:4] == ["api_changes", "downstream_count"]
 

@@ -1,10 +1,10 @@
-"""Strict Shadow Mode predictor for candidate research ML models.
+"""Strict Shadow Mode predictor for non-authoritative research comparison models.
 
 - Disabled by default (`CSCORE_SHADOW_MODELS_ENABLED=false`).
-- Lazy-loads candidate artifacts only when enabled and invoked.
-- Passes raw, unscaled `MODEL_FEATURES` (never applies production `MinMaxScaler`).
-- Uses each candidate's calibrated threshold from `metadata.json` (`0.405`, `0.425`, `0.360`).
-- Isolates load/inference errors per model so production scoring is never affected.
+- Lazy-loads non-authoritative comparison artifacts (Random Forest, Research XGBoost) only when enabled.
+- Passes raw, unscaled `MODEL_FEATURES` directly.
+- Uses each candidate's calibrated threshold from `metadata.json` (`0.425`, `0.360`).
+- Isolates load/inference errors per model so production Logistic Regression scoring is never affected.
 """
 import json
 import math
@@ -20,13 +20,11 @@ from app.core import config
 from app.core.config import MODEL_FEATURES
 
 AUDITED_CANDIDATE_THRESHOLDS = {
-    "Logistic Regression": 0.405,
     "Random Forest": 0.425,
     "XGBoost": 0.360,
 }
 
 _CANDIDATE_SPECS = (
-    ("logistic_regression", "Logistic Regression", "logistic_regression.joblib", "joblib"),
     ("random_forest", "Random Forest", "random_forest.joblib", "joblib"),
     ("xgboost", "XGBoost", "xgboost_model.json", "xgb_json"),
 )

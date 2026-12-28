@@ -488,8 +488,19 @@ def complete_runner_phase3_job(
             if job.get("installation_id")
             else {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "breaking_messages": [], "downstream_services": []}
         )
-    except Exception:
-        p2 = {"api_changes": 0, "downstream_count": 0, "blast_radius": 0, "breaking_messages": [], "downstream_services": []}
+    except Exception as exc:
+        p2 = {
+            "api_changes": 0,
+            "downstream_count": 0,
+            "blast_radius": 0,
+            "breaking_messages": [],
+            "downstream_services": [],
+            "spec_status": "comparison_error",
+            "spec_deleted": False,
+            "breaking_without_known_consumers": False,
+            "blast_radius_evidence_complete": False,
+            "limitations": [f"Phase 2 error: {exc}"],
+        }
 
     full_features = {
         "commit_freq": p1.get("commit_freq", 0.0),

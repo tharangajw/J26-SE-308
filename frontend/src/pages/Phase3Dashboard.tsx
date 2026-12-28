@@ -230,7 +230,7 @@ export const Phase3Dashboard: React.FC = () => {
   };
   const liveLogs = data?.liveLogs?.logs ?? [];
   const cscore = latest?.cscore ?? 0;
-  const threshold = latest?.threshold ?? 28.9;
+  const threshold = latest?.threshold ?? 40.5;
   const decision = latest?.decision ?? 'PROCEED';
 
   const prCommentReason = latest
@@ -287,11 +287,11 @@ export const Phase3Dashboard: React.FC = () => {
                 Phase 3: Runtime Topology &amp; Infrastructure Monitor
               </h1>
               <span className="text-amber-400 border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 rounded text-xs font-mono">
-                Canary Sandbox + XGBoost Gate
+                Canary Sandbox + Logistic Regression Gate
               </span>
             </div>
             <p className="text-[11px] text-text-muted uppercase tracking-widest mt-1">
-              Ephemeral KinD/vcluster Sandbox • OpenTelemetry Collector • Prometheus Metrics • 28.9% Gate
+              Ephemeral KinD/vcluster Sandbox • OpenTelemetry Collector • Prometheus Metrics • 40.5% Gate
             </p>
           </div>
         </div>
@@ -715,7 +715,7 @@ export const Phase3Dashboard: React.FC = () => {
         {/* Right Column (4 cols): Step 4 Brain (10-Feature Vector) + Step 5 GitHub PR Action */}
         <div className="lg:col-span-4 flex flex-col gap-6">
 
-          {/* 1. Step 4: The Brain — 10-Feature Vector & XGBoost Inference */}
+          {/* 1. Step 4: The Brain — 10-Feature Vector & Logistic Regression Inference */}
           <div className="bg-surface border border-border rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -725,7 +725,7 @@ export const Phase3Dashboard: React.FC = () => {
                 </span>
               </div>
               <span className="text-[10px] font-mono text-brand-primary bg-brand-primary/10 px-2 py-0.5 rounded border border-brand-primary/20">
-                xgboost_c_score_model.pkl
+                logistic_regression.joblib
               </span>
             </div>
 

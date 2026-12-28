@@ -1,5 +1,5 @@
 """Runs the full tri-phase analysis for one Pull Request:
-Phase 1 -> Phase 2 -> Phase 3 -> XGBoost + Hybrid Governance -> GitHub Check."""
+Phase 1 -> Phase 2 -> Phase 3 -> Logistic Regression + Hybrid Governance -> GitHub Check."""
 import re
 import time
 import traceback
@@ -151,7 +151,20 @@ def evaluate_service_risk(
                 "features": features,
             }
         else:
-            result = predict_cscore(features)
+            try:
+                result = predict_cscore(features)
+            except Exception as exc:
+                result = {
+                    "cscore": None,
+                    "ml_cscore": None,
+                    "threshold": THRESHOLD,
+                    "decision": "INCOMPLETE",
+                    "ml_decision": None,
+                    "governance_overrides": ["ml_prediction_error"],
+                    "coupling_warning": False,
+                    "phase3_error": f"Production model prediction error: {exc}",
+                    "features": features,
+                }
     elif execution_failed:
         # Never call ML scorer or emit LOW_RISK on Docker execution failure
         result = {
@@ -189,7 +202,20 @@ def evaluate_service_risk(
             "features": features,
         }
     else:
-        result = predict_cscore(features)
+        try:
+            result = predict_cscore(features)
+        except Exception as exc:
+            result = {
+                "cscore": None,
+                "ml_cscore": None,
+                "threshold": THRESHOLD,
+                "decision": "INCOMPLETE",
+                "ml_decision": None,
+                "governance_overrides": ["ml_prediction_error"],
+                "coupling_warning": False,
+                "phase3_error": f"Production model prediction error: {exc}",
+                "features": features,
+            }
 
     # Fail closed on incomplete/invalid/unverified Phase 2 contract evidence: never emit LOW_RISK
     if result["decision"] in ("LOW_RISK", "INCOMPLETE") and (

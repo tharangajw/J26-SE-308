@@ -823,7 +823,7 @@ def test_resource_usage_validation_github_report_and_risk_isolation(monkeypatch,
     assert "- **Status:** Unavailable" in captured_reports[1]
 
     # Direct build_report check for unavailable without fabricating zeros
-    empty_report = build_report("svc", {"decision": "INCOMPLETE", "threshold": 28.9, "features": {"commit_freq": 0, "co_deploy_rate": 0}}, {"coupling_index": 0.0}, {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []})
+    empty_report = build_report("svc", {"decision": "INCOMPLETE", "threshold": 40.5, "features": {"commit_freq": 0, "co_deploy_rate": 0}}, {"coupling_index": 0.0}, {"blast_radius": 0, "api_changes": 0, "downstream_count": 0, "downstream_services": [], "breaking_messages": []})
     assert "### Runtime Resource Analysis (Informational Only)" in empty_report
     assert "- **CPU:** Unavailable" in empty_report
 

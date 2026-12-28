@@ -1045,6 +1045,7 @@ def _run_docker_ephemeral_sandbox(
         tested = 0
         failed_5xx = 0
         client_4xx = 0
+        conn_failed = 0
         target_port = os.environ.get("CSCORE_SANDBOX_PORT", "8080")
         probe_urls = " ".join(f"http://{container_name}:{target_port}{path}" for _, path in routes)
         probe_res = subprocess.run(
@@ -1063,12 +1064,16 @@ def _run_docker_ephemeral_sandbox(
             if not code_str.isdigit():
                 continue
             code = int(code_str)
-            if code > 0:
+            if code == 0:
+                conn_failed += 1
+            elif code >= 500:
                 tested += 1
-            if code >= 500 or code == 0:
                 failed_5xx += 1
             elif 400 <= code < 500:
+                tested += 1
                 client_4xx += 1
+            else:
+                tested += 1
 
         stats_res = subprocess.run(
             ["docker", "stats", container_name, "--no-stream", "--format", "{{.CPUPerc}} {{.MemPerc}}"],
@@ -1086,6 +1091,7 @@ def _run_docker_ephemeral_sandbox(
             "total_requests": tested,
             "http_5xx_count": failed_5xx,
             "http_4xx_count": client_4xx,
+            "connection_failures": conn_failed,
             "error_rate_origin": "probe_derived" if tested > 0 else "unavailable",
             "cpu_denominator": "docker_cgroup_cpu_limit_pct",
             "mem_denominator": "docker_cgroup_mem_limit_pct",
@@ -1107,6 +1113,7 @@ def _run_docker_ephemeral_sandbox(
                 "discovered": len(routes),
                 "tested": tested,
                 "failed": failed_5xx,
+                "connection_failures": conn_failed,
                 "note": "Internal bridge network route smoke-probing with OTel sidecar.",
             },
         }

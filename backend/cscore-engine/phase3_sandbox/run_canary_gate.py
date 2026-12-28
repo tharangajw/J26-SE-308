@@ -1,11 +1,11 @@
-"""Phase 3 CI/CD Canary Sandbox Runner & 28.9% Gatekeeper.
+"""Phase 3 CI/CD Canary Sandbox Runner & 40.5% Gatekeeper.
 
 Implements the 5-step Phase 3 pipeline:
   1. Ephemeral Sandbox Spin-Up (KinD / vcluster namespace) + guaranteed teardown
   2. OpenTelemetry & Prometheus Instrumentation attachment
   3. Controlled Traffic & Fault-Injection Scenarios
   4. FastAPI Telemetry Ingestion & 10-Feature Mapping (POST /v1/telemetry)
-  5. XGBoost C-Score Calculation & 28.9% Pipeline Gate (exit 1 on > 28.9%)
+  5. Logistic Regression C-Score Calculation & 40.5% Pipeline Gate (exit 1 on > 40.5%)
 
 Usage:
   python phase3_sandbox/run_canary_gate.py --service order-service --scenario healthy
@@ -26,7 +26,7 @@ import requests
 
 ENGINE_DIR = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = Path(__file__).resolve().parent / "sandbox-manifests.yaml"
-THRESHOLD = 28.9
+THRESHOLD = 40.5
 
 
 def _run_cmd(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:

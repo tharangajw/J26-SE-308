@@ -17,11 +17,10 @@ def _load_env_file():
 
 _load_env_file()
 
-MODEL_PATH = os.path.join(BASE_DIR, "models", "xgboost_c_score_model.pkl")
-SCALER_PATH = os.path.join(BASE_DIR, "models", "minmax_scaler.pkl")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "logistic_regression.joblib")
 
-# EXACT feature order the XGBoost model & MinMaxScaler were trained with.
-# Note: 'coupling_index' here is the raw interaction (commit_freq * co_deploy_rate, max=25.306),
+# EXACT feature order the Logistic Regression Pipeline (StandardScaler + LogisticRegression) was trained with.
+# Note: 'coupling_index' here is the raw interaction (commit_freq * co_deploy_rate),
 # distinct from the normalized [0,1] advisory_coupling_index used in Phase 1 & dashboards.
 MODEL_FEATURES = [
     "commit_freq", "co_deploy_rate", "coupling_index",
@@ -37,7 +36,8 @@ GITHUB_PRIVATE_KEY_PATH = os.path.join(
 )
 
 # C-Score (0-100% scale) > THRESHOLD -> High Risk (pipeline fails)
-THRESHOLD = float(os.environ.get("CSCORE_THRESHOLD", 28.9))
+# Calibrated via 5-fold stratified OOF CV on V2 X_train (max MCC=0.2835 at p=0.405 -> 40.5%)
+THRESHOLD = float(os.environ.get("CSCORE_THRESHOLD", 40.5))
 
 # CORS allowed origins (comma-separated, defaults to local dev origins; '*' disables credentials)
 CORS_ORIGINS = [

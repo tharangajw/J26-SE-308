@@ -99,10 +99,10 @@ def test_telemetry_ingestion_and_289_gate():
         x_cscore_api_key=None,
     )
     assert h_data["gate_action"] == "PROCEED"
-    assert h_data["cscore"] <= 28.9
+    assert h_data["cscore"] <= 40.5
     assert h_data["warning"] is None
 
-    # 2. Pod crash / OOM canary -> ABORT (> 28.9%)
+    # 2. Pod crash / OOM canary -> ABORT (> 40.5%)
     c_data = ingest_telemetry(
         TelemetryIngestRequest(
             service_name="order-service",
@@ -119,7 +119,7 @@ def test_telemetry_ingestion_and_289_gate():
         x_cscore_api_key=None,
     )
     assert c_data["gate_action"] == "ABORT"
-    assert c_data["cscore"] > 28.9
+    assert c_data["cscore"] > 40.5
     assert c_data["warning"] is not None
 
     # 3. Dashboard reflects live ingested data
@@ -198,7 +198,7 @@ def test_http_500_fault_triggers_high_risk(monkeypatch):
     )
     assert res["features"]["error_rate_pct"] >= 25.0
     score = predict_cscore(res["features"])
-    assert score["cscore"] > 28.9
+    assert score["cscore"] > 40.5
     assert score["decision"] == "HIGH_RISK"
 
 
