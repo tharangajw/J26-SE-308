@@ -20,7 +20,9 @@ import requests
 import yaml
 
 from app.core import db
+from app.core.provenance import RepoScanCache, make_provenance
 from app.github.client import API, get_installation_token
+from app.phases.adapters import DEFAULT_ADAPTER_REGISTRY
 from app.phases.discovery import (
     COMPOSE_FILENAMES,
     INFRA_COMPOSE_NAMES,
@@ -223,14 +225,148 @@ def _extract_env_urls(cfg: dict) -> list[str]:
     return [str(v) for v in vals if v is not None]
 
 
+def _discover_infra_dependencies(
+    installation_id: int,
+    full_name: str,
+    ref: str,
+    scan_cache: Optional["RepoScanCache"] = None,
+) -> dict[str, Any]:
+    """Scan Kubernetes, Helm, and Terraform manifests for service-to-service references."""
+    from app.github.client import gh_get
+    from app.core.provenance import RepoScanCache as _RepoScanCache
+
+    cache = scan_cache or _RepoScanCache()
+    try:
+        tree_paths = cache.get_tree(
+            full_name,
+            ref,
+            lambda: [
+                item["path"]
+                for item in (
+                    gh_get(installation_id, f"/repos/{full_name}/git/trees/{ref}", params={"recursive": "1"}).get("tree", [])
+                )
+                if item.get("type") == "blob" and item.get("path")
+            ],
+        )
+    except Exception:
+        return {"found_manifests": False, "edges": [], "filtered_infrastructure": set(), "limitations": []}
+
+    infra_paths = [
+        p for p in tree_paths
+        if (
+            p.endswith((".yaml", ".yml", ".tf"))
+            and (
+                any(seg in p.lower() for seg in ("k8s/", "kubernetes/", "helm/", "charts/", "manifests/", "deploy/", "terraform/"))
+                or p.lower().endswith(("chart.yaml", "values.yaml", "deployment.yaml", "deployment.yml", "main.tf"))
+            )
+        )
+    ]
+    if not infra_paths:
+        return {"found_manifests": False, "edges": [], "filtered_infrastructure": set(), "limitations": []}
+
+    edges: dict[tuple[str, str], dict[str, Any]] = {}
+    filtered_infra: set[str] = set()
+    limitations: list[str] = []
+    known_services: set[str] = set()
+    parsed_docs: list[tuple[str, Any]] = []
+
+    for path in infra_paths[:40]:
+        content = cache.get_file(
+            full_name, ref, path, lambda p=path: fetch_file(installation_id, full_name, p, ref)
+        )
+        if not content:
+            continue
+        if path.endswith(".tf"):
+            # Extract explicit service URL/host references from Terraform blocks
+            consumer = path.split("/")[0] if "/" in path else "terraform"
+            for m in re.finditer(r"https?://([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})(?::\d+)?", content):
+                target = m.group(1).lower()
+                if is_infrastructure_service(target):
+                    filtered_infra.add(target)
+                elif target != consumer:
+                    edges[(consumer, target)] = {
+                        "consumer": consumer,
+                        "provider": target,
+                        "evidence_type": "terraform_ref",
+                        "raw_target": m.group(0),
+                    }
+            continue
+
+        try:
+            for doc in yaml.safe_load_all(content):
+                if isinstance(doc, dict):
+                    parsed_docs.append((path, doc))
+                    meta = doc.get("metadata") or {}
+                    if isinstance(meta, dict) and meta.get("name"):
+                        known_services.add(str(meta["name"]).strip().lower())
+        except Exception:
+            limitations.append(f"Failed to parse infra manifest {path}.")
+
+    for path, doc in parsed_docs:
+        kind = str(doc.get("kind") or "").lower()
+        meta = doc.get("metadata") or {}
+        consumer = str(meta.get("name") or "").strip().lower() if isinstance(meta, dict) else ""
+        if not consumer and "/" in path:
+            parts = path.split("/")
+            consumer = parts[-2].lower() if len(parts) >= 2 else ""
+        if not consumer or is_infrastructure_service(consumer):
+            continue
+
+        evidence_type = "helm_ref" if ("helm" in path.lower() or "charts" in path.lower() or path.lower().endswith("values.yaml")) else "k8s_env_ref"
+        if kind in ("deployment", "statefulset", "daemonset", "job", "cronjob") or "spec" in doc:
+            spec = doc.get("spec") or {}
+            template = (spec.get("template") or {}) if isinstance(spec, dict) else {}
+            pod_spec = (template.get("spec") or {}) if isinstance(template, dict) else {}
+            containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
+            if isinstance(containers, list):
+                for c in containers:
+                    if not isinstance(c, dict):
+                        continue
+                    for env_item in (c.get("env") or []):
+                        if not isinstance(env_item, dict):
+                            continue
+                        val = str(env_item.get("value") or "")
+                        for m in re.finditer(r"[a-zA-Z][a-zA-Z0-9+.-]*://([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})(?::\d+)?", val):
+                            target = m.group(1).lower()
+                            if is_infrastructure_service(target):
+                                filtered_infra.add(target)
+                            elif target != consumer:
+                                edges[(consumer, target)] = {
+                                    "consumer": consumer,
+                                    "provider": target,
+                                    "evidence_type": evidence_type,
+                                    "raw_target": val,
+                                }
+                        # Also match K8s DNS names: <svc>.<ns>.svc.cluster.local
+                        for m in re.finditer(r"\b([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})\.[a-zA-Z0-9_-]+\.svc\.cluster\.local\b", val):
+                            target = m.group(1).lower()
+                            if is_infrastructure_service(target):
+                                filtered_infra.add(target)
+                            elif target != consumer:
+                                edges[(consumer, target)] = {
+                                    "consumer": consumer,
+                                    "provider": target,
+                                    "evidence_type": evidence_type,
+                                    "raw_target": val,
+                                }
+
+    return {
+        "found_manifests": True,
+        "edges": list(edges.values()),
+        "filtered_infrastructure": sorted(filtered_infra),
+        "limitations": limitations,
+    }
+
+
 def discover_dependencies_detailed(
     installation_id,
     full_name,
     repo_id,
     ref=None,
     persist: bool = True,
+    scan_cache: Optional["RepoScanCache"] = None,
 ) -> dict[str, Any]:
-    """Discover declared/potential dependencies from Compose files and reconcile safely."""
+    """Discover declared/potential dependencies from Compose, Kubernetes, Helm, or Terraform files."""
     limitations: list[str] = []
     discovered_edges: dict[tuple[str, str], dict[str, Any]] = {}
     external_dependencies: list[dict[str, str]] = []
@@ -263,6 +399,32 @@ def discover_dependencies_detailed(
         }
 
     if not content:
+        infra_res = _discover_infra_dependencies(installation_id, full_name, ref, scan_cache=scan_cache)
+        if infra_res["found_manifests"]:
+            infra_edges = infra_res["edges"]
+            reconciled_removed = 0
+            if persist and repo_id is not None:
+                try:
+                    existing_edges = db.get_all_dependencies(repo_id)
+                    existing_pairs = {(e["consumer"], e["provider"]) for e in existing_edges}
+                    new_pairs = {(e["consumer"], e["provider"]) for e in infra_edges}
+                    for e in infra_edges:
+                        db.upsert_dependency(repo_id, e["consumer"], e["provider"])
+                    stale = existing_pairs - new_pairs
+                    for c, p in stale:
+                        db.delete_dependency(repo_id, c, p)
+                    reconciled_removed = len(stale)
+                except Exception:
+                    pass
+            return {
+                "discovered_count": len(infra_edges),
+                "edges": infra_edges,
+                "external_dependencies": [],
+                "filtered_infrastructure": infra_res["filtered_infrastructure"],
+                "reconciled_removed": reconciled_removed,
+                "status": "complete",
+                "limitations": infra_res["limitations"],
+            }
         return {
             "discovered_count": 0,
             "edges": [],
@@ -270,7 +432,7 @@ def discover_dependencies_detailed(
             "filtered_infrastructure": [],
             "reconciled_removed": 0,
             "status": "no_compose_file",
-            "limitations": [f"No Compose file ({', '.join(COMPOSE_FILENAMES)}) found at ref '{ref}'."],
+            "limitations": [f"No Compose or Kubernetes/Helm/Terraform manifests found at ref '{ref}'."],
         }
 
     try:
@@ -298,14 +460,35 @@ def discover_dependencies_detailed(
         }
 
     services = data["services"]
-    service_lookup = {s.lower(): s for s in services if isinstance(s, str)}
+    compose_to_canonical: dict[str, str] = {}
+    for svc_key, cfg in services.items():
+        if not isinstance(svc_key, str):
+            continue
+        canonical = svc_key
+        if isinstance(cfg, dict):
+            build_val = cfg.get("build")
+            raw_ctx = build_val.get("context") if isinstance(build_val, dict) else (build_val if isinstance(build_val, str) else None)
+            if isinstance(raw_ctx, str):
+                cleaned_ctx = raw_ctx.strip().replace("\\", "/")
+                while cleaned_ctx.startswith("./"):
+                    cleaned_ctx = cleaned_ctx[2:]
+                cleaned_ctx = cleaned_ctx.strip("/")
+                if cleaned_ctx and cleaned_ctx != ".":
+                    canonical = cleaned_ctx
+        compose_to_canonical[svc_key] = canonical
+
+    service_lookup = {s.lower(): compose_to_canonical.get(s, s) for s in services if isinstance(s, str)}
 
     def record_edge(consumer: str, provider: str, ev_type: str):
-        key = (consumer, provider)
+        c_name = compose_to_canonical.get(consumer, consumer)
+        p_name = compose_to_canonical.get(provider, provider)
+        if c_name == p_name:
+            return
+        key = (c_name, p_name)
         if key not in discovered_edges:
             discovered_edges[key] = {
-                "consumer": consumer,
-                "provider": provider,
+                "consumer": c_name,
+                "provider": p_name,
                 "evidence_type": ev_type,
                 "evidence_types": [ev_type],
             }
@@ -949,33 +1132,49 @@ def _resolve_commit_sha(installation_id: int, full_name: str, ref: str) -> Optio
         return None
 
 
+_MULTI_STACK_SOURCE_EXTS = (".java", ".kt", ".js", ".ts", ".mjs", ".py", ".go", ".cs", ".csproj", ".sln")
+_MULTI_STACK_MANIFEST_NAMES = {"package.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "requirements.txt", "go.mod"}
+
+
 def _list_service_controller_files(
     installation_id: int,
     full_name: str,
     service: str,
     ref: str,
+    scan_cache: Optional[RepoScanCache] = None,
 ) -> Optional[list[str]]:
-    """List non-test, non-generated .java/.kt source files for a service at exact ref via GitHub Git Trees API."""
-    try:
-        from app.github.client import gh_get
-        tree_resp = gh_get(installation_id, f"/repos/{full_name}/git/trees/{ref}", params={"recursive": "1"})
-    except Exception:
-        return None
-    tree = tree_resp.get("tree") if isinstance(tree_resp, dict) else None
-    if not isinstance(tree, list):
-        return None
+    """List non-test, non-generated source & manifest files for a service at exact ref via GitHub Git Trees API."""
+    def _fetch_tree_paths() -> Optional[list[str]]:
+        try:
+            from app.github.client import gh_get
+            tree_resp = gh_get(installation_id, f"/repos/{full_name}/git/trees/{ref}", params={"recursive": "1"})
+        except Exception:
+            return None
+        tree = tree_resp.get("tree") if isinstance(tree_resp, dict) else None
+        if not isinstance(tree, list):
+            return None
+        return [str(item.get("path") or "") for item in tree if item.get("type") == "blob" and item.get("path")]
+
+    if scan_cache is not None:
+        sentinel: list[str] = []
+        raw_paths = scan_cache.get_tree(full_name, ref, lambda: _fetch_tree_paths() or sentinel)
+        if not raw_paths:
+            return None
+    else:
+        raw_paths = _fetch_tree_paths()
+        if raw_paths is None:
+            return None
+
     prefix = "" if service in ("", ".") else f"{service}/"
     paths: list[str] = []
-    for item in tree:
-        if item.get("type") != "blob":
-            continue
-        p = str(item.get("path") or "")
+    for p in raw_paths:
         if prefix and not p.startswith(prefix):
             continue
-        if not (p.endswith(".java") or p.endswith(".kt")):
+        fname = p.rsplit("/", 1)[-1]
+        if not (p.endswith(_MULTI_STACK_SOURCE_EXTS) or fname in _MULTI_STACK_MANIFEST_NAMES):
             continue
         norm_p = f"/{p}"
-        if any(excl in norm_p for excl in ("/src/test/", "/target/", "/build/", "/generated/")):
+        if any(excl in norm_p for excl in ("/src/test/", "/tests/", "/__tests__/", "/target/", "/build/", "/generated/", "/node_modules/")):
             continue
         paths.append(p)
     return sorted(paths)
@@ -988,14 +1187,16 @@ def _run_source_api_inventory_fallback(
     base_branch: str,
     head_sha: str,
     base_sha: Optional[str] = None,
+    scan_cache: Optional[RepoScanCache] = None,
 ) -> dict[str, Any]:
-    """Fallback static Spring Boot API inventory comparison using immutable base and head SHAs."""
+    """Fallback static multi-stack API inventory comparison using immutable base and head SHAs."""
     resolved_base_sha = base_sha or _resolve_commit_sha(installation_id, full_name, base_branch)
     if not resolved_base_sha or not head_sha:
         return {
             "spec_status": "missing",
             "api_changes": 0,
             "breaking_messages": [],
+            "adapter_dependencies": [],
             "metadata": {
                 "source_type": "unavailable",
                 "controllers_examined": 0,
@@ -1016,6 +1217,7 @@ def _run_source_api_inventory_fallback(
             "spec_status": "missing",
             "api_changes": 0,
             "breaking_messages": [],
+            "adapter_dependencies": [],
             "metadata": {
                 "source_type": "unavailable",
                 "controllers_examined": 0,
@@ -1033,24 +1235,48 @@ def _run_source_api_inventory_fallback(
     base_paths = base_paths[:MAX_SOURCE_FILES]
     head_paths = head_paths[:MAX_SOURCE_FILES]
 
+    def _cached_fetch(p: str, ref_sha: str) -> Optional[str]:
+        if scan_cache is not None:
+            return scan_cache.get_file(full_name, ref_sha, p, lambda: fetch_file(installation_id, full_name, p, ref_sha))
+        return fetch_file(installation_id, full_name, p, ref_sha)
+
     base_files: dict[str, str] = {}
     head_files: dict[str, str] = {}
     fetch_skipped = False
     for p in base_paths:
-        txt = fetch_file(installation_id, full_name, p, resolved_base_sha)
+        txt = _cached_fetch(p, resolved_base_sha)
         if txt is not None:
             base_files[p] = txt
         else:
             fetch_skipped = True
     for p in head_paths:
-        txt = fetch_file(installation_id, full_name, p, head_sha)
+        txt = _cached_fetch(p, head_sha)
         if txt is not None:
             head_files[p] = txt
         else:
             fetch_skipped = True
 
-    base_inv = extract_spring_boot_api_inventory(base_files)
-    head_inv = extract_spring_boot_api_inventory(head_files)
+    head_match = DEFAULT_ADAPTER_REGISTRY.detect_adapter(head_paths, file_contents=head_files, service_dir=service)
+    base_match = DEFAULT_ADAPTER_REGISTRY.detect_adapter(base_paths, file_contents=base_files, service_dir=service)
+    adapter_id = head_match.adapter_id if head_match.adapter_id != "generic" else base_match.adapter_id
+
+    adapter = DEFAULT_ADAPTER_REGISTRY.get_adapter(adapter_id)
+    base_route_inv = adapter.extract_routes(base_files)
+    head_route_inv = adapter.extract_routes(head_files)
+    head_dep_ev = adapter.extract_dependencies(head_files, service)
+
+    base_inv = {
+        "controllers_examined": base_route_inv.controllers_examined,
+        "routes": base_route_inv.routes,
+        "route_count": base_route_inv.route_count,
+        "unsupported_patterns": base_route_inv.unsupported_patterns,
+    }
+    head_inv = {
+        "controllers_examined": head_route_inv.controllers_examined,
+        "routes": head_route_inv.routes,
+        "route_count": head_route_inv.route_count,
+        "unsupported_patterns": head_route_inv.unsupported_patterns,
+    }
     total_controllers = base_inv["controllers_examined"] + head_inv["controllers_examined"]
     total_routes = base_inv["route_count"] + head_inv["route_count"]
     diff = compare_api_inventories(base_inv, head_inv)
@@ -1059,28 +1285,31 @@ def _run_source_api_inventory_fallback(
     if fetch_skipped:
         diff["unsupported_patterns"].append("One or more source files could not be fetched; coverage is partial")
 
-    if total_controllers == 0 and not diff["unsupported_patterns"]:
+    if adapter_id == "generic" or (total_controllers == 0 and not diff["unsupported_patterns"]):
         return {
             "spec_status": "missing",
             "api_changes": 0,
             "breaking_messages": [],
+            "adapter_dependencies": head_dep_ev.edges,
             "metadata": {
-                "source_type": "unavailable",
+                "source_type": "generic_fallback" if adapter_id == "generic" else "unavailable",
+                "adapter_id": adapter_id,
                 "controllers_examined": 0,
                 "routes_discovered": 0,
                 "breaking_changes_detected": 0,
-                "unsupported_patterns": [],
+                "unsupported_patterns": diff["unsupported_patterns"],
                 "base_ref": base_branch,
                 "base_sha": resolved_base_sha,
                 "head_sha": head_sha,
             },
-            "limitations": [f"No OpenAPI specification or supported Spring Boot controllers found for '{service}'."],
+            "limitations": [f"No OpenAPI specification or supported route controllers found for '{service}' (adapter={adapter_id})."],
         }
 
     partial = bool(diff["unsupported_patterns"]) or (total_controllers > 0 and total_routes == 0)
     spec_status = "source_inferred_partial" if partial else "source_inferred"
+    source_type = "spring_boot_static_annotations" if adapter_id == "java_spring" else f"{adapter_id}_static_routes"
     limitations = [
-        f"OpenAPI specification absent for '{service}'; used static Spring Boot source inventory "
+        f"OpenAPI specification absent for '{service}'; used static {adapter.display_name} route inventory "
         "(cannot verify nested DTO/response-schema equivalence with full OpenAPI contracts)."
     ]
     if diff["unsupported_patterns"]:
@@ -1091,8 +1320,10 @@ def _run_source_api_inventory_fallback(
         "api_changes": diff["api_changes"],
         "breaking_messages": diff["breaking_messages"],
         "breaking_changes": diff["breaking_changes"],
+        "adapter_dependencies": head_dep_ev.edges,
         "metadata": {
-            "source_type": "spring_boot_static_annotations",
+            "source_type": source_type,
+            "adapter_id": adapter_id,
             "controllers_examined": max(base_inv["controllers_examined"], head_inv["controllers_examined"]),
             "routes_discovered": head_inv["route_count"],
             "base_routes_discovered": base_inv["route_count"],
@@ -1106,54 +1337,168 @@ def _run_source_api_inventory_fallback(
     }
 
 
+def _service_tokens_for_openapi(service: str) -> set[str]:
+    """Derive normalized path/tag tokens for scoping a shared OpenAPI spec to a service."""
+    leaf = service.strip("/").split("/")[-1].lower()
+    tokens: set[str] = {leaf}
+    for sep_base in (leaf, leaf.replace("_", "-")):
+        tokens.add(sep_base)
+        for suffix in ("_service", "-service", "_svc", "-svc", "_api", "-api"):
+            if sep_base.endswith(suffix) and len(sep_base) > len(suffix):
+                stem = sep_base[: -len(suffix)]
+                tokens.add(stem)
+                if not stem.endswith("s"):
+                    tokens.add(f"{stem}s")
+    return {t for t in tokens if t}
+
+
+def _validate_and_scope_openapi_spec(
+    raw_text: str,
+    service: str,
+    *,
+    is_shared_root: bool,
+) -> tuple[bool, Optional[str], dict[str, Any]]:
+    """Validate OpenAPI/Swagger YAML/JSON and scope shared root specs to `service`."""
+    try:
+        doc = yaml.safe_load(raw_text)
+    except Exception as exc:
+        return False, None, {"valid": False, "reason": f"yaml_parse_error: {exc}"}
+
+    if not isinstance(doc, dict):
+        return False, None, {"valid": False, "reason": "not_a_mapping"}
+    openapi_ver = str(doc.get("openapi") or "")
+    swagger_ver = str(doc.get("swagger") or "")
+    if not (openapi_ver.startswith("3.") or swagger_ver.startswith("2.")):
+        return False, None, {"valid": False, "reason": "missing_openapi_or_swagger_version"}
+    paths = doc.get("paths")
+    if not isinstance(paths, dict):
+        return False, None, {"valid": False, "reason": "missing_paths_object"}
+
+    if not is_shared_root:
+        return True, raw_text, {"valid": True, "scope": "service_local", "scoped_paths": len(paths)}
+
+    tokens = _service_tokens_for_openapi(service)
+    scoped_paths: dict[str, Any] = {}
+    for route_path, path_item in paths.items():
+        if not isinstance(route_path, str):
+            continue
+        segs = [s.lower() for s in route_path.strip("/").split("/") if s]
+        # Match direct prefix (/orders, /order_service) or versioned prefix (/api/orders, /api/v1/orders)
+        prefix_match = any(
+            seg in tokens
+            for seg in segs[:3]
+            if seg not in ("api", "v1", "v2", "v3")
+        )
+        tag_match = False
+        if isinstance(path_item, dict):
+            for op in path_item.values():
+                if isinstance(op, dict) and isinstance(op.get("tags"), list):
+                    for tag in op["tags"]:
+                        norm_tag = str(tag).strip().lower().replace(" ", "_").replace("-", "_")
+                        if any(t.replace("-", "_") == norm_tag or t.replace("-", "_") in norm_tag for t in tokens):
+                            tag_match = True
+                            break
+        if prefix_match or tag_match:
+            scoped_paths[route_path] = path_item
+
+    if not scoped_paths:
+        return False, None, {"valid": True, "scope": "root_shared_unmatched", "scoped_paths": 0}
+
+    scoped_doc = dict(doc)
+    scoped_doc["paths"] = scoped_paths
+    return True, yaml.safe_dump(scoped_doc, sort_keys=False), {
+        "valid": True,
+        "scope": "root_shared_scoped",
+        "scoped_paths": len(scoped_paths),
+    }
+
+
 def _discover_openapi_specs(
     installation_id: int,
     full_name: str,
     service: str,
     base_branch: str,
     head_sha: str,
+    scan_cache: Optional["RepoScanCache"] = None,
 ) -> dict[str, Any]:
-    """Locate and fetch base/head OpenAPI spec for a service without arbitrary conflicts."""
-    candidates = [f"{service}/{rel}" for rel in OPENAPI_CANDIDATE_PATHS]
-    for path in candidates:
-        try:
-            old_text = fetch_file(installation_id, full_name, path, base_branch)
-            new_text = fetch_file(installation_id, full_name, path, head_sha)
-        except Exception as exc:
-            return {
-                "selected_path": path,
-                "old_text": None,
-                "new_text": None,
-                "status": "fetch_error",
-                "spec_deleted": False,
-                "error": f"Failed to fetch '{path}': {exc}",
-            }
+    """Locate and fetch base/head OpenAPI spec (service-local priority, then scoped root fallback)."""
+    def _fetch(path: str, ref: str) -> Optional[str]:
+        if scan_cache is not None:
+            return scan_cache.get_file(full_name, ref, path, lambda p=path, r=ref: fetch_file(installation_id, full_name, p, r))
+        return fetch_file(installation_id, full_name, path, ref)
 
-        if old_text is not None or new_text is not None:
-            if old_text is not None and new_text is None:
+    candidate_groups = [
+        ([(f"{service}/{rel}", False) for rel in OPENAPI_CANDIDATE_PATHS]),
+        ([(rel, True) for rel in OPENAPI_CANDIDATE_PATHS]),
+    ]
+    for group in candidate_groups:
+        for path, is_shared_root in group:
+            try:
+                old_raw = _fetch(path, base_branch)
+                new_raw = _fetch(path, head_sha)
+            except Exception as exc:
                 return {
                     "selected_path": path,
-                    "old_text": old_text,
+                    "old_text": None,
+                    "new_text": None,
+                    "status": "fetch_error",
+                    "spec_deleted": False,
+                    "error": f"Failed to fetch '{path}': {exc}",
+                }
+
+            if old_raw is None and new_raw is None:
+                continue
+
+            old_ok, old_scoped, old_meta = (
+                _validate_and_scope_openapi_spec(old_raw, service, is_shared_root=is_shared_root)
+                if old_raw is not None
+                else (False, None, {"reason": "missing"})
+            )
+            new_ok, new_scoped, new_meta = (
+                _validate_and_scope_openapi_spec(new_raw, service, is_shared_root=is_shared_root)
+                if new_raw is not None
+                else (False, None, {"reason": "missing"})
+            )
+
+            # For a shared root spec, skip if neither revision maps any endpoints to this service
+            if is_shared_root and not old_ok and not new_ok:
+                continue
+
+            if old_raw is not None and new_raw is None:
+                return {
+                    "selected_path": path,
+                    "old_text": old_scoped or old_raw,
                     "new_text": None,
                     "status": "missing",
                     "spec_deleted": True,
                     "error": f"OpenAPI specification '{path}' was deleted in this PR.",
                 }
-            if old_text is None and new_text is not None:
+            if old_raw is None and new_raw is not None:
                 return {
                     "selected_path": path,
                     "old_text": None,
-                    "new_text": new_text,
+                    "new_text": new_scoped or new_raw,
                     "status": "missing",
                     "spec_deleted": False,
                     "error": f"OpenAPI specification '{path}' is new (missing in base branch '{base_branch}').",
                 }
+            if not old_ok or not new_ok:
+                return {
+                    "selected_path": path,
+                    "old_text": None,
+                    "new_text": None,
+                    "status": "invalid",
+                    "spec_deleted": False,
+                    "error": f"OpenAPI specification '{path}' is invalid ({old_meta.get('reason') or new_meta.get('reason')}).",
+                }
             return {
                 "selected_path": path,
-                "old_text": old_text,
-                "new_text": new_text,
+                "old_text": old_scoped,
+                "new_text": new_scoped,
                 "status": "available",
                 "spec_deleted": False,
+                "scope": new_meta.get("scope", "service_local"),
+                "scoped_paths": new_meta.get("scoped_paths"),
                 "error": None,
             }
 
@@ -1167,11 +1512,25 @@ def _discover_openapi_specs(
     }
 
 
-def get_phase2_features(installation_id, full_name, service, repo_id, base_branch, head_sha, base_sha: Optional[str] = None):
+def get_phase2_features(
+    installation_id,
+    full_name,
+    service,
+    repo_id,
+    base_branch,
+    head_sha,
+    base_sha: Optional[str] = None,
+    scan_cache: Optional["RepoScanCache"] = None,
+):
+    from app.core.provenance import make_provenance
+    from app.phases.adapters import DEFAULT_ADAPTER_REGISTRY
+
     limitations: list[str] = []
 
     # 1. OpenAPI specification discovery & comparison (with Spring Boot source inventory fallback)
-    spec = _discover_openapi_specs(installation_id, full_name, service, base_branch, head_sha)
+    spec = _discover_openapi_specs(
+        installation_id, full_name, service, base_branch, head_sha, scan_cache=scan_cache
+    )
     api_metadata: dict[str, Any] = {
         "source_type": "openapi_verified" if spec["status"] == "available" else "unavailable",
         "controllers_examined": 0,
@@ -1193,7 +1552,7 @@ def get_phase2_features(installation_id, full_name, service, repo_id, base_branc
             limitations.append(diff_res["error"])
     elif spec["status"] == "missing" and spec["selected_path"] is None:
         fb = _run_source_api_inventory_fallback(
-            installation_id, full_name, service, base_branch, head_sha, base_sha=base_sha
+            installation_id, full_name, service, base_branch, head_sha, base_sha=base_sha, scan_cache=scan_cache
         )
         spec_status = fb["spec_status"]
         api_changes = fb["api_changes"]
@@ -1213,12 +1572,42 @@ def get_phase2_features(installation_id, full_name, service, repo_id, base_branc
     # relationships never contaminate the canonical SQLite service_registry.
     discovery_ref = head_sha or base_branch
     discovery_res = discover_dependencies_detailed(
-        installation_id, full_name, repo_id, ref=discovery_ref, persist=False
+        installation_id, full_name, repo_id, ref=discovery_ref, persist=False, scan_cache=scan_cache
     )
     limitations.extend(discovery_res["limitations"])
     edge_evidence_map = {
         (e["consumer"], e["provider"]): e for e in discovery_res["edges"]
     }
+
+    # Collect adapter-inferred source client dependencies separately (never as confirmed consumers)
+    adapter_dependencies: list[dict[str, Any]] = []
+    try:
+        file_paths = _list_service_controller_files(
+            installation_id, full_name, service, discovery_ref, scan_cache=scan_cache
+        )
+        if file_paths:
+            match = DEFAULT_ADAPTER_REGISTRY.detect_adapter(file_paths)
+            adapter = DEFAULT_ADAPTER_REGISTRY.get_adapter(match.adapter_id)
+            contents: dict[str, str] = {}
+            for p in file_paths[:20]:
+                c = (
+                    scan_cache.get_file(full_name, discovery_ref, p, lambda path=p: fetch_file(installation_id, full_name, path, discovery_ref))
+                    if scan_cache is not None
+                    else fetch_file(installation_id, full_name, p, discovery_ref)
+                )
+                if c is not None:
+                    contents[p] = c
+            dep_ev = adapter.extract_dependencies(contents, service)
+            for dep in dep_ev.edges:
+                adapter_dependencies.append({
+                    "consumer": dep.get("consumer", service),
+                    "provider": dep.get("provider"),
+                    "evidence_type": dep.get("evidence_type", "source_client_inferred"),
+                    "raw_target": dep.get("raw_target"),
+                    "source_file": dep.get("source_file"),
+                })
+    except Exception:
+        pass
 
     if discovery_res["status"] == "complete":
         all_edges = [
@@ -1250,6 +1639,51 @@ def get_phase2_features(installation_id, full_name, service, repo_id, base_branc
         and discovery_res["status"] == "complete"
     )
 
+    api_source = (
+        "openapi_diff"
+        if spec_status in ("no_breaking_changes", "breaking_changes_found")
+        else ("source_inferred" if spec_status == "source_inferred" else "unavailable")
+    )
+    api_method = (
+        "oasdiff"
+        if api_source == "openapi_diff"
+        else str(api_metadata.get("extraction_method") or ("adapter_route_diff" if api_source == "source_inferred" else "none"))
+    )
+    dep_source = (
+        "docker_compose"
+        if discovery_res["status"] == "complete"
+        else ("source_client_inferred" if adapter_dependencies else "unavailable")
+    )
+    feature_provenance = {
+        "api_changes": make_provenance(
+            "api_changes",
+            api_changes if api_source != "unavailable" else None,
+            source=api_source,
+            method=api_method,
+            status="complete" if api_source == "openapi_diff" else ("partial" if api_source == "source_inferred" else "unavailable"),
+            is_static_proxy=(api_source == "source_inferred"),
+            fallback_reason=None if api_source == "openapi_diff" else f"OpenAPI spec status: {spec_status}",
+        ).to_dict(),
+        "downstream_count": make_provenance(
+            "downstream_count",
+            downstream_count if discovery_res["status"] == "complete" else None,
+            source=dep_source,
+            method="manifest_dependency_graph" if discovery_res["status"] == "complete" else "adapter_client_scan",
+            status="complete" if discovery_res["status"] == "complete" else "unavailable",
+            is_static_proxy=(discovery_res["status"] != "complete"),
+            fallback_reason=None if discovery_res["status"] == "complete" else f"Dependency discovery status: {discovery_res['status']}",
+        ).to_dict(),
+        "blast_radius": make_provenance(
+            "blast_radius",
+            blast_radius if evidence_complete else None,
+            source="derived" if evidence_complete else api_source,
+            method="api_changes_x_downstream_count",
+            status="complete" if evidence_complete else ("partial" if spec_status == "source_inferred" else "unavailable"),
+            is_static_proxy=(not evidence_complete),
+            fallback_reason=None if evidence_complete else "Requires complete API and dependency discovery evidence",
+        ).to_dict(),
+    }
+
     return {
         "api_changes": api_changes,
         "downstream_count": downstream_count,
@@ -1274,12 +1708,14 @@ def get_phase2_features(installation_id, full_name, service, repo_id, base_branc
             "external_dependencies": discovery_res["external_dependencies"],
             "filtered_infrastructure": discovery_res["filtered_infrastructure"],
             "reconciled_removed": discovery_res["reconciled_removed"],
+            "adapter_dependencies": adapter_dependencies,
         },
         "blast_radius_evidence_complete": evidence_complete,
         "blast_radius_note": (
             "blast_radius = api_changes * direct_consumer_count is a rough potential-impact proxy "
             "retained for ML compatibility; static config does not prove consumers call changed operations."
         ),
+        "feature_provenance": feature_provenance,
         "limitations": limitations,
     }
 

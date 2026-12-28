@@ -602,14 +602,53 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
 
     has_traces = bool(trace_agg["normalized_spans"])
     has_prom = prom_agg["prometheus_status"] in ("available", "partial")
-    if has_traces and has_prom:
+    if has_traces and has_prom and error_rate_pct is not None:
         evidence_source = "instrumented_runtime"
+    elif has_traces and has_prom:
+        evidence_source = "partial_runtime_no_error_rate"
     elif has_traces:
         evidence_source = "distributed_trace"
     elif has_prom:
         evidence_source = "prometheus_metrics"
     else:
         evidence_source = "unavailable"
+
+    from app.core.provenance import make_provenance
+
+    feature_provenance = {
+        "max_call_depth": make_provenance(
+            "max_call_depth",
+            max_call_depth if has_traces else None,
+            source="otel_traces" if has_traces else "unavailable",
+            method="span_tree_depth",
+            status="complete" if (has_traces and trace_agg["trace_complete"]) else ("partial" if has_traces else "unavailable"),
+            fallback_reason=None if has_traces else "No distributed trace spans observed",
+        ).to_dict(),
+        "sync_call_count": make_provenance(
+            "sync_call_count",
+            sync_call_count if has_traces else None,
+            source="otel_traces" if has_traces else "unavailable",
+            method="http_rpc_client_spans",
+            status="complete" if (has_traces and trace_agg["trace_complete"]) else ("partial" if has_traces else "unavailable"),
+            fallback_reason=None if has_traces else "No distributed trace spans observed",
+        ).to_dict(),
+        "error_rate_pct": make_provenance(
+            "error_rate_pct",
+            error_rate_pct,
+            source=error_rate_source,
+            method="http_probes" if error_rate_source == "probe_derived" else ("server_span_errors" if error_rate_source == "trace_server_spans" else "none"),
+            status="complete" if error_rate_pct is not None else "unavailable",
+            fallback_reason=None if error_rate_pct is not None else "No valid HTTP probe or server-span error rate",
+        ).to_dict(),
+        "pod_restarts": make_provenance(
+            "pod_restarts",
+            prom_agg["pod_restarts"],
+            source="prometheus_kube_metrics" if prom_agg["pod_restarts"] is not None else "unavailable",
+            method="kube_pod_container_status_restarts_total",
+            status="complete" if prom_agg["pod_restarts"] is not None else "unavailable",
+            fallback_reason=None if prom_agg["pod_restarts"] is not None else "Kubernetes pod restart metrics unavailable",
+        ).to_dict(),
+    }
 
     return {
         "features": features,
@@ -618,6 +657,7 @@ def map_telemetry_to_phase3_features(payload: dict) -> dict[str, Any]:
         "evidence_source": evidence_source,
         "error_rate_source": error_rate_source,
         "error_rate_complete": error_rate_pct is not None,
+        "feature_provenance": feature_provenance,
         "normalized_spans": trace_agg["normalized_spans"],
         "trace_metadata": {
             "trace_complete": trace_agg["trace_complete"],
@@ -689,13 +729,11 @@ def _fetch_pr_service_snapshot(
 
 
 def _extract_routes(service_dir: str) -> list[tuple[str, str]]:
-    """Extract common HTTP routes (method, path) from Express, FastAPI, or Flask source files."""
+    """Extract common HTTP routes (method, path) across supported technology stacks."""
+    from app.phases.adapters import DEFAULT_ADAPTER_REGISTRY
+
     routes: list[tuple[str, str]] = [("GET", "/health"), ("GET", "/")]
     seen = set(routes)
-
-    js_re = re.compile(r"(?:app|router)\.(get|post|put|patch|delete)\(\s*['\"](/[^'\"]*)['\"]", re.IGNORECASE)
-    py_re = re.compile(r"@(?:app|router)\.(get|post|put|patch|delete)\(\s*['\"](/[^'\"]*)['\"]", re.IGNORECASE)
-    flask_re = re.compile(r"@\w+\.route\(\s*['\"](/[^'\"]*)['\"](?:[^)]*methods\s*=\s*\[([^\]]+)\])?", re.IGNORECASE)
 
     def _add(method: str, path: str):
         pair = (method.upper(), path)
@@ -703,23 +741,147 @@ def _extract_routes(service_dir: str) -> list[tuple[str, str]]:
             seen.add(pair)
             routes.append(pair)
 
+    rel_paths: list[str] = []
+    contents: dict[str, str] = {}
+    supported_exts = (".java", ".kt", ".js", ".ts", ".py", ".go", ".cs")
     for root, _, files in os.walk(service_dir):
-        if "node_modules" in root or ".venv" in root:
+        if any(skip in root for skip in ("node_modules", ".venv", "__pycache__", ".git", "target", "bin", "obj")):
             continue
         for fname in files:
             fpath = os.path.join(root, fname)
-            if fname.endswith((".js", ".ts", ".py")):
+            rel = os.path.relpath(fpath, service_dir).replace("\\", "/")
+            rel_paths.append(rel)
+            if fname.endswith(supported_exts) and len(contents) < 40:
                 try:
-                    text = open(fpath, encoding="utf-8", errors="ignore").read()
-                    for method, path in js_re.findall(text) + py_re.findall(text):
-                        _add(method, path)
-                    for path, methods_raw in flask_re.findall(text):
-                        methods = re.findall(r"['\"]([A-Za-z]+)['\"]", methods_raw) if methods_raw else ["GET"]
-                        for m in methods:
-                            _add(m, path)
+                    contents[rel] = open(fpath, encoding="utf-8", errors="ignore").read()
                 except OSError:
                     pass
+
+    if rel_paths:
+        # Extract across all matching language adapters so polyglot services keep full route coverage
+        for aid in DEFAULT_ADAPTER_REGISTRY.list_adapters():
+            if aid == "generic":
+                continue
+            adapter = DEFAULT_ADAPTER_REGISTRY.get_adapter(aid)
+            inv = adapter.extract_routes(contents)
+            for r in inv.routes:
+                _add(r.get("method", "GET"), r.get("path", "/"))
+        if len(routes) <= 2:
+            generic = DEFAULT_ADAPTER_REGISTRY.get_adapter("generic")
+            for r in generic.extract_routes(contents).routes:
+                _add(r.get("method", "GET"), r.get("path", "/"))
+
     return routes[:12]
+
+
+def _run_local_process_sandbox(service_dir: str, service: str) -> Optional[dict[str, Any]]:
+    """Attempt non-Docker/non-K8s local process execution & HTTP probing for runnable Python/Node services.
+
+    Returns probe_derived error_rate_pct and process_restart_count (kept strictly separate
+    from Kubernetes pod_restarts). Returns None if no runnable entrypoint starts cleanly.
+    """
+    import socket
+    import subprocess
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+
+    py_candidates = ("app.py", "main.py", "server.py", "run.py")
+    node_candidates = ("server.js", "index.js", "app.js")
+    cmd: Optional[list[str]] = None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    for fname in py_candidates:
+        fpath = os.path.join(service_dir, fname)
+        if os.path.isfile(fpath):
+            cmd = [sys.executable, fpath]
+            break
+    if cmd is None:
+        for fname in node_candidates:
+            fpath = os.path.join(service_dir, fname)
+            if os.path.isfile(fpath) and shutil.which("node"):
+                cmd = ["node", fpath]
+                break
+    if cmd is None:
+        return None
+
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    env["CSCORE_PORT"] = str(port)
+    env["FLASK_RUN_PORT"] = str(port)
+    env["HOST"] = "127.0.0.1"
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=service_dir,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 2.5
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return None
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.1)
+        if not ready:
+            return None
+
+        routes = _extract_routes(service_dir)
+        tested = 0
+        failed = 0
+        for method, path in routes[:6]:
+            if method != "GET":
+                continue
+            url = f"http://127.0.0.1:{port}{path}"
+            try:
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    tested += 1
+                    if resp.status >= 500:
+                        failed += 1
+            except urllib.error.HTTPError as he:
+                tested += 1
+                if he.code >= 500:
+                    failed += 1
+            except Exception:
+                tested += 1
+                failed += 1
+
+        if tested == 0:
+            return None
+
+        err_pct = round((failed / tested) * 100.0, 2)
+        return {
+            "status": "ok",
+            "evidence_source": "local_process_probe",
+            "traces": [],
+            "prometheus": {
+                "error_rate_pct": err_pct,
+                "error_rate_origin": "probe_derived",
+            },
+            "probe_error_rate_pct": err_pct,
+            "route_coverage": {"discovered": len(routes), "tested": tested, "failed": failed},
+            "process_restart_count": 0 if proc.poll() is None else 1,
+        }
+    except Exception:
+        return None
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                proc.kill()
 
 
 def _probe_extracted_service(service_dir: str, service: str, downstream_services: list[str]) -> dict[str, Any]:
@@ -853,6 +1015,26 @@ def _run_docker_ephemeral_sandbox(
     """
     dockerfile = os.path.join(service_dir, "Dockerfile")
     if not os.path.exists(dockerfile) or not shutil.which("docker"):
+        return None
+
+    # Distinguish unreachable Docker daemon (e.g. Windows dockerDesktopLinuxEngine pipe down)
+    # from a genuine application Dockerfile build failure.
+    try:
+        info_proc = subprocess.run(
+            ["docker", "info"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if info_proc.returncode != 0:
+            err_txt = (info_proc.stderr or info_proc.stdout or "").lower()
+            if any(hint in err_txt for hint in (
+                "dockerdesktoplinuxengine",
+                "cannot connect to the docker daemon",
+                "is the docker daemon running",
+                "error during connect",
+                "pipe/",
+            )):
+                return None
+    except (subprocess.TimeoutExpired, OSError):
         return None
 
     if enable_telemetry_sidecar is None:
@@ -1197,18 +1379,58 @@ def run_ephemeral_pr_sandbox(
                 "error": docker_res.get("error"),
             }
 
+        local_res = None
+        if docker_res is None:
+            local_res = _run_local_process_sandbox(service_dir, service)
+
         if docker_res is not None:
             raw_telemetry = docker_res
             mapped = map_telemetry_to_phase3_features(raw_telemetry)
             evidence_source = docker_res.get("evidence_source", "container_health_only")
             route_cov = docker_res.get("route_coverage", {"discovered": 0, "tested": 0, "failed": 0})
             docker_restarts = docker_res.get("docker_container_restart_count", 0)
+            process_restarts = None
+        elif local_res is not None:
+            raw_telemetry = local_res
+            mapped = map_telemetry_to_phase3_features(raw_telemetry)
+            evidence_source = "local_process_probe"
+            route_cov = local_res.get("route_coverage", {"discovered": 0, "tested": 0, "failed": 0})
+            docker_restarts = None
+            process_restarts = local_res.get("process_restart_count", 0)
         else:
             raw_telemetry = _probe_extracted_service(service_dir, service, downstream_services or [])
             mapped = map_telemetry_to_phase3_features(raw_telemetry)
             evidence_source = "static_estimation"
             route_cov = {"discovered": len(_extract_routes(service_dir)), "tested": 0, "failed": 0}
             docker_restarts = None
+            process_restarts = None
+
+        # Compute static call-graph metadata separately (is_static_proxy=True, never fed into ML)
+        static_call_graph_metadata: dict[str, Any] = {}
+        try:
+            from app.phases.adapters import DEFAULT_ADAPTER_REGISTRY
+            rel_paths: list[str] = []
+            contents: dict[str, str] = {}
+            for r_root, _, r_files in os.walk(service_dir):
+                if any(skip in r_root for skip in ("node_modules", ".venv", "__pycache__", ".git")):
+                    continue
+                for fname in r_files:
+                    fpath = os.path.join(r_root, fname)
+                    rel = os.path.relpath(fpath, service_dir).replace("\\", "/")
+                    rel_paths.append(rel)
+                    if fname.endswith((".java", ".kt", ".js", ".ts", ".py", ".go", ".cs")) and len(contents) < 30:
+                        try:
+                            contents[rel] = open(fpath, encoding="utf-8", errors="ignore").read()
+                        except OSError:
+                            pass
+            if rel_paths:
+                from dataclasses import asdict
+                match = DEFAULT_ADAPTER_REGISTRY.detect_adapter(rel_paths, file_contents=contents, service_dir=service_dir)
+                adapter = DEFAULT_ADAPTER_REGISTRY.get_adapter(match.adapter_id)
+                static_call_graph_metadata = asdict(adapter.estimate_static_calls(contents))
+                static_call_graph_metadata["adapter_id"] = adapter.adapter_id
+        except Exception:
+            pass
 
         p3_features = mapped["features"]
         evidence_complete = bool(
@@ -1235,10 +1457,13 @@ def run_ephemeral_pr_sandbox(
             "error_rate_complete": mapped["error_rate_complete"],
             "features": p3_features,
             "missing_features": mapped["missing_features"],
+            "feature_provenance": mapped["feature_provenance"],
+            "static_call_graph_metadata": static_call_graph_metadata,
             "normalized_spans": mapped["normalized_spans"],
             "trace_metadata": mapped["trace_metadata"],
             "prometheus_metrics": mapped["prometheus_metrics"],
             "docker_container_restart_count": docker_restarts,
+            "process_restart_count": process_restarts,
             "route_coverage": route_cov,
         }
     finally:

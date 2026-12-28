@@ -368,3 +368,56 @@ def test_logistic_regression_production_migration_contract_and_sync_vs_runner_pa
     assert runner_res["cscore"] == sync_res["cscore"] == expected_cscore
     assert runner_res["ml_cscore"] == sync_res["ml_cscore"] == expected_cscore
     assert runner_res["decision"] == sync_res["decision"]
+
+
+def test_stage1_governance_dedup_strict_blocking_error_rate_source_and_unverified_blast(monkeypatch):
+    """Stage 1: Strict blocking INCOMPLETE->failure, override dedup, partial_runtime_no_error_rate, and unverified blast."""
+    from app.github.checks import build_report, classify_check_outcome
+    from phase3_sandbox import runner_phase3 as sb_rp3
+
+    p1 = {
+        "commit_freq": 5.0,
+        "co_deploy_rate": 0.4,
+        "coupling_index": 0.304,
+        "evidence": {"history_status": "complete", "history_complete": True, "history_eligible": True, "commits_processed": 5},
+    }
+    p2_source = {
+        "api_changes": 0,
+        "downstream_count": 2,
+        "blast_radius": 0,
+        "downstream_services": ["gw", "ui"],
+        "breaking_messages": [],
+        "spec_status": "source_inferred",
+        "spec_deleted": False,
+        "confirmed_consumer_count": 0,
+        "confirmed_endpoint_consumers": [],
+        "dependency_evidence": {"discovery_status": "complete"},
+    }
+    feats = {
+        "commit_freq": 5.0, "co_deploy_rate": 0.4, "api_changes": 0, "downstream_count": 2,
+        "max_call_depth": 1, "sync_call_count": 0, "cpu_spike_pct": 0.0, "mem_spike_pct": 0.0,
+        "error_rate_pct": 0.0, "pod_restarts": 0,
+    }
+    res = evaluate_service_risk(p1, p2_source, feats, evidence_complete=True)
+    assert res["decision"] == "INCOMPLETE"
+    # No duplicate phase2_incomplete_spec_evidence
+    assert res["governance_overrides"].count("phase2_incomplete_spec_evidence") == 1
+    conc, title = classify_check_outcome(res)
+    assert conc == "failure"
+    assert "Blocked" in title
+
+    rep = build_report("orders", res, p1, p2_source)
+    assert "Unverified (0* from `source_inferred`)" in rep
+    assert "neutral" not in rep.lower()
+
+    # Phase 3: traces + pod_restarts without error_rate_pct must NOT claim full instrumented_runtime
+    mapped = phase3.map_telemetry_to_phase3_features({
+        "spans": [{"traceId": "t1", "spanId": "s1", "parentSpanId": "", "kind": "CLIENT", "type": "SYNC_HTTP", "status": "OK"}],
+        "prometheus": {"pod_restarts": 0},
+    })
+    assert mapped["features"]["error_rate_pct"] is None
+    assert mapped["error_rate_complete"] is False
+    assert mapped["evidence_source"] == "partial_runtime_no_error_rate"
+
+    # Resource observation: single timestamp is partial, not complete
+    assert sb_rp3.collect_k8s_resource_usage.__defaults__[4] >= 2

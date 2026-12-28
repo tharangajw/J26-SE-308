@@ -61,8 +61,8 @@ def test_github_conclusion_policy_all_categories(monkeypatch, tmp_path):
     """P0.1: Verify exact GitHub Check conclusion mapping across all result/failure categories."""
     assert classify_check_outcome({"decision": "LOW_RISK", "cscore": 7.5})[0] == "success"
     assert classify_check_outcome({"decision": "HIGH_RISK", "cscore": 37.7})[0] == "failure"
-    assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "governance_overrides": ["incomplete_phase3_evidence"]})[0] == "neutral"
-    assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "governance_overrides": ["phase2_incomplete_spec_evidence"]})[0] == "neutral"
+    assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "governance_overrides": ["incomplete_phase3_evidence"]})[0] == "failure"
+    assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "governance_overrides": ["phase2_incomplete_spec_evidence"]})[0] == "failure"
     assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "validation_failed": True, "governance_overrides": ["runner_validation_failed"], "phase3_error": "actual_sha does not match"})[0] == "failure"
     assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "governance_overrides": ["runner_job_timeout"], "errors": ["runner_job_timeout"]})[0] == "failure"
     assert classify_check_outcome({"decision": "INCOMPLETE", "cscore": None, "governance_overrides": ["runner_dispatch_failed"], "phase3_error": "502"})[0] == "failure"
@@ -141,7 +141,7 @@ def test_multiservice_precedence_and_p1_p2_isolation(monkeypatch, tmp_path):
         backend_rp3.complete_runner_phase3_job("j-v1", ev_v1)
 
     assert len(checks) == 1
-    assert checks[0][3] == "neutral"
+    assert checks[0][3] == "failure"
     report = checks[0][5]
     assert "spring-petclinic-customers-service" in report
     assert "spring-petclinic-visits-service" in report

@@ -28,6 +28,9 @@ export interface CicdRunRecord {
     syncCallCount: number;
   };
   cscore: number | null;
+  mlCscore?: number | null;
+  mlDecision?: string | null;
+  governanceOverrides?: string[];
   decision?: string;
   status: 'Passed' | 'Blocked' | 'Incomplete';
   time: string;
@@ -52,7 +55,7 @@ export function getPlainReasonAndAction(run: CicdRunRecord, threshold: number | 
     return {
       reason: 'Required architectural, API contract, or runtime test evidence was missing or unverified.',
       nextAction: 'Open the Phase 1–3 tabs above to inspect missing evidence, then re-run the PR check.',
-      githubCheck: 'neutral / blocked (Incomplete — never marked Passed)',
+      githubCheck: 'failure (Blocked — required evidence is missing)',
     };
   }
   if (dec === 'LOW_RISK') {
@@ -140,12 +143,20 @@ export const PrDetailPanel: React.FC<PrDetailPanelProps> = ({
             <div className="text-[11px] text-text-muted uppercase tracking-wider">Final C-Score Decision</div>
             <div className="flex items-baseline justify-between">
               <span className="text-xl font-bold font-mono text-text-primary">
-                {run.cscore !== null ? `${run.cscore.toFixed(1)}%` : 'N/A'}
+                {run.cscore !== null ? `${run.cscore.toFixed(1)}%` : 'N/A (Model Not Scored)'}
               </span>
               <span className="text-[11px] font-mono text-text-muted">
                 {threshold !== null ? `Gate: <= ${threshold}%` : 'Backend threshold'}
               </span>
             </div>
+            {(run.mlCscore !== undefined || (run.governanceOverrides && run.governanceOverrides.length > 0)) && (
+              <div className="text-[11px] text-text-secondary font-mono">
+                ML Score: {run.mlCscore !== null && run.mlCscore !== undefined ? `${run.mlCscore.toFixed(1)}%` : 'Not Scored'}
+                {run.governanceOverrides && run.governanceOverrides.length > 0
+                  ? ` • Governance: ${run.governanceOverrides.join(', ')}`
+                  : ''}
+              </div>
+            )}
             {run.cscore !== null && (
               <ProgressBar
                 value={run.cscore}
@@ -218,7 +229,9 @@ export const PrDetailPanel: React.FC<PrDetailPanelProps> = ({
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               )}
               <span>
-                {run.phase3.podRestarts} restarts • {run.phase3.errorRatePct}% errors
+                {dec === 'INCOMPLETE' && run.cscore === null
+                  ? 'Runtime evidence incomplete / unverified'
+                  : `${run.phase3.podRestarts} restarts • ${run.phase3.errorRatePct}% errors`}
               </span>
             </div>
           </button>

@@ -42,10 +42,12 @@ def _load_and_validate_production_model(model_path: str) -> Pipeline:
 _model: Pipeline = _load_and_validate_production_model(MODEL_PATH)
 
 
-def _coerce_finite_float(val: Any, name: str) -> float:
-    """Convert raw feature value to a finite float (treating None as 0.0; rejecting bool/NaN/Inf)."""
+def _coerce_finite_float(val: Any, name: str, *, allow_none: bool = False) -> float:
+    """Convert raw feature value to a finite float (rejecting None/bool/NaN/Inf for required features)."""
     if val is None:
-        return 0.0
+        if allow_none:
+            return 0.0
+        raise ValueError(f"Missing required value for feature '{name}'")
     if isinstance(val, bool):
         raise ValueError(f"Invalid boolean value for feature '{name}'")
     try:
@@ -77,7 +79,18 @@ def predict_cscore(features: dict) -> dict:
     if not isinstance(features, dict):
         raise ValueError("features must be a dict")
 
-    row = [_coerce_finite_float(features.get(name), name) for name in FEATURE_NAMES]
+    _OPTIONAL_REPORTING_FEATURES = frozenset({"cpu_spike_pct", "mem_spike_pct"})
+    row = [
+        _coerce_finite_float(
+            features.get(name),
+            name,
+            allow_none=(name in _OPTIONAL_REPORTING_FEATURES),
+        )
+        for name in FEATURE_NAMES
+    ]
+    for derived_name in ("coupling_index", "blast_radius"):
+        if derived_name in features:
+            _coerce_finite_float(features[derived_name], derived_name, allow_none=False)
 
     # Derived interaction features computed identically to V2 training data:
     # - coupling_index = commit_freq * co_deploy_rate

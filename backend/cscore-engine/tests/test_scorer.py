@@ -4,7 +4,11 @@ from app.core.config import compute_advisory_coupling_index
 from app.main import app
 from app.ml.scorer import predict_cscore
 
-LOW = {"commit_freq": 0.2, "co_deploy_rate": 0.0}
+LOW = {
+    "commit_freq": 0.2, "co_deploy_rate": 0.0, "api_changes": 0.0,
+    "downstream_count": 0.0, "max_call_depth": 0.0, "sync_call_count": 0.0,
+    "error_rate_pct": 0.0, "pod_restarts": 0.0,
+}
 HIGH = {
     "commit_freq": 5, "co_deploy_rate": 0.9, "api_changes": 6,
     "downstream_count": 5, "max_call_depth": 8, "sync_call_count": 10,

@@ -126,6 +126,31 @@ def init_db():
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+        -- Phase 3: Recoverable GitHub Check finalization outbox
+        CREATE TABLE IF NOT EXISTS github_check_finalization_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            outbox_key TEXT UNIQUE NOT NULL,
+            batch_id TEXT,
+            job_id TEXT NOT NULL,
+            repo_full_name TEXT NOT NULL,
+            installation_id INTEGER NOT NULL,
+            check_run_id INTEGER NOT NULL,
+            pr_number INTEGER,
+            desired_conclusion TEXT NOT NULL,
+            desired_title TEXT NOT NULL,
+            desired_summary TEXT NOT NULL,
+            should_post_comment INTEGER DEFAULT 0,
+            finalization_status TEXT NOT NULL DEFAULT 'pending',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 6,
+            last_error TEXT,
+            next_retry_at REAL NOT NULL DEFAULT 0.0,
+            lease_owner TEXT,
+            lease_expires_at REAL DEFAULT 0.0,
+            last_synced_at TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
         """
     )
     conn.commit()
@@ -694,3 +719,214 @@ def get_stale_runner_jobs(max_age_seconds: int = 900) -> list[dict]:
             (f"-{int(max_age_seconds)} seconds",),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---------- GitHub Check finalization outbox ----------
+def enqueue_github_check_finalization(
+    *,
+    outbox_key: str,
+    batch_id: str | None,
+    job_id: str,
+    repo_full_name: str,
+    installation_id: int,
+    check_run_id: int,
+    pr_number: int | None,
+    desired_conclusion: str,
+    desired_title: str,
+    desired_summary: str,
+    should_post_comment: bool = False,
+    max_retries: int = 6,
+) -> dict:
+    """Persist GitHub Check finalization intent idempotently before external API delivery."""
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """INSERT INTO github_check_finalization_outbox (
+                 outbox_key, batch_id, job_id, repo_full_name, installation_id,
+                 check_run_id, pr_number, desired_conclusion, desired_title,
+                 desired_summary, should_post_comment, finalization_status,
+                 retry_count, max_retries, next_retry_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, 0.0)
+               ON CONFLICT(outbox_key) DO UPDATE SET
+                 batch_id = COALESCE(excluded.batch_id, github_check_finalization_outbox.batch_id),
+                 job_id = excluded.job_id,
+                 check_run_id = github_check_finalization_outbox.check_run_id,
+                 desired_conclusion = excluded.desired_conclusion,
+                 desired_title = excluded.desired_title,
+                 desired_summary = excluded.desired_summary,
+                 should_post_comment = excluded.should_post_comment,
+                 updated_at = CURRENT_TIMESTAMP
+               WHERE github_check_finalization_outbox.finalization_status != 'synced'""",
+            (
+                outbox_key, batch_id, job_id, repo_full_name, int(installation_id),
+                int(check_run_id), pr_number, desired_conclusion, desired_title,
+                desired_summary, 1 if should_post_comment else 0, int(max_retries),
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM github_check_finalization_outbox WHERE outbox_key=?",
+            (outbox_key,),
+        ).fetchone()
+        return dict(row)
+
+
+def get_github_check_finalization(outbox_key: str) -> dict | None:
+    with _db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM github_check_finalization_outbox WHERE outbox_key=?",
+            (outbox_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def claim_due_github_check_finalizations(
+    worker_id: str,
+    *,
+    limit: int = 10,
+    lease_seconds: float = 120.0,
+    now_ts: float | None = None,
+) -> list[dict]:
+    """Atomically claim due pending/expired-lease outbox rows for exclusive delivery."""
+    import time as _time
+    now = _time.time() if now_ts is None else float(now_ts)
+    lease_until = now + lease_seconds
+    claimed: list[dict] = []
+    with _db_session(commit=False) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                """SELECT * FROM github_check_finalization_outbox
+                   WHERE finalization_status IN ('pending', 'in_progress')
+                     AND next_retry_at <= ?
+                     AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                   ORDER BY next_retry_at ASC, id ASC
+                   LIMIT ?""",
+                (now, now, int(limit)),
+            ).fetchall()
+            for r in rows:
+                conn.execute(
+                    """UPDATE github_check_finalization_outbox
+                       SET finalization_status='in_progress',
+                           lease_owner=?,
+                           lease_expires_at=?,
+                           updated_at=CURRENT_TIMESTAMP
+                       WHERE id=?""",
+                    (worker_id, lease_until, r["id"]),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM github_check_finalization_outbox WHERE id=?",
+                    (r["id"],),
+                ).fetchone()
+                claimed.append(dict(updated))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return claimed
+
+
+def mark_github_check_finalization_synced(outbox_key: str, worker_id: str) -> None:
+    from datetime import datetime, timezone
+    synced_at = datetime.now(timezone.utc).isoformat()
+    with _db_session(commit=True) as conn:
+        conn.execute(
+            """UPDATE github_check_finalization_outbox
+               SET finalization_status='synced',
+                   last_synced_at=?,
+                   last_error=NULL,
+                   lease_owner=NULL,
+                   lease_expires_at=0.0,
+                   updated_at=CURRENT_TIMESTAMP
+               WHERE outbox_key=? AND (lease_owner IS NULL OR lease_owner=?)""",
+            (synced_at, outbox_key, worker_id),
+        )
+
+
+def mark_github_check_finalization_retry(
+    outbox_key: str,
+    worker_id: str,
+    *,
+    error: str,
+    retry_after_s: float | None = None,
+    permanent: bool = False,
+    now_ts: float | None = None,
+) -> dict | None:
+    import time as _time
+    now = _time.time() if now_ts is None else float(now_ts)
+    with _db_session(commit=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM github_check_finalization_outbox WHERE outbox_key=?",
+            (outbox_key,),
+        ).fetchone()
+        if not row:
+            return None
+        new_count = int(row["retry_count"] or 0) + 1
+        max_r = int(row["max_retries"] or 6)
+        if permanent or new_count >= max_r:
+            status = "failed_permanent"
+            next_at = float(now)
+        else:
+            status = "pending"
+            delay = min(300.0, max(0.0, float(retry_after_s))) if retry_after_s is not None else min(300.0, 2.0 ** new_count)
+            next_at = now + delay
+        conn.execute(
+            """UPDATE github_check_finalization_outbox
+               SET finalization_status=?,
+                   retry_count=?,
+                   last_error=?,
+                   next_retry_at=?,
+                   lease_owner=NULL,
+                   lease_expires_at=0.0,
+                   updated_at=CURRENT_TIMESTAMP
+               WHERE outbox_key=? AND (lease_owner IS NULL OR lease_owner=?)""",
+            (status, new_count, error[:500], next_at, outbox_key, worker_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM github_check_finalization_outbox WHERE outbox_key=?",
+            (outbox_key,),
+        ).fetchone()
+        return dict(updated) if updated else None
+
+
+def requeue_github_check_finalization(outbox_key: str) -> dict:
+    """Safely re-queue a `failed_permanent` outbox row without creating a new Check Run."""
+    with _db_session(commit=False) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM github_check_finalization_outbox WHERE outbox_key=?",
+                (outbox_key,),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return {"requeued": False, "reason": "not_found", "row": None}
+            current = dict(row)
+            if current.get("finalization_status") != "failed_permanent":
+                conn.rollback()
+                return {
+                    "requeued": False,
+                    "reason": f"ineligible_status:{current.get('finalization_status')}",
+                    "row": current,
+                }
+            conn.execute(
+                """UPDATE github_check_finalization_outbox
+                   SET finalization_status='pending',
+                       retry_count=0,
+                       next_retry_at=0.0,
+                       lease_owner=NULL,
+                       lease_expires_at=0.0,
+                       last_error=NULL,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE outbox_key=? AND finalization_status='failed_permanent'""",
+                (outbox_key,),
+            )
+            updated = dict(
+                conn.execute(
+                    "SELECT * FROM github_check_finalization_outbox WHERE outbox_key=?",
+                    (outbox_key,),
+                ).fetchone()
+            )
+            conn.commit()
+            return {"requeued": True, "reason": "requeued", "row": updated}
+        except Exception:
+            conn.rollback()
+            raise

@@ -152,7 +152,7 @@ def test_unsupported_dynamic_routes_and_missing_spec_never_verified_zero(monkeyp
     checks = []
     monkeypatch.setattr(pipeline, "_safe_complete_check", lambda *a, **kw: (checks.append(a) or (True, None)))
     pipeline.run_pipeline(db.get_repo("tharangajw/spring-petclinic-microservices"), 99, "sha99", "main")
-    assert checks[0][3] == "neutral"
+    assert checks[0][3] == "failure"
     assert "source_inferred_partial" in checks[0][5]
 
 
@@ -245,7 +245,7 @@ def test_fix1_source_derived_never_enters_ml_scorer(monkeypatch, tmp_path):
     })
     pipeline.run_pipeline(repo, 2, "a" * 40, "main", base_sha="b" * 40)
     assert scorer_calls == []
-    assert checks[-1][3] == "neutral"
+    assert checks[-1][3] == "failure"
 
     # 3. source_inferred (+ changes, generic downstream only, NO endpoint consumer) -> INCOMPLETE -> neutral
     monkeypatch.setattr(pipeline, "get_phase2_features", lambda *a, **kw: {
@@ -258,7 +258,7 @@ def test_fix1_source_derived_never_enters_ml_scorer(monkeypatch, tmp_path):
     })
     pipeline.run_pipeline(repo, 3, "a" * 40, "main", base_sha="b" * 40)
     assert scorer_calls == []
-    assert checks[-1][3] == "neutral"
+    assert checks[-1][3] == "failure"
 
     # 3b. source_inferred (+ changes, exact allowlisted endpoint consumer) -> deterministic guardrail -> failure
     monkeypatch.setattr(phase2, "TRUSTED_ENDPOINT_CONSUMER_SOURCES", frozenset({"contract_test"}))
@@ -290,7 +290,7 @@ def test_fix1_source_derived_never_enters_ml_scorer(monkeypatch, tmp_path):
     })
     pipeline.run_pipeline(repo, 4, "a" * 40, "main", base_sha="b" * 40)
     assert scorer_calls == []
-    assert checks[-1][3] == "neutral"
+    assert checks[-1][3] == "failure"
 
     # 5. source_inferred (+ changes, discovery_status != complete) -> uncertain consumers -> INCOMPLETE -> neutral
     monkeypatch.setattr(pipeline, "get_phase2_features", lambda *a, **kw: {
@@ -304,7 +304,7 @@ def test_fix1_source_derived_never_enters_ml_scorer(monkeypatch, tmp_path):
     })
     pipeline.run_pipeline(repo, 5, "a" * 40, "main", base_sha="b" * 40)
     assert scorer_calls == []
-    assert checks[-1][3] == "neutral"
+    assert checks[-1][3] == "failure"
 
 
 def test_fix2_immutable_base_sha_provenance(monkeypatch, tmp_path):
@@ -495,7 +495,7 @@ def test_endpoint_specific_consumer_guardrail_matrix_and_runner_parity(monkeypat
          patch("app.phases.runner_phase3.complete_check", side_effect=lambda *a: checks.append(a)):
         out = backend_rp3.complete_runner_phase3_job("j-par-gen", ev)
     assert out["decision"] == "INCOMPLETE"
-    assert checks[0][3] == "neutral"
+    assert checks[0][3] == "failure"
 
 
 def test_adversarial_mixed_and_conflicting_consumer_evidence(monkeypatch):

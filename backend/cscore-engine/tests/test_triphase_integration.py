@@ -344,7 +344,7 @@ def test_fail_closed_github_check_for_high_risk_incomplete_exception_and_multise
     recorded = []
     monkeypatch.setattr(pipeline, "complete_check", lambda inst, fn, cid, conc, title, summary: recorded.append((cid, conc, title, summary)))
     pipeline.run_pipeline(repo, 201, "sha201", "main")
-    assert recorded[-1][1] == "neutral"
+    assert recorded[-1][1] == "failure"
     assert live_logs.get_live_logs("phase1")["result"]["service"] == "svc-b"
 
     # 2. Multi-service: INCOMPLETE (svc-a) + HIGH_RISK (svc-b) -> HIGH_RISK takes priority -> failure

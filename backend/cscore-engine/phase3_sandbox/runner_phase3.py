@@ -172,24 +172,23 @@ def detect_technology(service_dir: Path, service_name: str = "", workspace_root:
             otel_unsupported_reason=reason,
         )
 
-    # 3. Python: pip / Poetry (require unambiguous entrypoint)
+    # 3. Python: pip / Poetry (require unambiguous entrypoint, including nested run.py)
     pyproject = service_dir / "pyproject.toml"
     req_txt = service_dir / "requirements.txt"
     if pyproject.is_file() or req_txt.is_file():
-        has_entry = any(
-            (service_dir / f).is_file()
-            for f in ("Procfile", "main.py", "app.py", "app/main.py")
-        )
-        if not has_entry:
+        py_entry_candidates = ("Procfile", "main.py", "app.py", "app/main.py", "run.py", "server.py", "wsgi.py")
+        detected_entry = next((f for f in py_entry_candidates if (service_dir / f).is_file()), None)
+        if not detected_entry:
             return None
         py_text = (pyproject.read_text(encoding="utf-8", errors="ignore") if pyproject.is_file() else "") + "\n" + (req_txt.read_text(encoding="utf-8", errors="ignore") if req_txt.is_file() else "")
         is_poetry = "[tool.poetry]" in py_text
         has_otel_dep = "opentelemetry-" in py_text.lower()
         procfile_txt = (service_dir / "Procfile").read_text(encoding="utf-8", errors="ignore") if (service_dir / "Procfile").is_file() else ""
-        py_src = "\n".join(
-            p.read_text(encoding="utf-8", errors="ignore")
-            for p in list(service_dir.glob("*.py"))[:10] + list((service_dir / "app").glob("*.py"))[:10]
-        )
+        py_files = [
+            p for p in service_dir.rglob("*.py")
+            if not any(part in p.parts for part in (".venv", "__pycache__", ".git", "tests"))
+        ][:25]
+        py_src = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in py_files)
         otel_init = (
             "opentelemetry-instrument" in procfile_txt
             or "set_tracer_provider" in py_src
@@ -198,11 +197,14 @@ def detect_technology(service_dir: Path, service_name: str = "", workspace_root:
         )
         otel_ok = has_otel_dep and otel_init
         reason = None if otel_ok else ("python_otel_dependency_not_initialized" if has_otel_dep else "unsupported_python_auto_instrumentation_without_otel_deps")
+        bp_env: dict[str, str] = {}
+        if detected_entry != "Procfile" and not (service_dir / "Procfile").is_file():
+            bp_env["CSCORE_PYTHON_ENTRY"] = detected_entry
         return TechAdapter(
             name="python-poetry" if is_poetry else "python-pip",
             port=port,
             health_paths=("/health", "/healthz", "/"),
-            buildpack_env={},
+            buildpack_env=bp_env,
             otel_supported=otel_ok,
             otel_unsupported_reason=reason,
         )
@@ -273,8 +275,19 @@ def build_paketo_image(
     if not shutil.which("pack"):
         return False, "pack CLI is not installed on runner"
     build_path = workspace_root if (adapter.name == "java-maven" and "BP_MAVEN_BUILT_MODULE" in adapter.buildpack_env and workspace_root) else service_dir
+    tmp_ctx: Optional[str] = None
+    bp_env = {k: v for k, v in adapter.buildpack_env.items() if k != "CSCORE_PYTHON_ENTRY"}
+    if "CSCORE_PYTHON_ENTRY" in adapter.buildpack_env:
+        tmp_ctx = tempfile.mkdtemp(prefix="cscore_py_bp_")
+        copied = Path(tmp_ctx) / "svc"
+        shutil.copytree(service_dir, copied, symlinks=False)
+        entry = adapter.buildpack_env["CSCORE_PYTHON_ENTRY"]
+        cmd_prefix = "opentelemetry-instrument " if adapter.otel_supported else ""
+        (copied / "Procfile").write_text(f"web: {cmd_prefix}python {entry}\n", encoding="utf-8")
+        build_path = copied
+
     base_cmd = ["pack", "build", image_tag, "--path", str(build_path), "--builder", PAKETO_BUILDER]
-    for k, v in adapter.buildpack_env.items():
+    for k, v in bp_env.items():
         base_cmd.extend(["--env", f"{k}={v}"])
     try:
         res = subprocess.run(
@@ -297,6 +310,9 @@ def build_paketo_image(
         return True, None
     except subprocess.TimeoutExpired:
         return False, "pack_build_timeout"
+    finally:
+        if tmp_ctx:
+            shutil.rmtree(tmp_ctx, ignore_errors=True)
 
 
 def collect_kubernetes_pod_restarts(service_name: str, namespace: Optional[str] = None) -> tuple[Optional[int], str, Optional[str]]:
@@ -1074,9 +1090,9 @@ def run_runner_phase3(
             mem_limit_mi=mem_lim_mi,
             cpu_request_m=cpu_req_m,
             mem_request_mi=mem_req_mi,
-            min_distinct_timestamps=1,
-            observation_timeout_s=5.0,
-            poll_interval_s=2.0,
+            min_distinct_timestamps=2,
+            observation_timeout_s=20.0,
+            poll_interval_s=3.0,
         )
         evidence["telemetry"]["cpu_spike_pct"] = cpu_pct
         evidence["telemetry"]["mem_spike_pct"] = mem_pct

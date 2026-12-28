@@ -365,7 +365,7 @@ def test_multiservice_pr_batch_and_dispatch_failure(monkeypatch, tmp_path):
 
     ev2 = _make_sample_evidence(job_id=j2["job_id"], external_repo="owner/multi-svc", pr_number=42, expected_sha="c" * 40, actual_sha="c" * 40, service_name="svc-b")
     backend_rp3.complete_runner_phase3_job(j2["job_id"], ev2)
-    assert len(batch_checks) == 1 and batch_checks[0][3] == "neutral"
+    assert len(batch_checks) == 1 and batch_checks[0][3] == "failure"
 
     # Dispatch failure -> fail-closed INCOMPLETE immediately
     monkeypatch.setattr(backend_rp3, "dispatch_central_runner_workflow", lambda **kw: (False, "502 Bad Gateway"))
@@ -915,7 +915,7 @@ def test_waiting_notice_progress_callbacks_and_failure_messages(monkeypatch, tmp
     bf_ev["telemetry"]["resourceSpans"] = []
     bf_ev["field_completeness"]["otel_spans"] = False
     bf_res = backend_rp3.complete_runner_phase3_job("j-build-fail", bf_ev, complete_github_check=False)
-    assert bf_res["decision"] == "INCOMPLETE"
+    assert bf_res["decision"] == "HIGH_RISK"
     assert "build failed" in bf_res["phase3_error"].lower()
 
     # Completed job rejects subsequent progress callbacks
@@ -1060,4 +1060,4 @@ def test_monotonic_progress_and_multi_service_batch_concurrency(monkeypatch, tmp
     backend_rp3.complete_runner_phase3_job("j-f2", ev_bad)
     assert len(completed_calls) == 1
     assert completed_calls[0][3] == "failure"
-    assert "Technical Execution Failure" in completed_calls[0][4]
+    assert "Phase 3 Execution Failed" in completed_calls[0][4]

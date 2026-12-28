@@ -67,11 +67,16 @@ def service_of(file_path: str, confirmed_services: Optional[set[str] | list[str]
     """Map a repository-relative file path to its owning service, or None.
 
     Root-level files (without '/') and ignored/generated files return None.
+    Supports both top-level services ('orders') and nested monorepo services ('services/orders').
     When `confirmed_services` is provided, only confirmed services are returned.
     """
     normalized = _normalize_repo_path(file_path)
     if "/" not in normalized or is_ignored_file(normalized):
         return None
+    if confirmed_services is not None:
+        for svc in sorted(confirmed_services, key=len, reverse=True):
+            if normalized.startswith(f"{svc}/"):
+                return svc
     folder = normalized.split("/")[0]
     if is_non_service_dir(folder):
         return None

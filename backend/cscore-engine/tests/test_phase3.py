@@ -197,7 +197,10 @@ def test_http_500_fault_triggers_high_risk(monkeypatch):
         downstream_services=["book-service"],
     )
     assert res["features"]["error_rate_pct"] >= 25.0
-    score = predict_cscore(res["features"])
+    score = predict_cscore({
+        "commit_freq": 0.0, "co_deploy_rate": 0.0, "api_changes": 0.0, "downstream_count": 0.0,
+        **res["features"],
+    })
     assert score["cscore"] > 40.5
     assert score["decision"] == "HIGH_RISK"
 
@@ -571,7 +574,7 @@ def test_pipeline_scoring_gate_blocks_incomplete_and_static_evidence(monkeypatch
     conclusions = []
     monkeypatch.setattr(pipeline, "complete_check", lambda inst, fn, cid, conc, title, summary: conclusions.append((conc, title)))
     pipeline.run_pipeline(repo, 94, "sha94", "main")
-    assert conclusions[0][0] == "neutral"
+    assert conclusions[0][0] == "failure"
     assert "Incomplete" in conclusions[0][1]
 
 

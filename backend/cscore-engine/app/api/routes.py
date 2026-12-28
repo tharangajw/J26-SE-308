@@ -1,5 +1,7 @@
 """Basic endpoints: health check and manual C-Score scoring."""
-from fastapi import APIRouter
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app.ml.scorer import predict_cscore
@@ -8,16 +10,16 @@ router = APIRouter()
 
 
 class Features(BaseModel):
-    commit_freq: float = 0
-    co_deploy_rate: float = 0
-    api_changes: float = 0
-    downstream_count: float = 0
-    max_call_depth: float = 0
-    sync_call_count: float = 0
-    cpu_spike_pct: float = 0
-    mem_spike_pct: float = 0
-    error_rate_pct: float = 0
-    pod_restarts: float = 0
+    commit_freq: Optional[float] = None
+    co_deploy_rate: Optional[float] = None
+    api_changes: Optional[float] = None
+    downstream_count: Optional[float] = None
+    max_call_depth: Optional[float] = None
+    sync_call_count: Optional[float] = None
+    cpu_spike_pct: Optional[float] = 0
+    mem_spike_pct: Optional[float] = 0
+    error_rate_pct: Optional[float] = None
+    pod_restarts: Optional[float] = None
 
 
 @router.get("/health")
@@ -27,6 +29,9 @@ def health():
 
 @router.post("/score")
 def score(features: Features):
-    result = predict_cscore(features.model_dump())
-    result["blast_radius"] = features.api_changes * features.downstream_count
+    try:
+        result = predict_cscore(features.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    result["blast_radius"] = float(features.api_changes) * float(features.downstream_count)
     return result

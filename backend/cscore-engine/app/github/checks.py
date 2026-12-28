@@ -407,13 +407,13 @@ def classify_check_outcome(result: dict) -> tuple[str, str]:
     ):
         return "failure", "C-Score Technical Execution Failure - Blocked"
 
-    # Explicitly classified missing-evidence INCOMPLETE is non-blocking (neutral warning)
+    # Strict blocking policy: all missing-evidence INCOMPLETE assessments conclude as 'failure' (never 'neutral' or 'success')
     if (
         "incomplete_phase1_history_evidence" in overrides
         or "incomplete_phase3_evidence" in overrides
         or "phase2_incomplete_spec_evidence" in overrides
     ):
-        return "neutral", "Incomplete Risk Assessment - Non-Blocking Warning"
+        return "failure", "Incomplete Risk Assessment - Blocked (Missing Required Evidence)"
 
     # Any unclassified INCOMPLETE fails closed
     return "failure", "Incomplete Risk Assessment - Blocked (Unclassified Failure)"
@@ -426,7 +426,7 @@ def build_report(service, result, p1, p2):
     if dec == "HIGH_RISK":
         icon = "🔴 HIGH RISK"
     elif dec == "INCOMPLETE":
-        icon = "🟡 INCOMPLETE ASSESSMENT (Non-Blocking Warning)" if conclusion == "neutral" else "🔴 INCOMPLETE ASSESSMENT (Blocked)"
+        icon = "🔴 INCOMPLETE ASSESSMENT (Blocked)"
     else:
         icon = "🟢 LOW RISK"
     f = result.get("features") or {}
@@ -460,14 +460,21 @@ def build_report(service, result, p1, p2):
     sync_val = f.get("sync_call_count")
     sync_str = str(int(sync_val)) if sync_val is not None else "Unavailable (Incomplete)"
     score_str = f"**{result['cscore']}**" if result.get("cscore") is not None else "**N/A (Incomplete)**"
+    spec_status = (p2 or {}).get("spec_status") or "unspecified"
+    is_source_inferred = spec_status in ("source_inferred", "source_inferred_partial")
+    blast_str = (
+        f"**Unverified ({p2['blast_radius']}* from `{spec_status}`)**"
+        if is_source_inferred
+        else f"**{p2['blast_radius']}** ({p2['api_changes']} breaking changes x {p2['downstream_count']} consumers)"
+    )
     lines = [
         f"## C-Score Report: `{service}`",
         f"### {icon} - C-Score {score_str} (threshold {result['threshold']})",
         "",
         "| Metric | Value |",
         "|---|---|",
-        f"| Blast Radius | **{p2['blast_radius']}** ({p2['api_changes']} breaking changes x {p2['downstream_count']} consumers) |",
-        f"| API Contract Evidence | `{p2.get('spec_status') or 'unspecified'}` |",
+        f"| Blast Radius | {blast_str} |",
+        f"| API Contract Evidence | `{spec_status}` |",
         f"| Coupling Index | {coupling_status} |",
         f"| Commit Frequency (30d) | {f.get('commit_freq', 0.0)} |",
         f"| Co-Deploy Rate | {f.get('co_deploy_rate', 0.0)} |",
@@ -478,7 +485,7 @@ def build_report(service, result, p1, p2):
         f"| Error Rate % (Phase 3) | {err_rate_str} |",
         f"| Error Rate Source | {err_src_display} |",
         f"| Error Rate Evidence | {err_complete_str} |",
-        f"| Pod Restarts (Phase 3) | {int(f.get('pod_restarts', 0))} |",
+        f"| Pod Restarts (Phase 3) | {int(f['pod_restarts']) if f.get('pod_restarts') is not None else 'Unavailable'} |",
     ]
     if result.get("docker_container_restart_count") is not None:
         lines.append(f"| Docker Container Restarts | {int(result['docker_container_restart_count'])} |")
@@ -492,16 +499,10 @@ def build_report(service, result, p1, p2):
     lines.append(f"| Governance Override | `{overrides}` |")
     if dec == "INCOMPLETE":
         missing_list = ", ".join(result.get("missing_features") or []) or "unspecified"
-        if conclusion == "neutral":
-            lines += [
-                "",
-                f"> **Developer Warning (Non-Blocking):** C-Score could not generate a risk score (`cscore=None`) because required assessment evidence is unavailable (missing: `{missing_list}`). This check is marked `neutral` and does not block merge.",
-            ]
-        else:
-            lines += [
-                "",
-                f"> **Blocked (Execution/Integrity Failure):** Assessment could not complete safely (`{result.get('phase3_error') or 'technical/security failure'}`).",
-            ]
+        lines += [
+            "",
+            f"> **Blocked (Incomplete / Failed Assessment):** C-Score could not declare a safe pass (`cscore=None`, missing/failed: `{result.get('phase3_error') or missing_list}`). This check is marked `failure` and blocks merge.",
+        ]
     if result.get("phase3_error"):
         lines += ["", f"**Phase 3 Notice:** {result['phase3_error']}"]
     if (p2 or {}).get("breaking_messages"):

@@ -1,5 +1,6 @@
 """Runs the full tri-phase analysis for one Pull Request:
 Phase 1 -> Phase 2 -> Phase 3 -> Logistic Regression + Hybrid Governance -> GitHub Check."""
+import inspect
 import re
 import time
 import traceback
@@ -9,6 +10,7 @@ import uuid
 import requests
 
 from app.core import db
+from app.core.provenance import RepoScanCache, make_provenance
 from app.core.config import (
     CENTRAL_WORKFLOW_FILE,
     CENTRAL_WORKFLOW_REPO,
@@ -232,7 +234,9 @@ def evaluate_service_risk(
         result["cscore"] = None
         result["ml_cscore"] = None
         result["decision"] = "INCOMPLETE"
-        result.setdefault("governance_overrides", []).append("phase2_incomplete_spec_evidence")
+        overrides_list = result.setdefault("governance_overrides", [])
+        if "phase2_incomplete_spec_evidence" not in overrides_list:
+            overrides_list.append("phase2_incomplete_spec_evidence")
 
     if p1_status is not None:
         result["phase1_history_status"] = p1_status
@@ -252,6 +256,7 @@ def analyze_service(
     discovery=None,
     batch_id=None,
     base_sha=None,
+    scan_cache: Optional[RepoScanCache] = None,
 ):
     p1 = get_phase1_features(
         installation_id,
@@ -274,7 +279,15 @@ def analyze_service(
     )
 
     try:
-        p2 = get_phase2_features(installation_id, full_name, service, repo["id"], base_branch, head_sha, base_sha=base_sha)
+        if scan_cache is not None and "scan_cache" in inspect.signature(get_phase2_features).parameters:
+            p2 = get_phase2_features(
+                installation_id, full_name, service, repo["id"], base_branch, head_sha,
+                base_sha=base_sha, scan_cache=scan_cache,
+            )
+        else:
+            p2 = get_phase2_features(
+                installation_id, full_name, service, repo["id"], base_branch, head_sha, base_sha=base_sha
+            )
     except Exception as exc:
         # Phase 2 failure must NOT silently bypass Phase 3 execution
         p2 = {
@@ -345,9 +358,51 @@ def analyze_service(
     result["docker_container_restart_count"] = canary_meta.get("docker_container_restart_count")
     result["runner_dispatched"] = False
 
+    # Aggregate end-to-end FeatureProvenance across Phase 1, Phase 2, and Phase 3
+    p1_complete = bool(ev.get("history_complete", False))
+    p1_status = "complete" if p1_complete else ("unavailable" if ev.get("history_status") in ("unavailable", "empty") else "partial")
+    combined_provenance = {
+        "commit_freq": make_provenance(
+            "commit_freq",
+            p1.get("commit_freq") if p1_complete else None,
+            source="git_history",
+            method="30d_rolling_commit_count",
+            status=p1_status,
+            fallback_reason=None if p1_complete else f"Phase 1 history status: {ev.get('history_status', 'unknown')}",
+        ).to_dict(),
+        "co_deploy_rate": make_provenance(
+            "co_deploy_rate",
+            p1.get("co_deploy_rate") if p1_complete else None,
+            source="git_co_change_proxy",
+            method="30d_co_change_ratio",
+            status=p1_status,
+            is_static_proxy=True,
+            fallback_reason=None if p1_complete else f"Phase 1 history status: {ev.get('history_status', 'unknown')}",
+        ).to_dict(),
+        "coupling_index": make_provenance(
+            "coupling_index",
+            (
+                p1.get("ml_coupling_index")
+                if p1.get("ml_coupling_index") is not None
+                else round(float(p1.get("commit_freq", 0.0)) * float(p1.get("co_deploy_rate", 0.0)), 4)
+            ) if p1_complete else None,
+            source="git_co_change_proxy",
+            method="commit_freq_x_co_deploy_rate",
+            status=p1_status,
+            is_static_proxy=True,
+            fallback_reason=None if p1_complete else f"Phase 1 history status: {ev.get('history_status', 'unknown')}",
+        ).to_dict(),
+    }
+    if isinstance(p2.get("feature_provenance"), dict):
+        combined_provenance.update(p2["feature_provenance"])
+    if isinstance(canary_meta.get("feature_provenance"), dict):
+        combined_provenance.update(canary_meta["feature_provenance"])
+    result["feature_provenance"] = combined_provenance
+
     if (
         RUNNER_PHASE3_ENABLED
-        and phase3_source == "static_estimation"
+        and phase3_status != "execution_failed"
+        and phase3_source in ("static_estimation", "local_process_probe", "unavailable")
         and p2["blast_radius"] == 0
     ):
         from app.phases.runner_phase3 import dispatch_central_runner_workflow
@@ -497,7 +552,11 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str, ba
     reporting_error: Optional[str] = create_err
 
     try:
-        discovery = discover_services(inst, full_name, ref=base_branch, repo_id=repo["id"])
+        scan_cache = RepoScanCache()
+        if "scan_cache" in inspect.signature(discover_services).parameters:
+            discovery = discover_services(inst, full_name, ref=base_branch, repo_id=repo["id"], scan_cache=scan_cache)
+        else:
+            discovery = discover_services(inst, full_name, ref=base_branch, repo_id=repo["id"])
         services = get_pr_services(
             inst, full_name, pr_number, base_branch=base_branch, repo_id=repo["id"], discovery=discovery
         )
@@ -531,7 +590,8 @@ def run_pipeline(repo: dict, pr_number: int, head_sha: str, base_branch: str, ba
         for service in services:
             result, p1, p2 = analyze_service(
                 repo, full_name, inst, pr_number, service, base_branch, head_sha,
-                history_context=history_context, discovery=discovery, batch_id=batch_id, base_sha=base_sha,
+                history_context=history_context, discovery=discovery, batch_id=batch_id,
+                base_sha=base_sha, scan_cache=scan_cache,
             )
             if not result.get("runner_dispatched"):
                 db.save_run(repo["id"], pr_number, head_sha, service, result)

@@ -217,6 +217,14 @@ export const CiCdOverview: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-3">
           <button
+            onClick={() => window.open('https://github.com/apps/cscore-engine/installations/new', '_blank', 'noopener,noreferrer')}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-brand-cicd/40 bg-brand-cicd/10 hover:bg-brand-cicd/20 text-xs font-semibold text-brand-cicd transition-colors"
+            title="Connect a GitHub repository via C-Score GitHub App"
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            Connect Repo
+          </button>
+          <button
             onClick={() => navigate('/dimensions/cicd/calculation')}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-surface-secondary hover:bg-surface text-xs font-semibold text-text-primary transition-colors"
           >

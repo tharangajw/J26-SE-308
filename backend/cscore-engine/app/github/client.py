@@ -42,6 +42,12 @@ def get_installation_token(installation_id):
     return token
 
 
+def invalidate_installation_token(installation_id: int) -> None:
+    """Evict a cached installation token (e.g. after 401 Unauthorized) to force refresh."""
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE.pop(installation_id, None)
+
+
 def gh_get(installation_id, path, params=None):
     """Generic authenticated GET, e.g. gh_get(id, '/repos/a/b/commits')."""
     token = get_installation_token(installation_id)

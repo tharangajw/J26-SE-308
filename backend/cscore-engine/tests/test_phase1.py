@@ -649,7 +649,7 @@ def test_phase1_history_eligibility_and_ml_isolation(monkeypatch):
         assert "incomplete_phase1_history_evidence" in res["governance_overrides"]
         assert res["phase1_history_status"] == bad_status
         conc, _ = classify_check_outcome(res)
-        assert conc == "neutral"
+        assert conc == "failure"
 
     assert ml_calls == []
 
@@ -673,7 +673,7 @@ def test_phase1_history_eligibility_and_ml_isolation(monkeypatch):
     assert p1_trunc["evidence"]["history_eligible"] is False
     res_trunc = pipeline.evaluate_service_risk(p1_trunc, p2_ok, feats, evidence_complete=True)
     assert res_trunc["decision"] == "INCOMPLETE"
-    assert classify_check_outcome(res_trunc)[0] == "neutral"
+    assert classify_check_outcome(res_trunc)[0] == "failure"
 
     # 4b. Individual commit-detail fetch failure
     def detail_fail_gh_get(inst, path, params=None):
@@ -692,7 +692,7 @@ def test_phase1_history_eligibility_and_ml_isolation(monkeypatch):
     assert p1_detail_fail["evidence"]["history_eligible"] is False
     res_df = pipeline.evaluate_service_risk(p1_detail_fail, p2_ok, feats, evidence_complete=True)
     assert res_df["decision"] == "INCOMPLETE"
-    assert classify_check_outcome(res_df)[0] == "neutral"
+    assert classify_check_outcome(res_df)[0] == "failure"
 
     # 4c. 300-file cap on a commit
     def file_cap_gh_get(inst, path, params=None):
@@ -706,6 +706,6 @@ def test_phase1_history_eligibility_and_ml_isolation(monkeypatch):
     assert p1_cap["evidence"]["history_eligible"] is False
     res_cap = pipeline.evaluate_service_risk(p1_cap, p2_ok, feats, evidence_complete=True)
     assert res_cap["decision"] == "INCOMPLETE"
-    assert classify_check_outcome(res_cap)[0] == "neutral"
+    assert classify_check_outcome(res_cap)[0] == "failure"
 
     assert ml_calls == []

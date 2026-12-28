@@ -11,7 +11,9 @@ from typing import Any, Optional
 import yaml
 
 from app.core import db
+from app.core.provenance import RepoScanCache
 from app.github.client import gh_get
+from app.phases.adapters import DEFAULT_ADAPTER_REGISTRY
 
 # Directories that are never microservices (docs, CI, tests, infra, frontend, shared libs)
 NON_SERVICE_DIRS = {
@@ -206,22 +208,36 @@ def _parse_compose_services(compose_text: str) -> tuple[dict[str, Optional[str]]
     return found, nested_warnings, image_basenames
 
 
+ENTRYPOINT_FILES = {
+    "index.js", "server.js", "app.js", "main.ts", "index.ts", "server.ts",
+    "main.py", "app.py", "wsgi.py", "asgi.py", "manage.py",
+    "main.go", "Program.cs", "Startup.cs", "artisan", "config.ru",
+}
+ENTRYPOINT_DIRS = {"src", "app", "cmd", "Controllers"}
+K8S_HELM_FILES = {"Chart.yaml", "Chart.yml", "kustomization.yaml", "kustomization.yml"}
+
+
 def discover_services(
     installation_id: int,
     full_name: str,
     ref: Optional[str] = None,
     repo_id: Optional[int] = None,
+    scan_cache: Optional[RepoScanCache] = None,
 ) -> dict[str, Any]:
     """Discover confirmed microservices in a repository using multiple evidence sources.
 
-    - Generic manifests (package.json, requirements.txt) or a standalone Dockerfile
-      alone are NOT sufficient to confirm a microservice.
+    - Generic manifests alone (e.g. bare package.json without entrypoint/source) or a
+      standalone Dockerfile alone are NOT sufficient to confirm a microservice.
+    - Supports manifest + entrypoint/framework-adapter evidence (no Dockerfile/Compose required)
+      and nested monorepo subdirectories (e.g. services/orders).
     - Cross-checks SQLite service_registry against current repository paths without
       mutating or deleting registry records.
     """
+    cache = scan_cache or RepoScanCache()
     confirmed: set[str] = set()
     uncertain: set[str] = set()
     excluded: set[str] = set()
+    detected_adapters: dict[str, dict[str, Any]] = {}
     repo_evidence: dict[str, list[str]] = {}
     registry_evidence: dict[str, list[str]] = {}
     stale_registry_services: list[str] = []
@@ -315,7 +331,11 @@ def discover_services(
         has_compose = has_compose_key or has_compose_image
         has_dockerfile = False
         has_api_contract = False
+        has_entrypoint = False
+        has_k8s_helm = False
         manifests_found: list[str] = []
+        sub_dirs: list[str] = []
+        dir_file_paths: list[str] = []
 
         if has_compose_key:
             add_repo_evidence(d, "docker-compose")
@@ -328,6 +348,10 @@ def discover_services(
             dir_entries = gh_get(installation_id, f"/repos/{full_name}/contents/{d}", params=params)
             if isinstance(dir_entries, list):
                 filenames = {e.get("name", "") for e in dir_entries if e.get("type") == "file"}
+                dirnames = {e.get("name", "") for e in dir_entries if e.get("type") == "dir"}
+                sub_dirs = sorted(sd for sd in dirnames if not is_non_service_dir(sd))
+                dir_file_paths = [f"{d}/{fn}" for fn in sorted(filenames)] + [f"{d}/{sd}/_" for sd in sorted(dirnames)]
+
                 if "Dockerfile" in filenames:
                     has_dockerfile = True
                     add_repo_evidence(d, "Dockerfile")
@@ -342,22 +366,85 @@ def discover_services(
                 if any(f.endswith(".csproj") for f in filenames):
                     manifests_found.append(".csproj")
                     add_repo_evidence(d, "manifest:.csproj")
+                eps = sorted((filenames & ENTRYPOINT_FILES) | (dirnames & ENTRYPOINT_DIRS))
+                if eps:
+                    has_entrypoint = True
+                    for ep in eps[:3]:
+                        add_repo_evidence(d, f"entrypoint:{ep}")
+                if (filenames & K8S_HELM_FILES) or any(fn.endswith((".yaml", ".yml")) and ("deploy" in fn.lower() or "k8s" in fn.lower()) for fn in filenames):
+                    has_k8s_helm = True
+                    add_repo_evidence(d, "k8s_helm_manifest")
         except Exception as exc:
             limitations.append(f"Could not inspect directory '{d}': {exc}")
 
-        # Confirmation requires strong deployable-service evidence:
-        # - Docker Compose entry, OR
-        # - API contract (openapi/swagger) with Dockerfile or manifest, OR
-        # - Both a Dockerfile AND an application manifest (deployable service)
-        # Generic manifest alone, Dockerfile alone, or stale registry alone -> uncertain.
+        adapter_match = DEFAULT_ADAPTER_REGISTRY.detect_adapter(dir_file_paths, service_dir=d) if dir_file_paths else None
+        if adapter_match and adapter_match.adapter_id != "generic":
+            detected_adapters[d] = {
+                "adapter_id": adapter_match.adapter_id,
+                "language": adapter_match.language,
+                "framework": adapter_match.framework,
+                "confidence": adapter_match.confidence,
+            }
+
         has_manifest = len(manifests_found) > 0
+        has_stack_service = has_manifest and has_entrypoint and (adapter_match is not None and adapter_match.adapter_id != "generic")
         is_confirmed = (
             has_compose
             or (has_api_contract and (has_dockerfile or has_manifest))
             or (has_dockerfile and has_manifest)
+            or has_stack_service
+            or (has_k8s_helm and (has_manifest or has_entrypoint))
         )
         if is_confirmed:
             confirmed.add(d)
+        elif not has_manifest and not has_dockerfile and not has_api_contract and sub_dirs:
+            # Monorepo container folder (e.g. services/orders): inspect 1 level deeper
+            nested_confirmed = False
+            for sd in sub_dirs:
+                nested_key = f"{d}/{sd}"
+                try:
+                    sub_entries = cache.get_tree(
+                        full_name,
+                        f"{ref or 'default'}:{nested_key}",
+                        lambda nk=nested_key: [
+                            f"{e.get('type')}:{e.get('name')}"
+                            for e in (gh_get(installation_id, f"/repos/{full_name}/contents/{nk}", params=params) or [])
+                            if isinstance(e, dict) and e.get("name")
+                        ],
+                    )
+                    sub_files = {x.split(":", 1)[1] for x in sub_entries if x.startswith("file:")}
+                    sub_dirs_inner = {x.split(":", 1)[1] for x in sub_entries if x.startswith("dir:")}
+                    sub_manifests = sorted(sub_files & APP_MANIFEST_FILES)
+                    if any(f.endswith(".csproj") for f in sub_files):
+                        sub_manifests.append(".csproj")
+                    sub_ep = bool((sub_files & ENTRYPOINT_FILES) or (sub_dirs_inner & ENTRYPOINT_DIRS))
+                    sub_df = "Dockerfile" in sub_files
+                    sub_api = bool(sub_files & API_CONTRACT_FILES)
+                    sub_paths = [f"{nested_key}/{fn}" for fn in sorted(sub_files)]
+                    sub_match = DEFAULT_ADAPTER_REGISTRY.detect_adapter(sub_paths, service_dir=nested_key) if sub_paths else None
+                    if (
+                        (sub_manifests and (sub_ep or sub_df or sub_api))
+                        or (sub_api and sub_df)
+                    ):
+                        confirmed.add(nested_key)
+                        nested_confirmed = True
+                        for m in sub_manifests:
+                            add_repo_evidence(nested_key, f"manifest:{m}")
+                        if sub_ep:
+                            add_repo_evidence(nested_key, "entrypoint")
+                        if sub_df:
+                            add_repo_evidence(nested_key, "Dockerfile")
+                        if sub_match and sub_match.adapter_id != "generic":
+                            detected_adapters[nested_key] = {
+                                "adapter_id": sub_match.adapter_id,
+                                "language": sub_match.language,
+                                "framework": sub_match.framework,
+                                "confidence": sub_match.confidence,
+                            }
+                except Exception:
+                    continue
+            if not nested_confirmed:
+                uncertain.add(d)
         else:
             uncertain.add(d)
 
@@ -377,6 +464,7 @@ def discover_services(
         "confirmed_services": sorted(confirmed),
         "uncertain_directories": sorted(uncertain),
         "excluded_directories": sorted(excluded),
+        "detected_adapters": detected_adapters,
         "evidence": repo_evidence,
         "registry_evidence": registry_evidence,
         "stale_registry_services": stale_registry_services,
