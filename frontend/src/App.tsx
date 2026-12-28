@@ -19,9 +19,6 @@ import { PerformanceCalculationPage } from './pages/PerformanceCalculationPage';
 import { FaultToleranceDashboard } from './components/resilience/FaultToleranceDashboard';
 import { FaultToleranceCalculation } from './components/resilience/FaultToleranceCalculation';
 import { ResilienceHistory } from './components/resilience/ResilienceHistory';
-import { Phase1Dashboard } from './pages/Phase1Dashboard';
-import { Phase2Dashboard } from './pages/Phase2Dashboard';
-import { Phase3Dashboard } from './pages/Phase3Dashboard';
 import { CiCdOverview } from './pages/CiCdOverview';
 import { PScoreSummaryReportPage } from './pages/PScoreSummaryReportPage';
 import { PScoreTechnicalReportPage } from './pages/PScoreTechnicalReportPage';
@@ -63,9 +60,9 @@ function App() {
             <Route path="dimensions/cicd/calculation" element={<CiCdCalculationPage />} />
             <Route path="cicd/calculation" element={<CiCdCalculationPage />} />
             <Route path="dimensions/:dimensionId" element={<DimensionPage />} />
-            <Route path="phase1/coupling" element={<Phase1Dashboard />} />
-            <Route path="phase2/blast-radius" element={<Phase2Dashboard />} />
-            <Route path="phase3/telemetry" element={<Phase3Dashboard />} />
+            <Route path="phase1/coupling" element={<Navigate to="/dimensions/cicd?tab=phase1" replace />} />
+            <Route path="phase2/blast-radius" element={<Navigate to="/dimensions/cicd?tab=phase2" replace />} />
+            <Route path="phase3/telemetry" element={<Navigate to="/dimensions/cicd?tab=phase3" replace />} />
             <Route path="assessment" element={<Assessment />} />
             <Route path="architecture" element={<Architecture />} />
             <Route path="evidence" element={<div className="p-8">Evidence Review is integrated into Assessment</div>} />

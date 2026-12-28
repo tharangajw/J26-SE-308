@@ -1,20 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import {
   Calculator,
-  GitMerge,
   GitPullRequest,
   Network,
   Activity,
   Cpu,
-  Layers,
   AlertTriangle,
-  CheckCircle2,
-  XCircle,
   ShieldAlert,
   ShieldCheck,
-  Code2,
-  Boxes,
-  HelpCircle,
   Sliders,
   Sparkles
 } from 'lucide-react';
@@ -31,25 +24,21 @@ export const CiCdCalculationPage: React.FC = () => {
   const [podRestarts, setPodRestarts] = useState<number>(2);
 
   // Active Tab
-  const [activeTab, setActiveTab] = useState<'all' | 'phase1' | 'phase2' | 'phase3' | 'xgboost'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'phase1' | 'phase2' | 'phase3' | 'model'>('all');
 
   // Phase 1 Computations
   const normFreq = Math.min(commitFreq / 24.0, 1.0);
   const couplingIndex = Number((0.5 * normFreq + 0.5 * coDeployRate).toFixed(3));
-  const p1HighRisk = couplingIndex > 0.5;
 
   // Phase 2 Computations
   const blastRadius = apiChanges * downstreamCount;
-  const p2HighRisk = blastRadius > 0;
 
-  // Phase 3 Indicators
-  const p3HighRisk = podRestarts > 0 || errorRatePct > 2.0 || maxCallDepth > 3 || syncCallCount > 4;
-
-  // Live Model Scoring State from Backend API (/score)
-  const [calculatedScore, setCalculatedScore] = useState<number>(12.0);
+  // Live Model Scoring State from Backend API (/score) — never fabricated when disconnected
+  const [calculatedScore, setCalculatedScore] = useState<number | null>(null);
   const [isHighRisk, setIsHighRisk] = useState<boolean>(false);
-  const [threshold, setThreshold] = useState<number>(40.5);
+  const [threshold, setThreshold] = useState<number | null>(null);
   const [isLiveEngine, setIsLiveEngine] = useState<boolean>(false);
+  const [scoreError, setScoreError] = useState<boolean>(false);
 
   useEffect(() => {
     let active = true;
@@ -75,24 +64,23 @@ export const CiCdCalculationPage: React.FC = () => {
         if (res.ok) {
           const data = await res.json();
           if (active) {
-            setCalculatedScore(data.cscore);
+            setCalculatedScore(typeof data.cscore === 'number' ? data.cscore : null);
             setIsHighRisk(data.decision === 'HIGH_RISK');
-            setThreshold(data.threshold || 40.5);
+            setThreshold(typeof data.threshold === 'number' ? data.threshold : null);
             setIsLiveEngine(true);
+            setScoreError(false);
           }
           return;
         }
       } catch {
-        // Fallback when backend is disconnected
+        // Backend unreachable
       }
 
       if (active) {
-        // Deterministic guardrail formula fallback
-        const blast = apiChanges * downstreamCount;
-        const fallbackScore = blast > 0 ? 98.0 : (couplingIndex > 0.5 ? 23.25 : 5.18);
-        setCalculatedScore(fallbackScore);
-        setIsHighRisk(fallbackScore > 40.5);
+        setCalculatedScore(null);
+        setIsHighRisk(false);
         setIsLiveEngine(false);
+        setScoreError(true);
       }
     };
 
@@ -101,7 +89,7 @@ export const CiCdCalculationPage: React.FC = () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [commitFreq, coDeployRate, apiChanges, downstreamCount, maxCallDepth, syncCallCount, errorRatePct, podRestarts, couplingIndex]);
+  }, [commitFreq, coDeployRate, apiChanges, downstreamCount, maxCallDepth, syncCallCount, errorRatePct, podRestarts]);
 
   return (
     <div className="h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto space-y-6">
@@ -114,13 +102,13 @@ export const CiCdCalculationPage: React.FC = () => {
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="font-bold text-xl text-text-primary tracking-wide">CI/CD Mathematical &amp; Calculation Logic</h1>
+              <h1 className="font-bold text-xl text-text-primary tracking-wide">How C-Score Works &amp; Risk Simulator</h1>
               <span className="text-xs px-2.5 py-0.5 rounded-full font-mono bg-purple-500/10 border border-purple-500/30 text-purple-400">
-                Phases 1, 2, 3 &amp; XGBoost Brain
+                3 Checks + Logistic Regression
               </span>
             </div>
             <p className="text-xs text-text-secondary mt-1">
-              Formal mathematical formulations, normalization criteria, algorithmic bounds &amp; ML synthesis formulas.
+              Plain-language explanation of the 3 risk checks, interactive backend simulator, and underlying formulas.
             </p>
           </div>
         </div>
@@ -167,14 +155,14 @@ export const CiCdCalculationPage: React.FC = () => {
             Phase 3
           </button>
           <button
-            onClick={() => setActiveTab('xgboost')}
+            onClick={() => setActiveTab('model')}
             className={`px-3 py-1.5 rounded-lg border transition-colors ${
-              activeTab === 'xgboost'
+              activeTab === 'model'
                 ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40 font-semibold'
                 : 'bg-surface-secondary text-text-muted border-border hover:text-text-primary'
             }`}
           >
-            XGBoost Brain
+            Risk Model
           </button>
         </div>
       </div>
@@ -305,6 +293,37 @@ export const CiCdCalculationPage: React.FC = () => {
             </div>
             <div>
               <div className="flex justify-between text-xs text-text-secondary mb-1">
+                <span>Sync Call Count:</span>
+                <span className="font-mono font-bold text-amber-400">{syncCallCount}</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="15"
+                value={syncCallCount}
+                onChange={e => setSyncCallCount(Number(e.target.value))}
+                className="w-full accent-amber-400 h-1.5 bg-background rounded-lg appearance-none cursor-pointer"
+              />
+            </div>
+            <div>
+              <div className="flex justify-between text-xs text-text-secondary mb-1">
+                <span>Error Rate (%):</span>
+                <span className={`font-mono font-bold ${errorRatePct > 5 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  {errorRatePct}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="25"
+                step="0.5"
+                value={errorRatePct}
+                onChange={e => setErrorRatePct(Number(e.target.value))}
+                className="w-full accent-rose-400 h-1.5 bg-background rounded-lg appearance-none cursor-pointer"
+              />
+            </div>
+            <div>
+              <div className="flex justify-between text-xs text-text-secondary mb-1">
                 <span>Pod Restarts (F10):</span>
                 <span className="font-mono font-bold text-rose-400">{podRestarts}</span>
               </div>
@@ -317,50 +336,66 @@ export const CiCdCalculationPage: React.FC = () => {
                 className="w-full accent-rose-400 h-1.5 bg-background rounded-lg appearance-none cursor-pointer"
               />
             </div>
-            <div className="pt-2 border-t border-border/40 text-xs font-mono flex justify-between items-center">
-              <span className="text-text-muted">Error Rate (F9):</span>
-              <span className={`font-bold ${errorRatePct > 2 ? 'text-rose-400' : 'text-emerald-400'}`}>
-                {errorRatePct}%
-              </span>
-            </div>
           </div>
 
           {/* Result Card */}
           <div className={`p-4 rounded-lg border flex flex-col justify-between ${
-            isHighRisk ? 'bg-rose-500/10 border-rose-500/30' : 'bg-emerald-500/10 border-emerald-500/30'
+            scoreError || calculatedScore === null
+              ? 'bg-surface-secondary/60 border-border'
+              : isHighRisk
+              ? 'bg-rose-500/10 border-rose-500/30'
+              : 'bg-emerald-500/10 border-emerald-500/30'
           }`}>
             <div>
               <div className="flex items-center justify-between font-mono text-[10px] font-bold uppercase tracking-wider">
                 <div className="flex items-center gap-1.5">
-                  <span className={isHighRisk ? 'text-rose-400' : 'text-emerald-400'}>
+                  <span className={scoreError || calculatedScore === null ? 'text-text-muted' : isHighRisk ? 'text-rose-400' : 'text-emerald-400'}>
                     Synthesis Verdict
                   </span>
                   <span className={`text-[9px] px-1.5 py-0.2 rounded font-mono ${
-                    isLiveEngine ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-surface-secondary text-text-muted border border-border/40'
+                    isLiveEngine ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
                   }`}>
-                    {isLiveEngine ? 'XGBoost Live' : 'Deterministic'}
+                    {isLiveEngine ? 'Logistic Regression Live' : 'Backend Unavailable'}
                   </span>
                 </div>
-                {isHighRisk ? <ShieldAlert className="w-4 h-4 text-rose-400" /> : <ShieldCheck className="w-4 h-4 text-emerald-400" />}
+                {scoreError || calculatedScore === null ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-400" />
+                ) : isHighRisk ? (
+                  <ShieldAlert className="w-4 h-4 text-rose-400" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                )}
               </div>
               <div className="mt-2">
                 <div className="text-[10px] text-text-muted uppercase">Calculated C-Score</div>
                 <div className={`text-3xl font-extrabold font-mono mt-0.5 ${
-                  isHighRisk ? 'text-rose-400' : 'text-emerald-400'
+                  scoreError || calculatedScore === null ? 'text-text-muted' : isHighRisk ? 'text-rose-400' : 'text-emerald-400'
                 }`}>
-                  {calculatedScore}
+                  {calculatedScore !== null ? calculatedScore : 'Unavailable'}
                 </div>
                 <div className="text-[11px] font-mono text-text-muted mt-1">
-                  Threshold: <b>&gt; 40.5</b> = HIGH RISK
+                  {threshold !== null ? (
+                    <>Threshold: <b>&gt; {threshold}</b> = HIGH RISK</>
+                  ) : (
+                    'Start backend server for live threshold & prediction'
+                  )}
                 </div>
               </div>
             </div>
 
             <div className="mt-3 pt-2 border-t border-border/40">
               <div className={`text-xs font-bold font-mono px-2 py-1 rounded text-center ${
-                isHighRisk ? 'bg-rose-500/20 text-rose-400' : 'bg-emerald-500/20 text-emerald-400'
+                scoreError || calculatedScore === null
+                  ? 'bg-surface text-text-muted border border-border'
+                  : isHighRisk
+                  ? 'bg-rose-500/20 text-rose-400'
+                  : 'bg-emerald-500/20 text-emerald-400'
               }`}>
-                {isHighRisk ? 'PIPELINE ABORT (BLOCK PR)' : 'PIPELINE PASS (PROCEED)'}
+                {scoreError || calculatedScore === null
+                  ? 'BACKEND DISCONNECTED (NO FAKE SCORE)'
+                  : isHighRisk
+                  ? 'PIPELINE ABORT (BLOCK PR)'
+                  : 'PIPELINE PASS (PROCEED)'}
               </div>
             </div>
           </div>
@@ -586,7 +621,7 @@ export const CiCdCalculationPage: React.FC = () => {
       )}
 
       {/* ── SECTION 4: LOGISTIC REGRESSION MASTER BRAIN & GUARDRAILS ── */}
-      {(activeTab === 'all' || activeTab === 'xgboost') && (
+      {(activeTab === 'all' || activeTab === 'model') && (
         <div className="bg-surface border border-emerald-500/30 rounded-xl p-6 space-y-5">
           <div className="flex items-center justify-between border-b border-border/60 pb-3">
             <div className="flex items-center gap-3">
@@ -670,30 +705,30 @@ export const CiCdCalculationPage: React.FC = () => {
                 </p>
               </div>
 
-              {/* Colab Verified Training Stats Card */}
+              {/* V2 Held-Out Verification Stats Card */}
               <div className="p-5 rounded-xl bg-emerald-500/5 border border-emerald-500/20 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-emerald-400 font-mono flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" /> Colab Training Verification
+                    <Sparkles className="w-3.5 h-3.5" /> V2 Held-Out Evaluation
                   </span>
-                  <span className="text-[10px] font-mono text-text-muted">ci_cd_dataset_v2.xlsx</span>
+                  <span className="text-[10px] font-mono text-text-muted">dataset_v2.csv</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2 text-xs font-mono">
                   <div className="p-2 rounded bg-surface border border-border/50">
                     <span className="text-text-muted text-[10px]">ROC-AUC:</span>
-                    <div className="font-bold text-emerald-400 text-sm">0.8269</div>
+                    <div className="font-bold text-emerald-400 text-sm">0.7022</div>
                   </div>
                   <div className="p-2 rounded bg-surface border border-border/50">
                     <span className="text-text-muted text-[10px]">Test Accuracy:</span>
-                    <div className="font-bold text-blue-400 text-sm">78.81%</div>
+                    <div className="font-bold text-blue-400 text-sm">66.40%</div>
                   </div>
                   <div className="p-2 rounded bg-surface border border-border/50">
-                    <span className="text-text-muted text-[10px]">Dataset Size:</span>
-                    <div className="font-bold text-text-primary text-sm">100,000 Rows</div>
+                    <span className="text-text-muted text-[10px]">Split Size:</span>
+                    <div className="font-bold text-text-primary text-sm">8k / 2k Rows</div>
                   </div>
                   <div className="p-2 rounded bg-surface border border-border/50">
-                    <span className="text-text-muted text-[10px]">Best Iteration:</span>
-                    <div className="font-bold text-purple-400 text-sm">161 Trees</div>
+                    <span className="text-text-muted text-[10px]">MCC (thr 0.405):</span>
+                    <div className="font-bold text-purple-400 text-sm">0.2858</div>
                   </div>
                 </div>
               </div>

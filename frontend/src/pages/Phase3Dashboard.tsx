@@ -169,7 +169,7 @@ const CANARY_TEST_PAYLOADS: Record<string, { label: string; payload: any }> = {
   },
 };
 
-export const Phase3Dashboard: React.FC = () => {
+export const Phase3Dashboard: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const [backendConnected, setBackendConnected] = useState<boolean | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [simulating, setSimulating] = useState<string | null>(null);
@@ -253,7 +253,7 @@ export const Phase3Dashboard: React.FC = () => {
   ];
 
   return (
-    <div className="h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto space-y-6">
+    <div className={embedded ? "space-y-6" : "h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto space-y-6"}>
 
       {/* Backend Disconnected Banner */}
       {backendConnected === false && (
@@ -275,7 +275,7 @@ export const Phase3Dashboard: React.FC = () => {
         </div>
       )}
 
-      {/* ── Top Header Banner ── */}
+      {!embedded && (
       <div className="flex flex-wrap lg:flex-nowrap justify-between items-center bg-surface border border-border rounded-xl p-4 shadow-sm gap-4">
         <div className="flex items-center gap-4">
           <div className="w-12 h-12 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-center justify-center shadow-[0_0_15px_rgba(245,158,11,0.15)]">
@@ -324,6 +324,7 @@ export const Phase3Dashboard: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
 
       {/* ── Canary Sandbox Live Trigger Bar ── */}
       <div className="bg-surface border border-border rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">

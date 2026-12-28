@@ -51,7 +51,7 @@ interface ServiceDistItem {
   color: string;
 }
 
-export const Phase1Dashboard = () => {
+export const Phase1Dashboard = ({ embedded = false }: { embedded?: boolean }) => {
   const [currentCoupling, setCurrentCoupling] = useState<number>(0);
   const [currentCommitFreq, setCurrentCommitFreq] = useState<number>(0);
   const [currentCoDeploy, setCurrentCoDeploy] = useState<number>(0);
@@ -147,7 +147,7 @@ export const Phase1Dashboard = () => {
   const lowestCoupledService = [...services].sort((a, b) => a.couplingIndex - b.couplingIndex)[0];
 
   return (
-    <div className="h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto">
+    <div className={embedded ? "space-y-6" : "h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto"}>
       {showVerdict && liveLogs.result && (
         <VerdictPopup
           result={liveLogs.result}
@@ -157,7 +157,7 @@ export const Phase1Dashboard = () => {
           onClose={() => setShowVerdict(false)}
         />
       )}
-      {/* ── Header ── */}
+      {!embedded && (
       <div className="flex flex-wrap lg:flex-nowrap justify-between items-center bg-surface border border-border rounded-xl p-4 shadow-sm mb-6 gap-4">
         <div className="flex items-center gap-4">
           <div className="w-12 h-12 bg-brand-cicd/10 border border-brand-cicd/20 rounded-xl flex items-center justify-center shadow-[0_0_15px_rgba(59,130,246,0.15)]">
@@ -198,6 +198,7 @@ export const Phase1Dashboard = () => {
           )}
         </div>
       </div>
+      )}
 
       {/* ── Backend Disconnected State ── */}
       {backendConnected === false && (

@@ -33,7 +33,7 @@ import {
   Cell
 } from 'recharts';
 
-export const Phase2Dashboard = () => {
+export const Phase2Dashboard = ({ embedded = false }: { embedded?: boolean }) => {
   const [backendConnected, setBackendConnected] = useState<boolean | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [avgBlast, setAvgBlast] = useState(0);
@@ -154,7 +154,7 @@ export const Phase2Dashboard = () => {
   }, [filterMode]);
 
   return (
-    <div className="h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto space-y-6">
+    <div className={embedded ? "space-y-6" : "h-full bg-background text-text-primary p-4 lg:p-6 overflow-y-auto space-y-6"}>
       {showVerdict && liveLogs.result && (
         <VerdictPopup
           result={liveLogs.result}
@@ -164,7 +164,22 @@ export const Phase2Dashboard = () => {
           onClose={() => setShowVerdict(false)}
         />
       )}
-      {/* ── Header ── */}
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-surface border border-border rounded-xl p-3">
+          <div className="text-xs text-text-secondary">
+            <span className="font-semibold text-text-primary">API &amp; Dependency Check (Phase 2):</span> Compares OpenAPI specs (<code className="font-mono text-purple-400">oasdiff</code>) and Compose service dependencies.
+          </div>
+          <button
+            onClick={handleSyncArchitecture}
+            disabled={syncing || !backendConnected}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/20 text-purple-400 text-xs font-semibold transition-colors disabled:opacity-50"
+            title="Auto-scan repository docker-compose to discover dependencies"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing ? 'Scanning Repo...' : 'Scan Architecture'}
+          </button>
+        </div>
+      ) : (
       <div className="flex flex-wrap lg:flex-nowrap justify-between items-center bg-surface border border-border rounded-xl p-4 shadow-sm gap-4">
         <div className="flex items-center gap-4">
           <div className="w-12 h-12 bg-purple-500/10 border border-purple-500/20 rounded-xl flex items-center justify-center shadow-[0_0_15px_rgba(168,85,247,0.15)]">
@@ -220,6 +235,7 @@ export const Phase2Dashboard = () => {
           )}
         </div>
       </div>
+      )}
 
       {/* ── Backend Disconnected Notice ── */}
       {backendConnected === false && (
@@ -592,34 +608,38 @@ export const Phase2Dashboard = () => {
                 </p>
               </div>
 
-              {/* Graph Nodes Breakdown */}
-              <div className="bg-surface border border-border rounded-xl p-5 flex flex-col">
-                <div className="flex items-center justify-between mb-3">
-                  <div className="text-xs text-text-muted uppercase tracking-wider font-semibold">Service Registry Links</div>
-                  <span className="text-xs font-mono text-purple-400 bg-purple-500/10 px-2 py-0.5 rounded border border-purple-500/20">
-                    {graph.nodes.length} Nodes
-                  </span>
-                </div>
-                
-                <div>
-                  {graph.edges.length > 0 ? (
-                    <ServiceDependencyGraph nodes={graph.nodes} edges={graph.edges} />
-                  ) : (
-                    <div className="text-center text-xs text-text-muted py-4">
-                      No dependencies registered in database.
-                    </div>
-                  )}
-                </div>
-
-                <div className="mt-4 pt-3 border-t border-border/50 text-[11px] text-text-muted flex items-center justify-between">
-                  <span>Database Table:</span>
-                  <code className="text-text-primary font-mono">service_registry</code>
-                </div>
-              </div>
-
             </div>
 
           </div>
+
+          {/* ── Full-Width Service Registry Links Architecture Section ── */}
+          <section className="w-full bg-surface border border-border rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-4">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <Network className="w-5 h-5 text-purple-400" />
+                  <h3 className="text-base font-bold text-text-primary">Service Registry Links</h3>
+                  <span className="text-xs font-mono text-purple-400 bg-purple-500/10 px-2.5 py-0.5 rounded-full border border-purple-500/20">
+                    {graph.nodes.length} Services
+                  </span>
+                </div>
+                <p className="text-xs text-text-secondary mt-1">
+                  Visual architecture map of registered services and their recorded dependencies.
+                </p>
+              </div>
+              <div className="text-xs text-text-muted font-mono">
+                Source: <code className="text-text-primary">service_registry</code>
+              </div>
+            </div>
+
+            {graph.edges.length > 0 || graph.nodes.length > 0 ? (
+              <ServiceDependencyGraph nodes={graph.nodes} edges={graph.edges} />
+            ) : (
+              <div className="text-center text-sm text-text-muted py-12 border border-dashed border-border rounded-xl">
+                No dependencies registered in database. Click &quot;Scan Architecture&quot; above to discover services.
+              </div>
+            )}
+          </section>
         </>
       )}
     </div>

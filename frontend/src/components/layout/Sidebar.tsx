@@ -18,8 +18,7 @@ import {
   TrendingUp,
   ShieldAlert,
   Sparkles,
-  Wrench,
-  GitPullRequest
+  Wrench
 } from 'lucide-react';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -158,10 +157,7 @@ export const Sidebar: React.FC = () => {
               <NavItem to="/dimensions/fault-tolerance/calculation" icon={<Calculator />} label="Calculation Logic" />
             </NavGroup>
             <NavGroup icon={<GitMerge />} label="CI/CD Integration" defaultOpen={true}>
-              <NavItem to="/dimensions/cicd" icon={<LayoutDashboard />} label="Overview" end={true} />
-              <NavItem to="/phase1/coupling" icon={<GitPullRequest />} label="Phase 1: Coupling" />
-              <NavItem to="/phase2/blast-radius" icon={<Network />} label="Phase 2: Blast Radius" />
-              <NavItem to="/phase3/telemetry" icon={<Activity />} label="Phase 3: Telemetry" />
+              <NavItem to="/dimensions/cicd" icon={<LayoutDashboard />} label="CI/CD Overview" end={true} />
               <NavItem to="/dimensions/cicd/calculation" icon={<Calculator />} label="Calculation Logic" />
             </NavGroup>
           </nav>
