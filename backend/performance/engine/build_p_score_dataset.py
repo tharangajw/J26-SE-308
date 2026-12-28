@@ -8,6 +8,18 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from feature_normalizer import (
+    DEFAULT_LATENCY_SLO_MS,
+    normalize_cpu,
+    normalize_error_rate,
+    normalize_latency,
+    normalize_memory,
+)
+
 RAW_DATASET_DIR = os.environ.get(
     "RAW_DATASET_DIR",
     r"D:\Programming\Data Set\archive\raw_dataset",
@@ -17,7 +29,7 @@ OUTPUT_CSV = os.environ.get(
     r"D:\Programming\Data Set\archive\all_experiments_p_score_dataset.csv",
 )
 GRID_SEC = 5.0
-MAX_LATENCY_MS = 1000.0
+LATENCY_SLO_MS = float(os.environ.get("LATENCY_SLO_MS", str(DEFAULT_LATENCY_SLO_MS)))
 CAUSAL_BASELINE_SEC = 90.0  # Initial warm-up baseline window (strictly past-only, label-blind)
 
 
@@ -232,7 +244,14 @@ def main() -> None:
 
         cpu_matrix = []
         mem_matrix = []
-        err_sum = np.zeros(len(grid_ts), dtype=float)
+        # Separate infrastructure diagnostic signals (NEVER mixed into HTTP request error_rate)
+        diag_oom_rate = np.zeros(len(grid_ts), dtype=float)
+        diag_packet_drops_rate = np.zeros(len(grid_ts), dtype=float)
+        diag_net_recv_errors_rate = np.zeros(len(grid_ts), dtype=float)
+        diag_mem_failures_rate = np.zeros(len(grid_ts), dtype=float)
+        # Optional HTTP request error counters when present in Prometheus dumps
+        failed_req_rate = np.zeros(len(grid_ts), dtype=float)
+        total_req_rate = np.zeros(len(grid_ts), dtype=float)
 
         for service, meta in pod_meta.items():
             cpu_ts, cpu_val = load_prom_series(
@@ -243,21 +262,39 @@ def main() -> None:
             )
             if len(cpu_ts) >= 2:
                 cpu_rate = interpolate_rate_on_grid(cpu_ts, cpu_val, grid_ts)
-                cpu_matrix.append(np.clip(cpu_rate / meta["cpu_limit"], 0.0, 1.0))
+                cpu_matrix.append(
+                    np.array(
+                        [normalize_cpu(val, meta["cpu_limit"], decimals=5) for val in cpu_rate],
+                        dtype=float,
+                    )
+                )
             if len(mem_ts) >= 1:
                 mem_g = interpolate_gauge_on_grid(mem_ts, mem_val, grid_ts)
-                mem_matrix.append(np.clip(mem_g / meta["mem_limit"], 0.0, 1.0))
+                mem_matrix.append(
+                    np.array(
+                        [normalize_memory(val, meta["mem_limit"], decimals=5) for val in mem_g],
+                        dtype=float,
+                    )
+                )
 
-            # Real leak-free failure counters
-            for pat, scale in (
-                (f"{service}_container_network_receive_errors_total*", 1.0),
-                (f"{service}_container_network_receive_packets_dropped_total*", 1.0),
-                (f"{service}_container_oom_events_total*", 10.0),
-                (f"{service}_container_memory_failures_total*", 1.0 / 10000.0),
+            # Separate infrastructure diagnostic counters (kept out of request error_rate)
+            for pat, target_arr in (
+                (f"{service}_container_network_receive_errors_total*", diag_net_recv_errors_rate),
+                (f"{service}_container_network_receive_packets_dropped_total*", diag_packet_drops_rate),
+                (f"{service}_container_oom_events_total*", diag_oom_rate),
+                (f"{service}_container_memory_failures_total*", diag_mem_failures_rate),
             ):
                 ets, evals = load_prom_series(prom_dir, pat)
                 if len(ets) >= 2:
-                    err_sum += interpolate_rate_on_grid(ets, evals, grid_ts) * scale
+                    target_arr += interpolate_rate_on_grid(ets, evals, grid_ts)
+
+            # Request-based HTTP counters if present in experiment metrics
+            req_tot_ts, req_tot_val = load_prom_series(prom_dir, f"{service}_http_requests_total*")
+            if len(req_tot_ts) >= 2:
+                total_req_rate += interpolate_rate_on_grid(req_tot_ts, req_tot_val, grid_ts)
+            req_err_ts, req_err_val = load_prom_series(prom_dir, f"{service}_http_requests_5xx_total*")
+            if len(req_err_ts) >= 2:
+                failed_req_rate += interpolate_rate_on_grid(req_err_ts, req_err_val, grid_ts)
 
         if not cpu_matrix or not mem_matrix:
             skipped += 1
@@ -267,7 +304,13 @@ def main() -> None:
         # Cluster-level resource saturation per 5s bucket (90th percentile across pods captures hot pods)
         cpu_grid = np.percentile(np.vstack(cpu_matrix), 90, axis=0)
         mem_grid = np.percentile(np.vstack(mem_matrix), 90, axis=0)
-        err_grid = np.clip(err_sum / 10.0, 0.0, 1.0)
+        err_grid = np.array(
+            [
+                normalize_error_rate(f_req, t_req, decimals=5)
+                for f_req, t_req in zip(failed_req_rate, total_req_rate)
+            ],
+            dtype=float,
+        )
 
         # 3. Trace latency stats per 5s window (sliding 15s window for smooth P95)
         p95_crit = np.full(len(grid_ts), np.nan, dtype=float)
@@ -336,15 +379,19 @@ def main() -> None:
                     "experiment_id": exp_name,
                     "fault_type": fault_type,
                     "timestamp": round(t_curr, 2),
-                    # Raw normalized metrics
+                    # Canonical 4D normalized features via shared feature_normalizer (Single Source of Truth)
                     "cpu_norm": round(float(cpu_grid[i]), 5),
                     "memory_norm": round(float(mem_grid[i]), 5),
                     "p95_latency_ms": round(float(p95_crit[i]), 3),
                     "p50_latency_ms": round(float(p50_crit[i]), 3),
-                    "latency_norm": round(
-                        float(np.clip(float(p95_crit[i]) / MAX_LATENCY_MS, 0.0, 1.0)), 5
-                    ),
+                    "latency_slo_ms": round(float(LATENCY_SLO_MS), 2),
+                    "latency_norm": normalize_latency(float(p95_crit[i]), LATENCY_SLO_MS, decimals=5),
                     "error_rate": round(float(err_grid[i]), 5),
+                    # Separate infrastructure diagnostic signals (not mixed into request error_rate)
+                    "diag_oom_events_rate": round(float(diag_oom_rate[i]), 5),
+                    "diag_packet_drops_rate": round(float(diag_packet_drops_rate[i]), 5),
+                    "diag_net_recv_errors_rate": round(float(diag_net_recv_errors_rate[i]), 5),
+                    "diag_memory_failures_rate": round(float(diag_mem_failures_rate[i]), 5),
                     # Causal warm-up-calibrated normalized metrics (zero future/label leakage)
                     "cpu_rel_norm": round(cpu_rel_norm, 5),
                     "mem_rel_norm": round(mem_rel_norm, 5),

@@ -135,14 +135,24 @@ export const PerformanceCalculationPage: React.FC = () => {
     return { isWarmedUp, isOutlier, penalty, deductionPts };
   }, [containerUptimeSec, decisionScore]);
 
-  // Composite Performance P-Score (15% of OP)
+  // Composite Performance P-Score (15% of OP — includes critical-component gate rule >= 0.80 -> Cap 50)
   const totalDeductions =
     driftCalc.deductionPts +
     fanOutCalc.deductionPts +
     throughputCalc.deductionPts +
     resourceCalc.deductionPts +
     anomalyCalc.deductionPts;
-  const compositePScore = Math.round(Math.max(0, Math.min(100, 100.0 - totalDeductions)) * 10) / 10;
+  const maxPerfPenalty = Math.max(
+    driftCalc.penalty,
+    fanOutCalc.penalty,
+    throughputCalc.penalty,
+    resourceCalc.penalty,
+    anomalyCalc.penalty
+  );
+  const pGateApplied = maxPerfPenalty >= GATE_THRESHOLD;
+  const rawCompositePScore = Math.max(0, Math.min(100, 100.0 - totalDeductions));
+  const compositePScore =
+    Math.round((pGateApplied ? Math.min(rawCompositePScore, GATE_CAP) : rawCompositePScore) * 10) / 10;
   const performanceOpPts = Math.round(((compositePScore / 100) * 15.0) * 100) / 100;
 
   // Composite Scalability S-Score (20% of OP — matches scalability.ts + evaluateGatedPenaltyScore)
@@ -614,7 +624,9 @@ export const PerformanceCalculationPage: React.FC = () => {
               </div>
               <div className="text-right font-mono">
                 <div className="text-xs font-bold text-[#FB923C]">{performanceOpPts.toFixed(2)} / 15.0%</div>
-                <div className="text-[10px] text-rose-400 mt-0.5">-{totalDeductions.toFixed(2)} pts</div>
+                <div className="text-[10px] text-rose-400 mt-0.5">
+                  {pGateApplied ? 'Gate ≤ 50' : `-${totalDeductions.toFixed(2)} pts`}
+                </div>
               </div>
             </div>
 

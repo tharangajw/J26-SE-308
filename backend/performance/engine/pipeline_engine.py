@@ -5,27 +5,36 @@ import json
 from typing import Dict, List, Any, Optional
 import numpy as np
 import pandas as pd
+from feature_normalizer import (
+    DiagnosticSignals,
+    FeatureNormalizer,
+    get_default_normalizer,
+    normalize_cpu,
+    normalize_error_rate,
+    normalize_latency,
+    normalize_memory,
+)
 
 
 # Time-series data pipeline engine using Pandas and NumPy to align streaming metrics
-# onto a uniform 5-second grid, impute scrape dropouts, and output normalized vectors.
+# onto a uniform 5-second grid, impute scrape dropouts, and output canonical normalized vectors
+# via the shared FeatureNormalizer (single source of truth).
 class LiveTelemetryPipelineEngine:
-    # Sets up rolling metric buffers per microservice and defines domain-specific min/max
-    # bounding intervals for CPU, memory, P95/P99 latency, RPS, and error rates.
-    def __init__(self, collector_url: str = "http://telemetry-collector:8787"):
+    # Sets up rolling metric buffers per microservice and binds the shared FeatureNormalizer
+    # so pipeline outputs match both offline training and live Isolation Forest inference.
+    def __init__(
+        self,
+        collector_url: str = "http://telemetry-collector:8787",
+        normalizer: Optional[FeatureNormalizer] = None,
+    ):
         self.collector_url = collector_url
+        self.normalizer = normalizer or get_default_normalizer()
         # Rolling history of real snapshots per service: service_id -> list of raw dicts
         self.history_buffer: Dict[str, List[Dict[str, Any]]] = {}
+        self.latest_limits: Dict[str, Dict[str, Optional[float]]] = {}
+        self.latest_diagnostics: Dict[str, DiagnosticSignals] = {}
         self.max_buffer_len = 60  # 5 minutes of 5s samples
-
-        self.bounds = {
-            "cpu_millicores": {"min": 0.0, "max": 2000.0},
-            "memory_mb": {"min": 0.0, "max": 4096.0},
-            "p95_latency_ms": {"min": 0.0, "max": 2000.0},
-            "p99_latency_ms": {"min": 0.0, "max": 5000.0},
-            "rps": {"min": 0.0, "max": 1000.0},
-            "error_rate": {"min": 0.0, "max": 1.0},
-        }
+        self.rps_reference_max = 1000.0
 
     # Performs HTTP GET requests preferring the configured COLLECTOR_URL first,
     # with localhost fallbacks for local non-Docker development.
@@ -46,23 +55,41 @@ class LiveTelemetryPipelineEngine:
                 continue
         return None
 
-    # Normalizes arbitrary raw numeric metrics into a bounded [0.0, 1.0] scale
-    # using predefined cluster operational limits and clipping out-of-range extremes.
-    def normalize_value(self, value: float, feature: str) -> float:
-        b = self.bounds.get(feature)
-        if not b or b["max"] <= b["min"]:
-            return float(np.clip(value, 0.0, 1.0))
-        norm = (float(value) - b["min"]) / (b["max"] - b["min"])
-        return round(float(np.clip(norm, 0.0, 1.0)), 4)
+    # Normalizes raw numeric metrics using the shared per-service FeatureNormalizer
+    # (CPU/limit, RAM/limit, P95/SLO, FailedRequests/TotalRequests).
+    def normalize_value(
+        self,
+        value: float,
+        feature: str,
+        service_id: str = "",
+    ) -> float:
+        limits = self.latest_limits.get(service_id) or {}
+        profile = self.normalizer.resolve_profile(
+            service_id=service_id,
+            live_cpu_limit_millicores=limits.get("cpuLimitMillicores"),
+            live_memory_limit_mb=limits.get("memoryLimitMB"),
+            live_latency_slo_ms=limits.get("latencySloMs"),
+        )
+        if feature == "cpu_millicores":
+            return normalize_cpu(value, profile.cpu_limit_millicores)
+        if feature == "memory_mb":
+            return normalize_memory(value, profile.memory_limit_mb)
+        if feature in ("p95_latency_ms", "p99_latency_ms"):
+            return normalize_latency(value, profile.latency_slo_ms)
+        if feature == "rps":
+            return round(float(np.clip(max(0.0, float(value)) / self.rps_reference_max, 0.0, 1.0)), 4)
+        return round(float(np.clip(float(value), 0.0, 1.0)), 4)
 
-    # Ingests a raw telemetry snapshot, extracts Prometheus/Loki/K8s signals,
-    # and appends the record into a 3-minute sliding window history buffer.
+    # Ingests a raw telemetry snapshot, extracts Prometheus/Loki/K8s signals + per-service limits
+    # + request-based error counters (keeping OOM/packet drops as separate diagnostics),
+    # and appends the record into a 5-minute sliding window history buffer.
     def ingest_live_snapshot(self, snap: Dict[str, Any]) -> Dict[str, Any]:
         service_id = snap.get("serviceId", "unknown")
         ts_ms = int(snap.get("timestamp") or int(time.time() * 1000))
         prom = snap.get("prometheus") or {}
         loki = snap.get("loki") or {}
         k8s = snap.get("k8s") or {}
+        raw_diag = prom.get("diagnostics") or snap.get("diagnostics") or {}
 
         cpu = prom.get("cpuUsageMillicores")
         mem = prom.get("memoryUsageMB")
@@ -70,8 +97,24 @@ class LiveTelemetryPipelineEngine:
         p99 = prom.get("p99LatencyMs")
         avg_lat = prom.get("avgResponseTimeMs")
         rps = prom.get("rps")
+        failed_requests = float(prom.get("failedRequests") or 0.0)
+        total_requests = float(prom.get("totalRequests") or 0.0)
         errors = int(loki.get("errorCount") or 0)
         replicas = int(k8s.get("podReplicaCount") or (1 if (cpu or mem or avg_lat) else 0))
+
+        self.latest_limits[service_id] = {
+            "cpuLimitMillicores": k8s.get("cpuLimitMillicores") or prom.get("cpuLimitMillicores"),
+            "memoryLimitMB": k8s.get("memoryLimitMB") or prom.get("memoryLimitMB"),
+            "latencySloMs": k8s.get("latencySloMs") or prom.get("latencySloMs"),
+        }
+        self.latest_diagnostics[service_id] = DiagnosticSignals(
+            oom_events=float(raw_diag.get("oomEvents") or 0.0),
+            network_packet_drops=float(raw_diag.get("networkPacketDrops") or 0.0),
+            network_receive_errors=float(raw_diag.get("networkReceiveErrors") or 0.0),
+            memory_failures=float(raw_diag.get("memoryFailures") or 0.0),
+            loki_error_logs=errors,
+            loki_total_logs=int(loki.get("totalCount") or 0),
+        )
 
         record = {
             "service_id": service_id,
@@ -82,6 +125,8 @@ class LiveTelemetryPipelineEngine:
             "p99_latency_ms": float(p99) if p99 is not None else np.nan,
             "avg_latency_ms": float(avg_lat) if avg_lat is not None else np.nan,
             "rps": float(rps) if rps is not None else np.nan,
+            "failed_requests": failed_requests,
+            "total_requests": total_requests,
             "error_count": errors,
             "replica_count": replicas,
         }
@@ -168,6 +213,8 @@ class LiveTelemetryPipelineEngine:
             "p99_latency_ms",
             "avg_latency_ms",
             "rps",
+            "failed_requests",
+            "total_requests",
             "error_count",
             "replica_count",
         ]
@@ -214,6 +261,8 @@ class LiveTelemetryPipelineEngine:
         raw_p95 = round(float(latest["p95_latency_ms"]), 2)
         raw_p99 = round(float(latest["p99_latency_ms"]), 2)
         raw_rps = round(float(latest["rps"]), 2)
+        raw_failed_req = max(0.0, float(latest.get("failed_requests", 0.0)))
+        raw_total_req = max(0.0, float(latest.get("total_requests", 0.0)))
         raw_err = int(round(float(latest["error_count"])))
         raw_rep = int(round(float(latest["replica_count"])))
 
@@ -226,13 +275,27 @@ class LiveTelemetryPipelineEngine:
             or len(buf) > 0
         )
 
-        # Step 3: Scale raw metrics into normalized [0.0, 1.0] vectors for downstream
-        # consumption by the Isolation Forest model and P-Score calculation engine.
-        norm_cpu = self.normalize_value(raw_cpu, "cpu_millicores")
-        norm_mem = self.normalize_value(raw_mem, "memory_mb")
-        norm_lat = self.normalize_value(raw_p95, "p95_latency_ms")
-        norm_rps = self.normalize_value(raw_rps, "rps")
-        norm_err = round(min(1.0, raw_err / 100.0), 4)
+        # Step 3: Normalize raw metrics via the shared FeatureNormalizer (per-service limits + latency SLO + request error rate)
+        limits = self.latest_limits.get(service_id) or {}
+        diag = self.latest_diagnostics.get(service_id) or DiagnosticSignals(loki_error_logs=raw_err)
+        norm_result = self.normalizer.normalize_metrics(
+            service_id=service_id,
+            cpu_usage_millicores=raw_cpu,
+            memory_usage_mb=raw_mem,
+            p95_latency_ms=raw_p95,
+            failed_requests=raw_failed_req,
+            total_requests=raw_total_req,
+            live_cpu_limit_millicores=limits.get("cpuLimitMillicores"),
+            live_memory_limit_mb=limits.get("memoryLimitMB"),
+            live_latency_slo_ms=limits.get("latencySloMs"),
+            diagnostics=diag,
+            decimals=4,
+        )
+        norm_cpu = norm_result.cpu_norm
+        norm_mem = norm_result.memory_norm
+        norm_lat = norm_result.latency_norm
+        norm_rps = self.normalize_value(raw_rps, "rps", service_id)
+        norm_err = norm_result.error_rate
         norm_avail = 1.0 if raw_rep > 0 else (1.0 if has_telemetry else 0.0)
 
         # Build time-series array for charts
@@ -257,10 +320,10 @@ class LiveTelemetryPipelineEngine:
                         "requestRateRps": r_val,
                     },
                     "normalized": {
-                        "cpuMillicores": self.normalize_value(c_val, "cpu_millicores"),
-                        "memoryMB": self.normalize_value(m_val, "memory_mb"),
-                        "latencyMs": self.normalize_value(l_val, "p95_latency_ms"),
-                        "requestRateRps": self.normalize_value(r_val, "rps"),
+                        "cpuMillicores": normalize_cpu(c_val, norm_result.profile.cpu_limit_millicores),
+                        "memoryMB": normalize_memory(m_val, norm_result.profile.memory_limit_mb),
+                        "latencyMs": normalize_latency(l_val, norm_result.profile.latency_slo_ms),
+                        "requestRateRps": self.normalize_value(r_val, "rps", service_id),
                     },
                 }
             )
@@ -269,14 +332,18 @@ class LiveTelemetryPipelineEngine:
             "serviceId": service_id,
             "hasTelemetry": has_telemetry,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "pipelineEngine": "Python 3.11 (Pandas DataFrame 5s Resample + NumPy Min-Max Scaler)",
+            "pipelineEngine": "Python 3.11 (Pandas 5s Resample + Shared Per-Service Limit & SLO Normalizer)",
             "pipelineStatus": "COMPLETED_SUCCESSFULLY" if has_telemetry else "NO_ACTIVE_METRICS",
+            "normalizationProfile": norm_result.profile.to_dict(),
+            "diagnostics": norm_result.diagnostics.to_dict(),
             "rawInputs": {
                 "cpuUsageMillicores": raw_cpu,
                 "memoryUsageMB": raw_mem,
                 "p95LatencyMs": raw_p95,
                 "p99LatencyMs": raw_p99,
                 "rps": raw_rps,
+                "failedRequests": round(raw_failed_req, 4),
+                "totalRequests": round(raw_total_req, 4),
                 "errorCount": raw_err,
                 "replicaCount": raw_rep,
             },

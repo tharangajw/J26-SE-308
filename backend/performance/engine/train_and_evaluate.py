@@ -14,6 +14,10 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from isolation_forest import AnomalyDetectionService
+from feature_normalizer import (
+    CANONICAL_FEATURE_COLUMNS,
+    get_default_normalizer,
+)
 
 CSV_PATH = os.environ.get(
     "PSCORE_DATASET_CSV",
@@ -271,7 +275,20 @@ def run_evaluation(
 def main() -> None:
     overall_start = time.perf_counter()
     print(f"[1/5] Loading dataset: {CSV_PATH}", flush=True)
+    normalizer = get_default_normalizer()
     df = pd.read_csv(CSV_PATH)
+    # Re-apply shared SLO-based latency normalization when raw p95_latency_ms is available
+    # so offline training stays 100% consistent with live inference.
+    if "p95_latency_ms" in df.columns:
+        df = normalizer.normalize_dataframe(
+            df,
+            cpu_col="__absent__",
+            mem_col="__absent__",
+            p95_col="p95_latency_ms",
+            slo_col="latency_slo_ms" if "latency_slo_ms" in df.columns else None,
+            failed_req_col="failed_requests" if "failed_requests" in df.columns else None,
+            total_req_col="total_requests" if "total_requests" in df.columns else None,
+        )
     df = add_causal_rolling_features(df, window_buckets=6)
     print(
         f"      Loaded {len(df):,} rows across {df['experiment_id'].nunique()} experiments",
@@ -293,10 +310,10 @@ def main() -> None:
 
     print("\n[3/5] Training & Evaluating Production 4D Model [cpu_norm, memory_norm, latency_norm, error_rate]...", flush=True)
     live_service, X_train_live, raw_summary = run_evaluation(
-        "Mode 1 (Deployed Live Contract): Raw 5s Features [cpu_norm, memory_norm, latency_norm, error_rate]",
+        "Mode 1 (Deployed Live Contract): Shared-Normalized 5s Features [cpu_norm, memory_norm, latency_norm, error_rate]",
         train_df,
         test_df,
-        ["cpu_norm", "memory_norm", "latency_norm", "error_rate"],
+        list(CANONICAL_FEATURE_COLUMNS),
         contamination=0.05,
     )
 
@@ -327,6 +344,7 @@ def main() -> None:
         "dataset": "DeathStarBench SocialNetwork Empirical Interference Dataset (5s Grid)",
         "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "splitStrategy": "GroupShuffleSplit 70% Train / 30% Test by experiment_id (Zero Data Leakage)",
+        "normalizationArchitecture": normalizer.get_config_summary(),
         "totalRows": int(len(df)),
         "totalExperiments": int(df["experiment_id"].nunique()),
         "trainExperiments": train_exps,

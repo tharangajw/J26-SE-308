@@ -20,10 +20,19 @@ interface MultiPillarData {
   compositeMaturity: number;
   maturityTier: string;
   pillarScores: {
-    pScore: { score: number; weight: number; weightedContribution: number; isLive: boolean; source: string };
+    pScore: {
+      score: number;
+      performanceScore?: number;
+      scalabilityScore?: number;
+      opScore?: number;
+      weight: number;
+      weightedContribution: number;
+      isLive: boolean;
+      source: string;
+    };
     rScore: { score: number; weight: number; weightedContribution: number; isLive: boolean; source: string };
     oScore: { score: number; weight: number; weightedContribution: number; isLive: boolean; source: string };
-    cScore: { score: number; weight: number; weightedContribution: number; isLive: boolean; source: string };
+    cScore: { score: number; rawRiskScore?: number | null; weight: number; weightedContribution: number; isLive: boolean; source: string };
   };
 }
 
@@ -57,6 +66,8 @@ export const MultiPillarMaturityCard: React.FC<MultiPillarMaturityCardProps> = (
 
   useEffect(() => {
     fetchMultiPillar();
+    const interval = setInterval(fetchMultiPillar, 60_000);
+    return () => clearInterval(interval);
   }, [fetchMultiPillar]);
 
   if (isLoading && !data) {
@@ -68,6 +79,8 @@ export const MultiPillarMaturityCard: React.FC<MultiPillarMaturityCardProps> = (
   }
 
   const pScore = data?.pillarScores?.pScore?.score ?? 78.5;
+  const pComponentScore = data?.pillarScores?.pScore?.performanceScore;
+  const sComponentScore = data?.pillarScores?.pScore?.scalabilityScore;
   const rScore = data?.pillarScores?.rScore?.score ?? 80.0;
   const oScore = data?.pillarScores?.oScore?.score ?? 85.0;
   const cScore = data?.pillarScores?.cScore?.score ?? 88.0;
@@ -127,7 +140,7 @@ export const MultiPillarMaturityCard: React.FC<MultiPillarMaturityCardProps> = (
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-zinc-100 flex items-center gap-2">
               <Zap className="h-4 w-4 text-[#FB923C]" />
-              Performance (P)
+              Perf &amp; Scale (OP)
             </span>
             <EditorialSparkle className="h-3.5 w-3.5" />
           </div>
@@ -139,12 +152,20 @@ export const MultiPillarMaturityCard: React.FC<MultiPillarMaturityCardProps> = (
               </span>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Latency drift, call-tree fan-out &amp; Isolation Forest ML
+              {pComponentScore !== undefined && sComponentScore !== undefined
+                ? `P-Score ${pComponentScore.toFixed(1)} (15%) + S-Score ${sComponentScore.toFixed(1)} (20%)`
+                : 'Latency drift, fan-out, ML & scalability (P 15% + S 20%)'}
             </p>
           </div>
           <div className="pt-3 border-t border-white/[0.07] flex items-center justify-between text-[11px]">
-            <span className="text-emerald-400 flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" /> Live :8000
+            <span className={data?.pillarScores?.pScore?.isLive ? 'text-emerald-400 flex items-center gap-1.5' : 'text-zinc-500'}>
+              {data?.pillarScores?.pScore?.isLive ? (
+                <>
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" /> Live :8000
+                </>
+              ) : (
+                'No Telemetry'
+              )}
             </span>
             <span className="font-mono text-zinc-500">35% Wt</span>
           </div>

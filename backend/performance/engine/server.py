@@ -12,9 +12,13 @@ import io
 import csv
 import json
 import socket
+import asyncio
+import logging
+import threading
 import urllib.request
 import urllib.parse
 import urllib.error
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,12 +26,81 @@ from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import numpy as np
 from isolation_forest import AnomalyDetectionService
+from feature_normalizer import get_default_normalizer
 from pipeline_engine import LiveTelemetryPipelineEngine
 from pscore_engine import PScoreAndRecommendationEngine
+
+logger = logging.getLogger(__name__)
+SCORE_UPDATE_INTERVAL_SECONDS = max(
+    5.0, float(os.environ.get("SCORE_UPDATE_INTERVAL_SECONDS", "60"))
+)
+_score_eval_lock = threading.Lock()
+latest_scheduled_evaluation: Dict[str, Any] = {
+    "evaluated_at": 0.0,
+    "services": [],
+    "result": None,
+}
+
+
+def _run_scheduled_score_evaluation() -> Optional[Dict[str, Any]]:
+    """
+    Runs the periodic 1-minute cluster evaluation computing both P-Score (5 components)
+    and S-Score (3 components) plus combined 35% OP rollup, persisting history snapshots
+    even when no dashboard client is actively polling.
+    """
+    with _score_eval_lock:
+        try:
+            services = discover_live_cluster_services()
+            if not services:
+                return None
+            result = pscore_engine.evaluate_cluster_pscore(services, latest_telemetry)
+            latest_scheduled_evaluation["evaluated_at"] = time.time()
+            latest_scheduled_evaluation["services"] = list(services)
+            latest_scheduled_evaluation["result"] = result
+            return result
+        except Exception:
+            logger.exception("Scheduled 1-minute P-Score/S-Score evaluation failed")
+            return None
+
+
+async def _score_scheduler_loop(stop_event: asyncio.Event) -> None:
+    # Allow telemetry-collector a brief moment to complete its initial scrape on startup
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    while not stop_event.is_set():
+        tick_start = time.monotonic()
+        await asyncio.to_thread(_run_scheduled_score_evaluation)
+        elapsed = time.monotonic() - tick_start
+        wait_seconds = max(1.0, SCORE_UPDATE_INTERVAL_SECONDS - elapsed)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            continue
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop_event = asyncio.Event()
+    scheduler_task = asyncio.create_task(_score_scheduler_loop(stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
+
 
 app = FastAPI(
     title="Python Performance Efficiency Engine (ML Anomaly, Pandas Pipeline & Composite P-Score)",
     version="2.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -39,12 +112,26 @@ app.add_middleware(
 )
 
 COLLECTOR_URL = os.environ.get("COLLECTOR_URL", "http://telemetry-collector:8787")
+OBSERVABILITY_ENGINE_URL = os.environ.get(
+    "OBSERVABILITY_ENGINE_URL", "http://observability-engine:8010"
+).rstrip("/")
+RESILIENCE_API_URL = os.environ.get(
+    "RESILIENCE_API_URL", "http://resilience-api:3010"
+).rstrip("/")
+CSCORE_ENGINE_URL = os.environ.get(
+    "CSCORE_ENGINE_URL", "http://cscore-engine:8003"
+).rstrip("/")
 DOCKER_SOCKET_PATH = os.environ.get("DOCKER_SOCKET_PATH", "/var/run/docker.sock")
 KUBERNETES_URL = os.environ.get("KUBERNETES_URL", "").strip()
 
+normalizer = get_default_normalizer()
 detector = AnomalyDetectionService()
-pipeline_engine = LiveTelemetryPipelineEngine(collector_url=COLLECTOR_URL)
-pscore_engine = PScoreAndRecommendationEngine(detector=detector, collector_url=COLLECTOR_URL)
+pipeline_engine = LiveTelemetryPipelineEngine(
+    collector_url=COLLECTOR_URL, normalizer=normalizer
+)
+pscore_engine = PScoreAndRecommendationEngine(
+    detector=detector, collector_url=COLLECTOR_URL, normalizer=normalizer
+)
 
 # Stores the most recent live telemetry vector pushed for each service (from JMeter or /predict)
 latest_telemetry: Dict[str, Dict[str, Any]] = {}
@@ -84,6 +171,12 @@ class InferenceRequest(BaseModel):
     service_id: str
     feature_vector: List[float]  # [cpu_norm, memory_norm, p95_latency_norm, error_rate]
     pod_uptime_sec: Optional[float] = 120.0
+
+
+class ServiceNormalizationProfileRequest(BaseModel):
+    cpu_limit_millicores: Optional[float] = None
+    memory_limit_mb: Optional[float] = None
+    latency_slo_ms: Optional[float] = None
 
 
 def _singularize_token(token: str) -> str:
@@ -652,10 +745,9 @@ def record_live_traffic(
         })
     sample_win[:] = [s for s in sample_win if s["ts"] >= cutoff]
 
-    # 3. Fetch real CPU, Memory, P95 Latency, Error Count & Uptime from Telemetry Collector
+    # 3. Fetch real CPU, Memory, P95 Latency, Request Counters, Limits & Uptime from Telemetry Collector
     snap = _get_live_service_snapshot(service_id, now)
     prom = snap.get("prometheus") or {}
-    loki = snap.get("loki") or {}
     k8s = snap.get("k8s") or {}
 
     raw_cpu_m = float(prom.get("cpuUsageMillicores") or 0.0)
@@ -663,44 +755,45 @@ def record_live_traffic(
     collector_p95_ms = float(prom.get("p95LatencyMs") or prom.get("avgResponseTimeMs") or 0.0)
     collector_rps = float(prom.get("rps") or 0.0)
 
-    # Compute P95 latency from real measured traffic samples if available, else collector P95
+    # Compute P95 latency & HTTP request error counts from live traffic samples
     if sample_win:
         latencies = [float(s["latency_ms"]) for s in sample_win]
         window_p95_ms = float(np.percentile(latencies, 95))
         effective_p95_ms = max(window_p95_ms, collector_p95_ms)
-        window_err_rate = sum(1 for s in sample_win if s["is_error"]) / len(sample_win)
+        window_failed_reqs = sum(1 for s in sample_win if s["is_error"])
+        window_total_reqs = len(sample_win)
     else:
         effective_p95_ms = collector_p95_ms
-        window_err_rate = 0.0
+        window_failed_reqs = 0
+        window_total_reqs = 0
 
-    loki_err_count = int(loki.get("errorCount") or 0)
-    loki_total_count = int(loki.get("totalCount") or 0)
-    if loki_total_count > 0:
-        loki_err_rate = loki_err_count / loki_total_count
-    else:
-        loki_err_rate = min(1.0, loki_err_count / 10.0)
-
-    effective_err_rate = max(window_err_rate, loki_err_rate)
     effective_rps = max(observed_rps, collector_rps)
 
     real_uptime = float(k8s.get("uptimeSeconds") or 0.0)
     effective_uptime = real_uptime if real_uptime > 0 else uptime_sec
 
-    # 4. Normalize real metrics to [0, 1] using standard collector bounds (matching pscore_engine)
-    cpu_norm = round(min(1.0, max(0.0, raw_cpu_m / 1000.0)), 3)
-    mem_norm = round(min(1.0, max(0.0, raw_mem_mb / 512.0)), 3)
-    lat_norm = round(min(1.0, max(0.0, effective_p95_ms / 200.0)), 3)
-    err_rate = round(min(1.0, max(0.0, effective_err_rate)), 3)
-
-    feature_vector = [cpu_norm, mem_norm, lat_norm, err_rate]
+    # 4. Normalize via centralized FeatureNormalizer (per-service limits + latency SLO + request-based error rate)
+    norm_res = normalizer.normalize_snapshot(
+        service_id=service_id,
+        snapshot=snap,
+        extra_failed_requests=window_failed_reqs,
+        extra_total_requests=window_total_reqs,
+        p95_latency_override_ms=effective_p95_ms,
+        decimals=4,
+    )
+    feature_vector = norm_res.feature_vector
     result = detector.predict(feature_vector, effective_uptime)
     result["service_id"] = service_id
     result["live_rps"] = round(effective_rps, 2)
+    result["normalizationProfile"] = norm_res.profile.to_dict()
+    result["diagnostics"] = norm_res.diagnostics.to_dict()
     result["raw_metrics"] = {
         "cpuUsageMillicores": round(raw_cpu_m, 2),
         "memoryUsageMB": round(raw_mem_mb, 2),
         "p95LatencyMs": round(effective_p95_ms, 2),
-        "errorRate": err_rate,
+        "failedRequests": round(norm_res.failed_requests, 4),
+        "totalRequests": round(norm_res.total_requests, 4),
+        "errorRate": norm_res.error_rate,
     }
 
     latest_telemetry[service_id] = {
@@ -739,6 +832,8 @@ def health_check():
         "trained_samples_count": max(detector.trained_samples_count, len(detector.real_training_samples)),
         "contamination": detector.contamination,
         "benchmark_summary": summary,
+        "score_update_interval_sec": SCORE_UPDATE_INTERVAL_SECONDS,
+        "last_scheduled_evaluation_at": latest_scheduled_evaluation.get("evaluated_at") or None,
         "engine": "Python 3.11 FastAPI (Isolation Forest + Pandas Pipeline + Composite P-Score)",
     }
 
@@ -753,6 +848,31 @@ def get_model_benchmarks():
             "message": "Run train_and_evaluate.py to generate empirical DeathStarBench evaluation metrics.",
         }
     return {"available": True, **report}
+
+
+@app.get("/config/normalization")
+def get_normalization_config():
+    """Returns the centralized feature normalization formulas, defaults, and per-service SLO/limit profiles."""
+    return normalizer.get_config_summary()
+
+
+@app.post("/config/normalization/{service_id}")
+def set_service_normalization_profile(
+    service_id: str, req: ServiceNormalizationProfileRequest
+):
+    """Updates per-service CPU limit (m), Memory limit (MB), and P95 Latency SLO (ms) in the shared normalizer."""
+    profile = normalizer.set_service_profile(
+        service_id=service_id,
+        cpu_limit_millicores=req.cpu_limit_millicores,
+        memory_limit_mb=req.memory_limit_mb,
+        latency_slo_ms=req.latency_slo_ms,
+        source="api_config",
+    )
+    return {
+        "status": "UPDATED",
+        "serviceId": service_id,
+        "profile": profile.to_dict(),
+    }
 
 
 # Direct ML inference endpoint accepting a 4D normalized vector [CPU, RAM, Latency, Errors]
@@ -821,6 +941,62 @@ def run_python_telemetry_pipeline(
     return pipeline_engine.process_service_pipeline(service_id, imputation)
 
 
+def _is_default_weights(
+    custom_weights: Optional[Dict[str, float]],
+    scalability_weights: Optional[Dict[str, float]],
+) -> bool:
+    if custom_weights:
+        defaults = {
+            "drift": 4.0 / 15.0,
+            "fanout": 3.0 / 15.0,
+            "throughput": 3.0 / 15.0,
+            "resource": 2.0 / 15.0,
+            "anomaly": 3.0 / 15.0,
+        }
+        if any(abs(float(custom_weights.get(k, v)) - v) > 1e-3 for k, v in defaults.items()):
+            return False
+    if scalability_weights:
+        s_defaults = {
+            "scalingResponsiveness": 7.0 / 20.0,
+            "resourceElasticity": 6.0 / 20.0,
+            "scalingStability": 7.0 / 20.0,
+        }
+        if any(abs(float(scalability_weights.get(k, v)) - v) > 1e-3 for k, v in s_defaults.items()):
+            return False
+    return True
+
+
+def _get_cached_scheduled_evaluation(
+    req_list: Optional[List[str]],
+    explicit_services: bool,
+    force: bool,
+) -> Optional[Dict[str, Any]]:
+    if force:
+        return None
+    cached_result = latest_scheduled_evaluation.get("result")
+    cached_at = float(latest_scheduled_evaluation.get("evaluated_at") or 0.0)
+    if not isinstance(cached_result, dict) or cached_at <= 0.0:
+        return None
+    if (
+        float(cached_result.get("overallPScore") or 0.0) <= 0.0
+        and float(cached_result.get("overallSScore") or 0.0) <= 0.0
+    ):
+        return None
+    if (time.time() - cached_at) >= SCORE_UPDATE_INTERVAL_SECONDS:
+        return None
+    latest_override_ts = max(
+        (float(entry.get("updated_at") or 0.0) for entry in latest_telemetry.values()),
+        default=0.0,
+    )
+    if latest_override_ts > cached_at:
+        return None
+    if explicit_services and req_list is not None:
+        cached_services = sorted(latest_scheduled_evaluation.get("services") or [])
+        if sorted(req_list) != cached_services:
+            return None
+    return cached_result
+
+
 # Computes cluster-wide 5-component P-Scores, 3-component S-Scores, AHP consistency, and optimization recommendations.
 @app.get("/pscore/evaluate")
 def evaluate_composite_pscore(
@@ -845,6 +1021,7 @@ def evaluate_composite_pscore(
     a34: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Throughput vs Resource"),
     a35: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Throughput vs Anomaly"),
     a45: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Resource vs Anomaly"),
+    force: bool = Query(False, description="Force immediate re-evaluation instead of returning the 1-minute cached snapshot"),
 ):
     """
     Phase 4 & 5 Python 5-Component P-Score, 3-Component S-Score, AHP Validator, Apdex & Recommendation Engine:
@@ -852,9 +1029,10 @@ def evaluate_composite_pscore(
     validates AHP Consistency Ratios (CR < 0.10), computes Apdex & Tail-Latency ratio,
     and generates closed-loop remediation projections.
     """
+    explicit_services = bool(services and services.strip())
     req_list = (
         [s.strip() for s in services.split(",") if s.strip()]
-        if services
+        if explicit_services and services
         else discover_live_cluster_services()
     )
     custom_weights = {
@@ -882,13 +1060,35 @@ def evaluate_composite_pscore(
         "a45": a45,
     }
     pairwise_judgments = raw_pairs if any(v is not None for v in raw_pairs.values()) else None
-    return pscore_engine.evaluate_cluster_pscore(
-        req_list,
-        latest_telemetry,
-        custom_weights,
-        pairwise_judgments,
-        scalability_weights=scalability_weights,
-    )
+    is_default = pairwise_judgments is None and _is_default_weights(custom_weights, scalability_weights)
+
+    if is_default:
+        cached = _get_cached_scheduled_evaluation(req_list, explicit_services, force)
+        if cached is not None:
+            return {
+                **cached,
+                "scoreUpdateIntervalSec": SCORE_UPDATE_INTERVAL_SECONDS,
+                "cachedWithinMinuteWindow": True,
+            }
+
+    with _score_eval_lock:
+        result = pscore_engine.evaluate_cluster_pscore(
+            req_list,
+            latest_telemetry,
+            custom_weights,
+            pairwise_judgments,
+            scalability_weights=scalability_weights,
+        )
+        if is_default and req_list:
+            latest_scheduled_evaluation["evaluated_at"] = time.time()
+            latest_scheduled_evaluation["services"] = list(req_list)
+            latest_scheduled_evaluation["result"] = result
+
+    return {
+        **result,
+        "scoreUpdateIntervalSec": SCORE_UPDATE_INTERVAL_SECONDS,
+        "cachedWithinMinuteWindow": False,
+    }
 
 
 # Dedicated S-Score (Scalability - 20% OP Rubric) evaluation endpoint
@@ -903,6 +1103,7 @@ def evaluate_composite_sscore(
     a12: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Responsiveness vs Elasticity"),
     a13: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Responsiveness vs Stability"),
     a23: Optional[float] = Query(None, description="Optional Saaty 1-9 pairwise: Elasticity vs Stability"),
+    force: bool = Query(False, description="Force immediate re-evaluation instead of returning the 1-minute cached snapshot"),
 ):
     """
     Computes 3-component Scalability Score (S-Score) using the 20% Scalability Rubric:
@@ -910,9 +1111,10 @@ def evaluate_composite_sscore(
       - Resource Elasticity (6.0 / 20.0 = 30%)
       - Scaling Stability (7.0 / 20.0 = 35%)
     """
+    explicit_services = bool(services and services.strip())
     req_list = (
         [s.strip() for s in services.split(",") if s.strip()]
-        if services
+        if explicit_services and services
         else discover_live_cluster_services()
     )
     scalability_weights = {
@@ -922,12 +1124,28 @@ def evaluate_composite_sscore(
     }
     raw_pairs = {"a12": a12, "a13": a13, "a23": a23}
     scalability_pairs = raw_pairs if any(v is not None for v in raw_pairs.values()) else None
-    full_eval = pscore_engine.evaluate_cluster_pscore(
-        req_list,
-        latest_telemetry,
-        scalability_weights=scalability_weights,
-        scalability_pairwise_judgments=scalability_pairs,
-    )
+    is_default = scalability_pairs is None and _is_default_weights(None, scalability_weights)
+
+    full_eval = None
+    served_from_cache = False
+    if is_default:
+        full_eval = _get_cached_scheduled_evaluation(req_list, explicit_services, force)
+        if full_eval is not None:
+            served_from_cache = True
+
+    if full_eval is None:
+        with _score_eval_lock:
+            full_eval = pscore_engine.evaluate_cluster_pscore(
+                req_list,
+                latest_telemetry,
+                scalability_weights=scalability_weights,
+                scalability_pairwise_judgments=scalability_pairs,
+            )
+            if is_default and req_list:
+                latest_scheduled_evaluation["evaluated_at"] = time.time()
+                latest_scheduled_evaluation["services"] = list(req_list)
+                latest_scheduled_evaluation["result"] = full_eval
+
     scalability_recs = [
         rec
         for rec in (full_eval.get("recommendations") or [])
@@ -938,6 +1156,8 @@ def evaluate_composite_sscore(
         "engine": "Python 3.11 FastAPI 3-Component Scalability (S-Score) Engine",
         "evaluatedAt": full_eval.get("evaluatedAt"),
         "evaluationLatencyMs": full_eval.get("evaluationLatencyMs"),
+        "scoreUpdateIntervalSec": SCORE_UPDATE_INTERVAL_SECONDS,
+        "cachedWithinMinuteWindow": served_from_cache,
         "overallSScore": full_eval.get("overallSScore", 0.0),
         "overallPScore": full_eval.get("overallPScore", 0.0),
         "overallOpScore": full_eval.get("overallOpScore", 0.0),
@@ -1065,9 +1285,26 @@ def get_cluster_services():
     }
 
 
+def _fetch_first_json_from_urls(
+    candidate_urls: List[str], timeout: float = 0.8
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Tries candidate URLs in order and returns the first valid JSON dict plus its source URL."""
+    for url in _dedupe_preserve_order([u for u in candidate_urls if u]):
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, dict):
+                        return payload, url
+        except Exception:
+            continue
+    return None, None
+
+
 # Feature B: Live Cross-Pillar Multi-Dimension Maturity Aggregator
-# Combines live Performance (P-Score), Resilience (R-Score), Observability (O-Score),
-# and Architecture (C-Score) metrics into an enterprise multi-pillar maturity index.
+# Combines live Operational Performance OP-Score (P 15% + S 20% = 35%), Resilience (R-Score 25%),
+# Observability (O-Score 25%), and CI/CD Architecture (C-Score 15%) into an enterprise maturity index.
 @app.get("/composite/multi-pillar")
 def get_multi_pillar_maturity(
     service_id: Optional[str] = Query(None, description="Target microservice ID"),
@@ -1076,53 +1313,97 @@ def get_multi_pillar_maturity(
         active = discover_live_cluster_services()
         service_id = active[0] if active else "order-service-1"
 
-    # 1. Compute P-Score
+    # 1. Compute Performance (P-Score, 15%), Scalability (S-Score, 20%) & Combined OP-Score (35%)
     cluster_eval = pscore_engine.evaluate_cluster_pscore([service_id], latest_telemetry)
     svc_evals = cluster_eval.get("serviceEvaluations") or []
     target_eval = svc_evals[0] if svc_evals else None
+    op_live = bool(target_eval and target_eval.get("hasTelemetry"))
 
-    p_score = target_eval["pScore"] if target_eval else cluster_eval.get("overallPScore", 78.5)
+    if op_live and target_eval:
+        p_score = float(target_eval.get("pScore", 0.0))
+        s_score = float(target_eval.get("sScore", 0.0))
+        op_score = float(target_eval.get("opScore", cluster_eval.get("overallOpScore", 0.0)))
+    else:
+        p_score = float(cluster_eval.get("overallPScore", 0.0))
+        s_score = float(cluster_eval.get("overallSScore", 0.0))
+        op_score = float(cluster_eval.get("overallOpScore", 0.0))
 
-    # 2. Probe Observability Engine (:8010)
+    # 2. Probe Observability Engine (Docker service first, then host/localhost fallbacks)
     o_score = 85.0
     o_live = False
-    try:
-        req = urllib.request.Request("http://localhost:8010/api/observability/telemetry", method="GET")
-        with urllib.request.urlopen(req, timeout=0.8) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                o_score = float(data.get("calculation", {}).get("oScore", 85.0))
-                o_live = True
-    except Exception:
-        pass
+    o_data, o_url = _fetch_first_json_from_urls(
+        [
+            f"{OBSERVABILITY_ENGINE_URL}/api/observability/telemetry",
+            "http://observability-engine:8010/api/observability/telemetry",
+            "http://host.docker.internal:18011/api/observability/telemetry",
+            "http://localhost:8010/api/observability/telemetry",
+            "http://localhost:18011/api/observability/telemetry",
+        ],
+        timeout=0.8,
+    )
+    if o_data:
+        raw_o = (o_data.get("calculation") or {}).get("oScore")
+        if raw_o is not None:
+            o_score = round(max(0.0, min(100.0, float(raw_o))), 1)
+            o_live = True
 
-    # 3. Probe Resilience Engine (:3010)
+    # 3. Probe Resilience API (reads metrics.score from /api/resilience/score)
     r_score = 80.0
     r_live = False
-    try:
-        req = urllib.request.Request("http://localhost:3010/api/resilience/score", method="GET")
-        with urllib.request.urlopen(req, timeout=0.8) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                r_score = float(data.get("score", 80.0))
-                r_live = True
-    except Exception:
-        pass
+    r_data, r_url = _fetch_first_json_from_urls(
+        [
+            f"{RESILIENCE_API_URL}/api/resilience/score",
+            "http://resilience-api:3010/api/resilience/score",
+            "http://host.docker.internal:3010/api/resilience/score",
+            "http://localhost:3010/api/resilience/score",
+        ],
+        timeout=0.8,
+    )
+    if r_data:
+        raw_r = (r_data.get("metrics") or {}).get("score")
+        if raw_r is None:
+            raw_r = r_data.get("score")
+        if raw_r is not None:
+            r_score = round(max(0.0, min(100.0, float(raw_r))), 1)
+            r_live = True
 
-    # 4. Probe C-Score Engine (:8003 or local baseline)
+    # 4. Probe C-Score Engine (/api/cicd/overview) and convert risk C-Score (0..100) to maturity (100 - risk)
     c_score = 88.0
     c_live = False
-    try:
-        req = urllib.request.Request("http://localhost:8003/health", method="GET")
-        with urllib.request.urlopen(req, timeout=0.8) as resp:
-            if resp.status == 200:
-                c_score = 92.4
-                c_live = True
-    except Exception:
-        pass
+    c_raw_risk: Optional[float] = None
+    c_data, c_url = _fetch_first_json_from_urls(
+        [
+            f"{CSCORE_ENGINE_URL}/api/cicd/overview",
+            "http://cscore-engine:8003/api/cicd/overview",
+            "http://host.docker.internal:8003/api/cicd/overview",
+            "http://localhost:8003/api/cicd/overview",
+        ],
+        timeout=0.8,
+    )
+    if c_data:
+        summary = c_data.get("summary") or {}
+        total_evals = int(summary.get("totalEvaluations") or 0)
+        if total_evals > 0:
+            # Prefer service-specific C-Score runs when matching the requested service_id
+            req_norm = _normalize_identifier(service_id)
+            matching_risks = [
+                float(run["cscore"])
+                for run in (c_data.get("runs") or [])
+                if isinstance(run, dict)
+                and run.get("cscore") is not None
+                and _normalize_identifier(str(run.get("service") or "")) == req_norm
+            ]
+            if matching_risks:
+                c_raw_risk = round(sum(matching_risks) / len(matching_risks), 1)
+            elif summary.get("avgCScore") is not None:
+                c_raw_risk = round(float(summary["avgCScore"]), 1)
 
-    # 5. Weighted Aggregate Formula: P (35%) + R (25%) + O (25%) + C (15%)
-    composite = round(p_score * 0.35 + r_score * 0.25 + o_score * 0.25 + c_score * 0.15, 1)
+            if c_raw_risk is not None:
+                c_score = round(max(0.0, min(100.0, 100.0 - c_raw_risk)), 1)
+                c_live = True
+
+    # 5. Weighted Aggregate Formula: OP (P 15% + S 20% = 35%) + R (25%) + O (25%) + C (15%)
+    composite = round(op_score * 0.35 + r_score * 0.25 + o_score * 0.25 + c_score * 0.15, 1)
 
     tier_label = (
         "Optimized (Level 4)"
@@ -1143,35 +1424,42 @@ def get_multi_pillar_maturity(
         "maturityTier": tier_label,
         "pillarScores": {
             "pScore": {
-                "score": p_score,
+                "score": op_score,
+                "performanceScore": p_score,
+                "scalabilityScore": s_score,
+                "opScore": op_score,
                 "weight": 0.35,
-                "weightedContribution": round(p_score * 0.35, 1),
-                "isLive": True,
-                "source": "Python FastAPI Anomaly & P-Score Engine (:8000)",
+                "weightedContribution": round(op_score * 0.35, 1),
+                "isLive": op_live,
+                "source": "Python FastAPI Operational Performance Engine (P 15% + S 20% = 35%)"
+                if op_live
+                else "No Active Service Telemetry",
             },
             "rScore": {
                 "score": r_score,
                 "weight": 0.25,
                 "weightedContribution": round(r_score * 0.25, 1),
                 "isLive": r_live,
-                "source": "Node.js Resilience & Chaos Engine (:3010)" if r_live else "Historical Baseline (Fallback)",
+                "source": f"Node.js Resilience & Chaos Engine ({r_url})" if r_live else "Historical Baseline (Fallback)",
             },
             "oScore": {
                 "score": o_score,
                 "weight": 0.25,
                 "weightedContribution": round(o_score * 0.25, 1),
                 "isLive": o_live,
-                "source": "FastAPI Observability Engine (:8010)" if o_live else "Historical Baseline (Fallback)",
+                "source": f"FastAPI Observability Engine ({o_url})" if o_live else "Historical Baseline (Fallback)",
             },
             "cScore": {
                 "score": c_score,
+                "rawRiskScore": c_raw_risk,
                 "weight": 0.15,
                 "weightedContribution": round(c_score * 0.15, 1),
                 "isLive": c_live,
-                "source": "FastAPI C-Score CI/CD Engine (:8003)" if c_live else "Historical Baseline (Fallback)",
+                "source": f"FastAPI C-Score CI/CD Engine ({c_url})" if c_live else "Historical Baseline (Fallback)",
             },
         },
         "pScoreBreakdown": {
+            "pScore": p_score,
             "driftScore": signals.get("driftScore", 0.0),
             "fanOutScore": signals.get("fanOutScore", 0.0),
             "throughputScore": signals.get("throughputScore", 0.0),
@@ -1180,8 +1468,8 @@ def get_multi_pillar_maturity(
             "recommendationsCount": len(cluster_eval.get("recommendations", [])),
         },
         "sScoreBreakdown": {
-            "sScore": (target_eval or {}).get("sScore", cluster_eval.get("overallSScore", 0.0)),
-            "opScore": (target_eval or {}).get("opScore", cluster_eval.get("overallOpScore", 0.0)),
+            "sScore": s_score,
+            "opScore": op_score,
             "scalingResponsivenessScore": signals.get("scalingResponsivenessScore", 0.0),
             "resourceElasticityScore": signals.get("resourceElasticityScore", 0.0),
             "scalingStabilityScore": signals.get("scalingStabilityScore", 0.0),

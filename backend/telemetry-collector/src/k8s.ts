@@ -17,9 +17,44 @@ export class K8sCollector {
     this.dockerCollector = new DockerCollector();
   }
 
+  private static parseCpuLimitMillicores(raw: unknown): number {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+    if (typeof raw !== 'string') return 0;
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    if (trimmed.endsWith('m')) {
+      const v = parseFloat(trimmed.slice(0, -1));
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    }
+    const cores = parseFloat(trimmed);
+    return Number.isFinite(cores) && cores > 0 ? cores * 1000 : 0;
+  }
+
+  private static parseMemoryLimitMB(raw: unknown): number {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+    if (typeof raw !== 'string') return 0;
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    if (trimmed.endsWith('Gi')) {
+      const v = parseFloat(trimmed.slice(0, -2));
+      return Number.isFinite(v) && v > 0 ? v * 1024 : 0;
+    }
+    if (trimmed.endsWith('Mi')) {
+      const v = parseFloat(trimmed.slice(0, -2));
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    }
+    if (trimmed.endsWith('Ki')) {
+      const v = parseFloat(trimmed.slice(0, -2));
+      return Number.isFinite(v) && v > 0 ? v / 1024 : 0;
+    }
+    const bytes = parseFloat(trimmed);
+    return Number.isFinite(bytes) && bytes > 0 ? bytes / (1024 * 1024) : 0;
+  }
+
   /**
-   * Queries real Kubernetes API for deployment replica status, HPA scaling events, and pod uptime.
-   * If Kubernetes API is unreachable, falls back to live Docker Engine container inspection (StartedAt).
+   * Queries real Kubernetes API for deployment replica status, HPA scaling events, pod uptime,
+   * and per-service container resource limits (CPU millicores & Memory MB).
+   * If Kubernetes API is unreachable, falls back to live Docker Engine container inspection.
    */
   public async fetchClusterState(serviceId: string): Promise<K8sClusterState> {
     try {
@@ -76,11 +111,23 @@ export class K8sCollector {
           podSpinUpLagSec = parseFloat(Math.min(120, (transitionTs - creationTs) / 1000).toFixed(2));
         }
 
+        const containers: any[] = Array.isArray(data.spec?.template?.spec?.containers)
+          ? data.spec.template.spec.containers
+          : [];
+        let cpuLimitMillicores = 0;
+        let memoryLimitMB = 0;
+        for (const container of containers) {
+          cpuLimitMillicores += K8sCollector.parseCpuLimitMillicores(container?.resources?.limits?.cpu);
+          memoryLimitMB += K8sCollector.parseMemoryLimitMB(container?.resources?.limits?.memory);
+        }
+
         return {
           podReplicaCount: readyReplicas > 0 ? readyReplicas : replicas,
           hpaTriggerEvents,
           podSpinUpLagSec,
           uptimeSeconds,
+          ...(cpuLimitMillicores > 0 ? { cpuLimitMillicores: parseFloat(cpuLimitMillicores.toFixed(2)) } : {}),
+          ...(memoryLimitMB > 0 ? { memoryLimitMB: parseFloat(memoryLimitMB.toFixed(2)) } : {}),
         };
       }
     } catch {

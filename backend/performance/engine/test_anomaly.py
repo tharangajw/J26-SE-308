@@ -663,5 +663,586 @@ def test_dynamic_target_probing_uses_live_ports_and_caches_working_base():
     server.resolved_target_base_cache.clear()
 
 
+def test_offline_service_with_empty_snapshot_does_not_score_100():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        engine = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+        )
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["ghost-service"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                # Mirrors TelemetryCollectorEngine returning an all-zero fallback snapshot
+                return {
+                    "snapshots": [
+                        {
+                            "serviceId": "ghost-service",
+                            "prometheus": {
+                                "cpuUsageMillicores": 0.0,
+                                "memoryUsageMB": 0.0,
+                                "diskIoBytesPerSec": 0.0,
+                                "avgResponseTimeMs": 0.0,
+                                "p95LatencyMs": 0.0,
+                                "p99LatencyMs": 0.0,
+                                "rps": 0.0,
+                            },
+                            "loki": {"errorCount": 0, "totalCount": 0, "entries": []},
+                            "jaeger": [],
+                            "k8s": {
+                                "podReplicaCount": 0,
+                                "hpaTriggerEvents": 0,
+                                "podSpinUpLagSec": 0.0,
+                                "uptimeSeconds": 0,
+                            },
+                            "sources": {
+                                "prometheus": True,
+                                "loki": True,
+                                "jaeger": True,
+                                "kubernetes": False,
+                            },
+                        }
+                    ]
+                }
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "ghost-service", "driftScore": 0.0, "hasTelemetry": False, "driftLevel": "NO_DATA"}
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "ghost-service", "attenuatedFanOutScore": 0.0, "hasTelemetry": False, "fanOutLevel": "NO_DATA"}
+                    ],
+                }
+            return {}
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            result = engine.evaluate_cluster_pscore(requested_services=["ghost-service"])
+
+        assert result["overallPScore"] == 0.0
+        assert result["overallSScore"] == 0.0
+        assert result["overallOpScore"] == 0.0
+        assert len(result["serviceEvaluations"]) == 1
+        ghost = result["serviceEvaluations"][0]
+        assert ghost["hasTelemetry"] is False
+        assert ghost["pScore"] == 0.0
+        assert ghost["sScore"] == 0.0
+        assert ghost["opScore"] == 0.0
+        assert result["recommendations"] == []
+
+
+def test_throughput_baseline_does_not_permanently_penalize_post_loadtest_traffic():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        engine = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+        )
+
+        state = {"rps": 20.0, "cpu": 180.0, "mem": 90.0, "err": 0, "tot": 100, "drift": 0.0}
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["order-service"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {
+                    "snapshots": [
+                        {
+                            "serviceId": "order-service",
+                            "prometheus": {
+                                "cpuUsageMillicores": state["cpu"],
+                                "memoryUsageMB": state["mem"],
+                                "avgResponseTimeMs": 15.0,
+                                "p95LatencyMs": 20.0,
+                                "p99LatencyMs": 25.0,
+                                "rps": state["rps"],
+                            },
+                            "loki": {"errorCount": state["err"], "totalCount": state["tot"]},
+                            "k8s": {
+                                "podReplicaCount": 1,
+                                "hpaTriggerEvents": 0,
+                                "podSpinUpLagSec": 5.0,
+                                "uptimeSeconds": 300.0,
+                            },
+                            "sources": {"kubernetes": True},
+                        }
+                    ]
+                }
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "order-service", "driftScore": state["drift"], "hasTelemetry": True}
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "order-service", "attenuatedFanOutScore": 0.0, "hasTelemetry": True}
+                    ],
+                }
+            return {}
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            # 1. Steady-state baseline at 20 RPS
+            r1 = engine.evaluate_cluster_pscore(requested_services=["order-service"])
+            assert r1["serviceEvaluations"][0]["signals"]["throughputScore"] == 0.0
+
+            # 2. High-load JMeter burst at 200 RPS (saturated CPU 850m)
+            state.update({"rps": 200.0, "cpu": 850.0})
+            engine.evaluate_cluster_pscore(requested_services=["order-service"])
+            assert engine.throughput_baselines["order-service"] < 50.0
+
+            # 3. Post-load-test return to quiet healthy 20 RPS — must NOT be CRITICAL_DROP
+            state.update({"rps": 20.0, "cpu": 180.0})
+            r3 = engine.evaluate_cluster_pscore(requested_services=["order-service"])
+            assert r3["serviceEvaluations"][0]["signals"]["throughputScore"] == 0.0
+            assert r3["serviceEvaluations"][0]["signals"]["throughputLevel"] == "OPTIMAL"
+
+            # 4. Real degradation (RPS drops to 5 under 80% CPU & 0.30 drift) MUST still penalize
+            state.update({"rps": 5.0, "cpu": 800.0, "drift": 0.30})
+            r4 = engine.evaluate_cluster_pscore(requested_services=["order-service"])
+            assert r4["serviceEvaluations"][0]["signals"]["throughputScore"] >= 0.70
+            assert r4["serviceEvaluations"][0]["signals"]["throughputLevel"] == "CRITICAL_DROP"
+
+
+def test_critical_component_gate_caps_pscore_and_sscore_at_50():
+    # 1. S-Score single critical component (>= 0.80) caps S-Score at 50.0
+    gated_s = PScoreAndRecommendationEngine.compute_scalability_score(
+        pod_spin_up_lag_sec=90.0,  # lag_penalty = 1.0 (35% weight -> raw score 65.0)
+        observed_rps=100.0,
+        baseline_rps=100.0,
+        pod_replica_count=1,
+        baseline_replicas=1,
+        hpa_trigger_events=0,
+        replica_history=[1],
+        cpu_millicores=200.0,
+        memory_mb=100.0,
+    )
+    assert gated_s["gateApplied"] is True
+    assert gated_s["sScore"] == 50.0
+
+    # 2. P-Score single critical component (driftScore = 1.0, others low) caps P-Score at 50.0
+    with tempfile.TemporaryDirectory() as temp_dir:
+        engine = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+        )
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["order-service"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {
+                    "snapshots": [
+                        {
+                            "serviceId": "order-service",
+                            "prometheus": {
+                                "cpuUsageMillicores": 100.0,
+                                "memoryUsageMB": 64.0,
+                                "avgResponseTimeMs": 15.0,
+                                "p95LatencyMs": 20.0,
+                                "p99LatencyMs": 25.0,
+                                "rps": 100.0,
+                            },
+                            "loki": {"errorCount": 0, "totalCount": 100},
+                            "k8s": {
+                                "podReplicaCount": 1,
+                                "hpaTriggerEvents": 0,
+                                "podSpinUpLagSec": 5.0,
+                                "uptimeSeconds": 300.0,
+                            },
+                            "sources": {"kubernetes": True},
+                        }
+                    ]
+                }
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "order-service", "driftScore": 1.0, "hasTelemetry": True}
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "order-service", "attenuatedFanOutScore": 0.0, "hasTelemetry": True}
+                    ],
+                }
+            return {}
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            result = engine.evaluate_cluster_pscore(requested_services=["order-service"])
+
+        svc = result["serviceEvaluations"][0]
+        assert svc["gateApplied"] is True
+        assert svc["pScore"] <= 50.0
+
+
+def test_multi_pillar_uses_docker_urls_real_scores_and_combined_op_score():
+    import server
+
+    mock_eval = {
+        "overallPScore": 80.0,
+        "overallSScore": 90.0,
+        "overallOpScore": 85.7,
+        "recommendations": [],
+        "serviceEvaluations": [
+            {
+                "serviceId": "order-service-1",
+                "hasTelemetry": True,
+                "pScore": 80.0,
+                "sScore": 90.0,
+                "opScore": 85.7,
+                "signals": {},
+            }
+        ],
+    }
+
+    seen_urls = []
+
+    def fake_fetch_first(candidate_urls, timeout=0.8):
+        seen_urls.append(candidate_urls[0])
+        first = candidate_urls[0]
+        if "/api/observability/telemetry" in first:
+            return {"calculation": {"oScore": 76.0}}, first
+        if "/api/resilience/score" in first:
+            return {"metrics": {"score": 82.0}}, first
+        if "/api/cicd/overview" in first:
+            return {
+                "summary": {"totalEvaluations": 2, "avgCScore": 20.0},
+                "runs": [{"service": "order-service", "cscore": 15.0}],
+            }, first
+        return None, None
+
+    with (
+        patch.object(server.pscore_engine, "evaluate_cluster_pscore", return_value=mock_eval),
+        patch.object(server, "_fetch_first_json_from_urls", side_effect=fake_fetch_first),
+    ):
+        res = server.get_multi_pillar_maturity(service_id="order-service-1")
+
+    # Docker service URLs probed first, never hardcoded localhost-only
+    assert any("observability-engine:8010" in u for u in seen_urls)
+    assert any("resilience-api:3010" in u for u in seen_urls)
+    assert any("/api/cicd/overview" in u for u in seen_urls)
+
+    # Real scores extracted: OP=85.7 (P=80, S=90), R=82.0 (from metrics.score), O=76.0, C=100-15=85.0
+    pillars = res["pillarScores"]
+    assert pillars["pScore"]["score"] == 85.7
+    assert pillars["pScore"]["performanceScore"] == 80.0
+    assert pillars["pScore"]["scalabilityScore"] == 90.0
+    assert pillars["rScore"]["score"] == 82.0 and pillars["rScore"]["isLive"] is True
+    assert pillars["oScore"]["score"] == 76.0 and pillars["oScore"]["isLive"] is True
+    assert pillars["cScore"]["score"] == 85.0 and pillars["cScore"]["isLive"] is True
+    assert pillars["cScore"]["rawRiskScore"] == 15.0
+
+    expected_composite = round(85.7 * 0.35 + 82.0 * 0.25 + 76.0 * 0.25 + 85.0 * 0.15, 1)
+    assert res["compositeMaturity"] == expected_composite
+
+
+def test_one_minute_scheduler_updates_and_caches_pscore_and_sscore():
+    import time as time_mod
+    import server
+
+    assert server.SCORE_UPDATE_INTERVAL_SECONDS == 60.0
+
+    mock_eval = {
+        "evaluatedAt": int(time_mod.time() * 1000),
+        "evaluationLatencyMs": 4.2,
+        "overallPScore": 86.5,
+        "overallSScore": 92.0,
+        "overallOpScore": 89.6,
+        "scalabilityMaturityTier": {"level": 4, "shortLabel": "Level 4: Optimized"},
+        "opRubricRollup": {"overallOpScore": 89.6, "maxOpPts": 35.0},
+        "scalabilityWeights": {
+            "scalingResponsiveness": 0.35,
+            "resourceElasticity": 0.30,
+            "scalingStability": 0.35,
+        },
+        "scalabilityAhpValidation": {"isConsistent": True},
+        "clusterScalabilitySubScores": {
+            "scalingResponsivenessHealthScore": 95.0,
+            "resourceElasticityHealthScore": 90.0,
+            "scalingStabilityHealthScore": 91.0,
+        },
+        "serviceEvaluations": [
+            {
+                "serviceId": "order-service-1",
+                "hasTelemetry": True,
+                "pScore": 86.5,
+                "sScore": 92.0,
+                "opScore": 89.6,
+                "scalabilityTier": {"level": 4},
+                "scalability": {"sScore": 92.0},
+                "opRubricRollup": {"overallOpScore": 89.6},
+                "rawMetrics": {"podReplicaCount": 2},
+            }
+        ],
+        "recommendations": [],
+    }
+
+    server.latest_telemetry.clear()
+    server.latest_scheduled_evaluation.update({"evaluated_at": 0.0, "services": [], "result": None})
+
+    with (
+        patch.object(server, "discover_live_cluster_services", return_value=["order-service-1"]),
+        patch.object(server.pscore_engine, "evaluate_cluster_pscore", return_value=mock_eval) as eval_mock,
+    ):
+        scheduled = server._run_scheduled_score_evaluation()
+        assert scheduled is mock_eval
+        assert eval_mock.call_count == 1
+
+        # Subsequent default /pscore/evaluate and /sscore/evaluate within 1 minute reuse cached snapshot
+        p_resp = server.evaluate_composite_pscore(
+            services=None,
+            w_drift=4.0 / 15.0,
+            w_fanout=3.0 / 15.0,
+            w_throughput=3.0 / 15.0,
+            w_resource=2.0 / 15.0,
+            w_anomaly=3.0 / 15.0,
+            w_responsiveness=7.0 / 20.0,
+            w_elasticity=6.0 / 20.0,
+            w_stability=7.0 / 20.0,
+            a12=None,
+            a13=None,
+            a14=None,
+            a15=None,
+            a23=None,
+            a24=None,
+            a25=None,
+            a34=None,
+            a35=None,
+            a45=None,
+            force=False,
+        )
+        assert p_resp["cachedWithinMinuteWindow"] is True
+        assert p_resp["overallPScore"] == 86.5
+        assert p_resp["overallSScore"] == 92.0
+        assert p_resp["scoreUpdateIntervalSec"] == 60.0
+        assert eval_mock.call_count == 1
+
+        s_resp = server.evaluate_composite_sscore(
+            services=None,
+            w_responsiveness=7.0 / 20.0,
+            w_elasticity=6.0 / 20.0,
+            w_stability=7.0 / 20.0,
+            a12=None,
+            a13=None,
+            a23=None,
+            force=False,
+        )
+        assert s_resp["cachedWithinMinuteWindow"] is True
+        assert s_resp["overallSScore"] == 92.0
+        assert s_resp["overallPScore"] == 86.5
+        assert eval_mock.call_count == 1
+
+        # Explicit force=True bypasses 1-minute cache and re-evaluates immediately
+        forced = server.evaluate_composite_pscore(
+            services=None,
+            w_drift=4.0 / 15.0,
+            w_fanout=3.0 / 15.0,
+            w_throughput=3.0 / 15.0,
+            w_resource=2.0 / 15.0,
+            w_anomaly=3.0 / 15.0,
+            w_responsiveness=7.0 / 20.0,
+            w_elasticity=6.0 / 20.0,
+            w_stability=7.0 / 20.0,
+            a12=None,
+            a13=None,
+            a14=None,
+            a15=None,
+            a23=None,
+            a24=None,
+            a25=None,
+            a34=None,
+            a35=None,
+            a45=None,
+            force=True,
+        )
+        assert forced["cachedWithinMinuteWindow"] is False
+        assert eval_mock.call_count == 2
+
+    server.latest_scheduled_evaluation.update({"evaluated_at": 0.0, "services": [], "result": None})
+
+
+def test_centralized_feature_normalizer_formulas_and_diagnostic_separation():
+    from feature_normalizer import (
+        FeatureNormalizer,
+        normalize_cpu,
+        normalize_error_rate,
+        normalize_latency,
+        normalize_memory,
+    )
+
+    # Exact canonical formula checks
+    assert normalize_cpu(500.0, 1000.0) == 0.5
+    assert normalize_memory(256.0, 512.0) == 0.5
+    assert normalize_latency(100.0, 200.0) == 0.5
+    assert normalize_error_rate(100.0, 10000.0) == 0.01
+    assert normalize_error_rate(5.0, 0.0) == 0.0
+
+    # Per-service relative limits & SLO (including replica suffix matching order-service-1 -> order-service)
+    normalizer = FeatureNormalizer(
+        service_profiles={
+            "order-service": {
+                "cpuLimitMillicores": 2000.0,
+                "memoryLimitMB": 1024.0,
+                "latencySloMs": 400.0,
+            }
+        }
+    )
+
+    snapshot = {
+        "serviceId": "order-service-1",
+        "prometheus": {
+            "cpuUsageMillicores": 500.0,   # 500 / 2000 = 0.25
+            "memoryUsageMB": 256.0,        # 256 / 1024 = 0.25
+            "p95LatencyMs": 100.0,         # 100 / 400  = 0.25
+            "failedRequests": 100.0,       # 100 / 10000 = 0.01
+            "totalRequests": 10000.0,
+            "diagnostics": {
+                "oomEvents": 3.0,
+                "networkPacketDrops": 45.0,
+                "networkReceiveErrors": 12.0,
+                "memoryFailures": 500.0,
+            },
+        },
+        "loki": {"errorCount": 50, "totalCount": 100},
+        "k8s": {"podReplicaCount": 2, "uptimeSeconds": 300},
+    }
+
+    norm = normalizer.normalize_snapshot("order-service-1", snapshot)
+    # OOM, packet drops, and Loki log errors MUST NOT pollute HTTP request error_rate
+    assert norm.feature_vector == [0.25, 0.25, 0.25, 0.01]
+    assert norm.diagnostics.oom_events == 3.0
+    assert norm.diagnostics.network_packet_drops == 45.0
+    assert norm.diagnostics.loki_error_logs == 50
+    assert norm.diagnostics.to_dict()["hasInfraFaults"] is True
+
+    # Live K8s/Docker container limits override static profile defaults
+    snapshot_with_live_limits = {
+        **snapshot,
+        "k8s": {
+            "podReplicaCount": 2,
+            "uptimeSeconds": 300,
+            "cpuLimitMillicores": 1000.0,  # 500 / 1000 = 0.50
+            "memoryLimitMB": 512.0,        # 256 / 512  = 0.50
+        },
+    }
+    norm_live = normalizer.normalize_snapshot("order-service-1", snapshot_with_live_limits)
+    assert norm_live.feature_vector == [0.5, 0.5, 0.25, 0.01]
+
+
+def test_training_pipeline_and_live_inference_produce_identical_feature_vectors():
+    from feature_normalizer import FeatureNormalizer
+
+    shared_normalizer = FeatureNormalizer(
+        service_profiles={
+            "payment-service": {
+                "cpuLimitMillicores": 1000.0,
+                "memoryLimitMB": 512.0,
+                "latencySloMs": 200.0,
+            }
+        }
+    )
+
+    raw_snapshot = {
+        "serviceId": "payment-service",
+        "timestamp": 1_700_000_000_000,
+        "prometheus": {
+            "cpuUsageMillicores": 500.0,
+            "memoryUsageMB": 256.0,
+            "avgResponseTimeMs": 80.0,
+            "p95LatencyMs": 100.0,
+            "p99LatencyMs": 140.0,
+            "rps": 50.0,
+            "failedRequests": 100.0,
+            "totalRequests": 10000.0,
+            "diagnostics": {"oomEvents": 2.0, "networkPacketDrops": 10.0},
+        },
+        "loki": {"errorCount": 25, "totalCount": 50},
+        "k8s": {
+            "podReplicaCount": 2,
+            "hpaTriggerEvents": 0,
+            "podSpinUpLagSec": 4.0,
+            "uptimeSeconds": 300.0,
+            "cpuLimitMillicores": 1000.0,
+            "memoryLimitMB": 512.0,
+        },
+        "sources": {"prometheus": True, "loki": True, "jaeger": False, "kubernetes": True},
+    }
+
+    # 1. Training DataFrame path
+    train_df = pd.DataFrame(
+        [
+            {
+                "cpu_usage_millicores": 500.0,
+                "cpu_limit_millicores": 1000.0,
+                "memory_usage_mb": 256.0,
+                "memory_limit_mb": 512.0,
+                "p95_latency_ms": 100.0,
+                "latency_slo_ms": 200.0,
+                "failed_requests": 100.0,
+                "total_requests": 10000.0,
+            }
+        ]
+    )
+    norm_df = shared_normalizer.normalize_dataframe(train_df)
+    train_vec = [
+        float(norm_df.iloc[0]["cpu_norm"]),
+        float(norm_df.iloc[0]["memory_norm"]),
+        float(norm_df.iloc[0]["latency_norm"]),
+        float(norm_df.iloc[0]["error_rate"]),
+    ]
+
+    # 2. Pandas Pipeline path
+    pipeline = LiveTelemetryPipelineEngine(normalizer=shared_normalizer)
+    with patch.object(pipeline, "_fetch_json", return_value={"snapshots": [raw_snapshot]}):
+        pipe_res = pipeline.process_service_pipeline("payment-service")
+    pipe_vec = pipe_res["processedVectors"][:4]
+
+    # 3. Live P-Score Engine path
+    captured_vectors = []
+    with tempfile.TemporaryDirectory() as temp_dir:
+        det = AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json"))
+        orig_predict = det.predict
+
+        def spy_predict(vec, uptime=120.0, record_for_training=True):
+            captured_vectors.append(list(vec))
+            return orig_predict(vec, uptime, record_for_training=False)
+
+        engine = PScoreAndRecommendationEngine(
+            detector=det,
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+            normalizer=shared_normalizer,
+        )
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["payment-service"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {"snapshots": [raw_snapshot]}
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "payment-service", "driftScore": 0.0, "hasTelemetry": True}
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "payment-service", "attenuatedFanOutScore": 0.0, "hasTelemetry": True}
+                    ],
+                }
+            return {}
+
+        with (
+            patch.object(engine, "_fetch_json", side_effect=fake_fetch),
+            patch.object(det, "predict", side_effect=spy_predict),
+        ):
+            eval_res = engine.evaluate_cluster_pscore(requested_services=["payment-service"])
+
+    live_vec = captured_vectors[0]
+
+    assert train_vec == [0.5, 0.5, 0.5, 0.01]
+    assert pipe_vec == train_vec
+    assert live_vec == train_vec
+    assert eval_res["serviceEvaluations"][0]["diagnostics"]["oomEvents"] == 2.0
+    assert eval_res["serviceEvaluations"][0]["diagnostics"]["networkPacketDrops"] == 10.0
+    assert eval_res["serviceEvaluations"][0]["normalizationProfile"]["latencySloMs"] == 200.0
+
+
 if __name__ == "__main__":
     test_anomaly_detection()

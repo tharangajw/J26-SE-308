@@ -1,80 +1,68 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
+import { RefreshCw } from 'lucide-react';
 import { Card, CardContent } from '../ui/Card';
 import { mockAssessmentData } from '../../data/mockData';
 import { useTelemetry } from '../../context/TelemetryContext';
+import {
+  useLivePerformance,
+  type LivePerformanceState,
+} from '../../hooks/useLivePerformance';
 
-export const MaturityScore: React.FC = () => {
+interface MaturityScoreProps {
+  performance?: LivePerformanceState;
+}
+
+export const MaturityScore: React.FC<MaturityScoreProps> = ({ performance }) => {
   const { oScore, telemetry } = useTelemetry();
-  const [livePerfScore, setLivePerfScore] = useState<number | null>(null);
-  const [smoothedPerfScore, setSmoothedPerfScore] = useState<number | null>(null);
+  const fallbackPerf = useLivePerformance(!performance);
+  const perf = performance ?? fallbackPerf;
   const [score, setScore] = useState(0);
+  const displayedScoreRef = useRef(0);
 
-  useEffect(() => {
-    let mounted = true;
-    const fetchLivePerf = async () => {
-      const urls = ['/api/anomaly/pscore/evaluate'];
-      for (const url of urls) {
-        try {
-          const res = await fetch(url);
-          if (res.ok) {
-            const data = await res.json();
-            if (mounted && typeof data.overallPScore === 'number') {
-              setLivePerfScore(Number(data.overallPScore.toFixed(1)));
-              const maturityScore = typeof data.maturityScore === 'number'
-                ? data.maturityScore
-                : data.overallPScore;
-              setSmoothedPerfScore(Number(maturityScore.toFixed(1)));
-            }
-            break;
-          }
-        } catch {
-          // ignore
-        }
-      }
-    };
-    fetchLivePerf();
-    const timer = setInterval(fetchLivePerf, 60_000);
-    return () => {
-      mounted = false;
-      clearInterval(timer);
-    };
-  }, []);
+  const livePerfDimScore =
+    perf.hasLiveData && perf.opScore !== null
+      ? perf.opScore
+      : mockAssessmentData.dimensions.performance.score;
+  const liveObsDimScore = telemetry
+    ? Number(oScore.toFixed(1))
+    : mockAssessmentData.dimensions.observability.score;
 
-  // Recompute overall score incorporating live Performance P-Score when available
+  // Recompute overall score incorporating live Performance (OP = P 15% + S 20%) & live O-Score when available
   const targetScore =
-    smoothedPerfScore !== null
+    perf.hasLiveData || telemetry
       ? Number(
           (
             (mockAssessmentData.dimensions.cicd.score +
-              smoothedPerfScore +
-              mockAssessmentData.dimensions.observability.score +
+              livePerfDimScore +
+              liveObsDimScore +
               mockAssessmentData.dimensions.faultTolerance.score) /
             4
           ).toFixed(1)
         )
-      : telemetry
-        ? Number(((mockAssessmentData.dimensions.cicd.score + mockAssessmentData.dimensions.performance.score + oScore + mockAssessmentData.dimensions.faultTolerance.score) / 4).toFixed(1))
-        : mockAssessmentData.overallScore;
+      : mockAssessmentData.overallScore;
 
   useEffect(() => {
-    let startTime: number;
-    const duration = 1200;
+    let rafId = 0;
+    let startTime = 0;
+    const fromScore = displayedScoreRef.current;
+    const duration = fromScore === 0 ? 1200 : 600;
 
     const animate = (time: number) => {
       if (!startTime) startTime = time;
-      const progress = (time - startTime) / duration;
+      const progress = Math.min(1, (time - startTime) / duration);
+      const easeProgress = 1 - Math.pow(1 - progress, 4);
+      const next = fromScore + (targetScore - fromScore) * easeProgress;
+      displayedScoreRef.current = next;
+      setScore(next);
 
       if (progress < 1) {
-        const easeProgress = 1 - Math.pow(1 - progress, 4);
-        setScore(targetScore * easeProgress);
-        requestAnimationFrame(animate);
-      } else {
-        setScore(targetScore);
+        rafId = requestAnimationFrame(animate);
       }
     };
 
-    requestAnimationFrame(animate);
+    rafId = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(rafId);
   }, [targetScore]);
 
   return (
@@ -122,11 +110,16 @@ export const MaturityScore: React.FC = () => {
 
         <div className="flex flex-col space-y-4">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-xl font-medium">Architecture Maturity</h3>
-              {livePerfScore !== null && (
+              {perf.hasLiveData && perf.pScore !== null && (
                 <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
-                  Live P-Score: {livePerfScore}
+                  Live P-Score: {perf.pScore.toFixed(1)}
+                </span>
+              )}
+              {perf.hasLiveData && perf.sScore !== null && (
+                <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-400">
+                  Live S-Score: {perf.sScore.toFixed(1)}
                 </span>
               )}
               {telemetry && (
@@ -134,9 +127,19 @@ export const MaturityScore: React.FC = () => {
                   Live O-Score: {oScore.toFixed(1)}
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => perf.refresh(true)}
+                disabled={perf.isRefreshing}
+                title="Refresh live Performance & Scalability scores now"
+                className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[10px] text-text-secondary hover:text-text-primary transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`h-2.5 w-2.5 ${perf.isRefreshing ? 'animate-spin' : ''}`} />
+                {perf.lastUpdated ? perf.lastUpdated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'Sync'}
+              </button>
             </div>
             <p className="text-sm text-text-secondary mt-1 max-w-sm leading-relaxed">
-              Overall engineering maturity incorporates real-time Performance Efficiency (P-Score) telemetry from active Docker microservices.
+              Overall engineering maturity incorporates real-time Performance (P-Score), Scalability (S-Score), and Observability telemetry from active microservices.
             </p>
           </div>
 
@@ -148,7 +151,8 @@ export const MaturityScore: React.FC = () => {
             <div className="flex flex-col">
               <span className="text-xs text-text-muted mb-1">Baseline Trend</span>
               <span className="font-mono text-sm text-brand-obs">
-                +{(targetScore - mockAssessmentData.previousScore).toFixed(1)}%
+                {targetScore - mockAssessmentData.previousScore >= 0 ? '+' : ''}
+                {(targetScore - mockAssessmentData.previousScore).toFixed(1)}%
               </span>
             </div>
             <div className="flex flex-col">

@@ -5,6 +5,10 @@ import { FanOutEngine, type FanOutAnalysisResult } from './fanout.js';
 import { telemetryMongo } from './mongodb.js';
 
 const port = Number(process.env.PORT ?? 8787);
+const SCRAPE_INTERVAL_MS = Math.max(
+  1000,
+  Number(process.env.SCRAPE_INTERVAL_MS ?? 15_000) || 15_000
+);
 const engine = new TelemetryCollectorEngine({
   prometheus: process.env.PROMETHEUS_URL ?? 'http://localhost:9090',
   loki: process.env.LOKI_URL ?? 'http://localhost:3100',
@@ -20,12 +24,51 @@ const fanOutEngine = new FanOutEngine({
 // Remembers the services most recently collected via /api/telemetry/snapshot so all downstream modules stay in sync
 let lastCollectedServices: string[] = [];
 let cachedSnapshotResult: { snapshots: any[]; timestamp: number } | null = null;
+let lastBackgroundScrapeAt: number | null = null;
+let backgroundScrapeInFlight = false;
 const fanOutRefreshState = new Map<string, {
   deploymentSignature: string;
   refreshedAt: number;
   result: FanOutAnalysisResult;
 }>();
 const FAN_OUT_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+
+const getCachedSnapshotsForServices = (services: string[], maxAgeMs: number): any[] | null => {
+  if (!cachedSnapshotResult || Date.now() - cachedSnapshotResult.timestamp >= maxAgeMs) {
+    return null;
+  }
+  const byId = new Map(
+    cachedSnapshotResult.snapshots.map((snap: any) => [snap.serviceId, snap])
+  );
+  if (!services.every((svc) => byId.has(svc))) {
+    return null;
+  }
+  return services.map((svc) => byId.get(svc));
+};
+
+const runBackgroundTelemetryScrape = async (): Promise<void> => {
+  if (backgroundScrapeInFlight) return;
+  backgroundScrapeInFlight = true;
+  try {
+    const discovery = await engine.discoverServices();
+    const discovered =
+      discovery.applicationServices.length > 0
+        ? discovery.applicationServices
+        : discovery.allServices;
+    const services = Array.from(new Set([...lastCollectedServices, ...discovered]));
+    if (services.length === 0) return;
+
+    const snapshotResult = await engine.collectServiceSnapshots(services);
+    const now = Date.now();
+    cachedSnapshotResult = { snapshots: snapshotResult.snapshots, timestamp: now };
+    lastBackgroundScrapeAt = now;
+    snapshotResult.snapshots.forEach((s) => telemetryMongo.saveRawSnapshot(s).catch(() => {}));
+  } catch (err: any) {
+    console.warn('[TelemetryCollector] Background 15s scrape failed:', err?.message || err);
+  } finally {
+    backgroundScrapeInFlight = false;
+  }
+};
 
 const sendJson = (response: import('node:http').ServerResponse, status: number, body: unknown) => {
   response.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
@@ -60,11 +103,18 @@ createServer(async (request, response) => {
   }
 
   if (url.pathname === '/health') {
-    return sendJson(response, 200, { status: 'ok', service: 'telemetry-collector', lastCollectedServices });
+    return sendJson(response, 200, {
+      status: 'ok',
+      service: 'telemetry-collector',
+      lastCollectedServices,
+      scrapeIntervalMs: SCRAPE_INTERVAL_MS,
+      lastBackgroundScrapeAt,
+    });
   }
 
   if (url.pathname === '/api/telemetry/snapshot') {
     const servicesParam = url.searchParams.get('services');
+    const forceFresh = url.searchParams.get('fresh') === 'true';
     let services: string[] = [];
     if (servicesParam) {
       services = servicesParam.split(',').map((s) => s.trim()).filter(Boolean);
@@ -78,7 +128,20 @@ createServer(async (request, response) => {
       services = discovery.applicationServices.length > 0 ? discovery.applicationServices : discovery.allServices;
     }
     if (services.length === 0) return sendJson(response, 200, { requestedServices: [], collectedAt: Date.now(), snapshots: [], errors: [] });
-    const snapshotResult = await engine.collectServiceSnapshots([...new Set(services)]);
+    const uniqueServices = [...new Set(services)];
+    if (!forceFresh) {
+      const cached = getCachedSnapshotsForServices(uniqueServices, SCRAPE_INTERVAL_MS);
+      if (cached && cachedSnapshotResult) {
+        return sendJson(response, 200, {
+          requestedServices: uniqueServices,
+          collectedAt: cachedSnapshotResult.timestamp,
+          snapshots: cached,
+          errors: [],
+          cached: true,
+        });
+      }
+    }
+    const snapshotResult = await engine.collectServiceSnapshots(uniqueServices);
     cachedSnapshotResult = { snapshots: snapshotResult.snapshots, timestamp: Date.now() };
     snapshotResult.snapshots.forEach((s) => telemetryMongo.saveRawSnapshot(s).catch(() => {}));
     return sendJson(response, 200, snapshotResult);
@@ -123,10 +186,7 @@ createServer(async (request, response) => {
       });
     }
 
-    let snapshots =
-      cachedSnapshotResult && Date.now() - cachedSnapshotResult.timestamp < 6000
-        ? cachedSnapshotResult.snapshots
-        : null;
+    let snapshots = getCachedSnapshotsForServices(services, SCRAPE_INTERVAL_MS);
 
     if (!snapshots) {
       const snapshotData = await engine.collectServiceSnapshots(services);
@@ -305,4 +365,13 @@ createServer(async (request, response) => {
   }
 
   return sendJson(response, 404, { error: 'Route not found' });
-}).listen(port, () => console.log(`Telemetry collector listening on http://localhost:${port}`));
+}).listen(port, () => {
+  console.log(
+    `Telemetry collector listening on http://localhost:${port} (background scrape every ${SCRAPE_INTERVAL_MS / 1000}s)`
+  );
+  // Kick off an immediate scrape and continue scraping on a fixed 15-second cadence
+  runBackgroundTelemetryScrape().catch(() => {});
+  setInterval(() => {
+    runBackgroundTelemetryScrape().catch(() => {});
+  }, SCRAPE_INTERVAL_MS);
+});

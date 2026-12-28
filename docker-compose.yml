@@ -191,6 +191,9 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       COLLECTOR_URL: http://telemetry-collector:8787
+      OBSERVABILITY_ENGINE_URL: http://observability-engine:8010
+      RESILIENCE_API_URL: http://resilience-api:3010
+      CSCORE_ENGINE_URL: ${CSCORE_ENGINE_URL:-http://host.docker.internal:8003}
     depends_on:
       - telemetry-collector
     networks:

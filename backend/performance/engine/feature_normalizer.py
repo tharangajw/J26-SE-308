@@ -1,0 +1,655 @@
+"""
+Centralized Feature Normalization Architecture (Single Source of Truth).
+
+Ensures that both offline training (DeathStarBench dataset builder & trainer)
+and live inference (Pandas preprocessing pipeline, Isolation Forest anomaly
+detection, P-Score/S-Score engine, and JMeter traffic proxy) compute the exact
+same 4-dimensional normalized feature vector:
+
+    1. CPU Saturation:   CPU_norm     = clip(CPU_usage / CPU_limit, 0, 1)
+    2. Memory Footprint: RAM_norm     = clip(RAM_usage / RAM_limit, 0, 1)
+    3. P95 Latency SLO:  Latency_norm = clip(P95_latency / Latency_SLO, 0, 1)
+    4. Error Rate:       ErrorRate    = clip(FailedRequests / TotalRequests, 0, 1)
+
+Non-request infrastructure anomalies (OOM events, network packet drops,
+network receive errors, memory failures, and raw Loki log counts) are kept
+strictly separate as diagnostic signals and are NEVER mixed into request
+ErrorRate.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+CANONICAL_FEATURE_COLUMNS = [
+    "cpu_norm",
+    "memory_norm",
+    "latency_norm",
+    "error_rate",
+]
+
+DEFAULT_CPU_LIMIT_MILLICORES = float(
+    os.environ.get("DEFAULT_CPU_LIMIT_MILLICORES", "1000.0")
+)
+DEFAULT_MEMORY_LIMIT_MB = float(
+    os.environ.get("DEFAULT_MEMORY_LIMIT_MB", "512.0")
+)
+DEFAULT_LATENCY_SLO_MS = float(
+    os.environ.get("DEFAULT_LATENCY_SLO_MS", "200.0")
+)
+
+
+def _canonical_service_key(service_id: str) -> str:
+    """Normalizes a service identifier by stripping replica suffixes (e.g. order-service-1 -> order-service)."""
+    clean = str(service_id or "").strip().lower()
+    if not clean:
+        return ""
+    stripped = re.sub(r"-\d+$", "", clean)
+    return stripped or clean
+
+
+@dataclass(frozen=True)
+class ServiceNormalizationProfile:
+    """Per-service resource limits and latency SLO target used for relative normalization."""
+
+    cpu_limit_millicores: float = DEFAULT_CPU_LIMIT_MILLICORES
+    memory_limit_mb: float = DEFAULT_MEMORY_LIMIT_MB
+    latency_slo_ms: float = DEFAULT_LATENCY_SLO_MS
+    source: str = "default"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "cpuLimitMillicores": round(float(self.cpu_limit_millicores), 2),
+            "memoryLimitMB": round(float(self.memory_limit_mb), 2),
+            "latencySloMs": round(float(self.latency_slo_ms), 2),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
+class DiagnosticSignals:
+    """Infrastructure failure signals kept strictly separate from HTTP request ErrorRate."""
+
+    oom_events: float = 0.0
+    network_packet_drops: float = 0.0
+    network_receive_errors: float = 0.0
+    memory_failures: float = 0.0
+    loki_error_logs: int = 0
+    loki_total_logs: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "oomEvents": round(float(self.oom_events), 4),
+            "networkPacketDrops": round(float(self.network_packet_drops), 4),
+            "networkReceiveErrors": round(float(self.network_receive_errors), 4),
+            "memoryFailures": round(float(self.memory_failures), 4),
+            "lokiErrorLogs": int(self.loki_error_logs),
+            "lokiTotalLogs": int(self.loki_total_logs),
+            "hasInfraFaults": bool(
+                self.oom_events > 0
+                or self.network_packet_drops > 0
+                or self.network_receive_errors > 0
+                or self.memory_failures > 0
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class NormalizedFeatureResult:
+    """Output bundle from centralized feature normalization."""
+
+    service_id: str
+    cpu_norm: float
+    memory_norm: float
+    latency_norm: float
+    error_rate: float
+    failed_requests: float
+    total_requests: float
+    profile: ServiceNormalizationProfile
+    diagnostics: DiagnosticSignals
+
+    @property
+    def feature_vector(self) -> List[float]:
+        return [
+            self.cpu_norm,
+            self.memory_norm,
+            self.latency_norm,
+            self.error_rate,
+        ]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "serviceId": self.service_id,
+            "featureVector": self.feature_vector,
+            "features": {
+                "cpu_norm": self.cpu_norm,
+                "memory_norm": self.memory_norm,
+                "latency_norm": self.latency_norm,
+                "error_rate": self.error_rate,
+            },
+            "requestErrors": {
+                "failedRequests": round(float(self.failed_requests), 4),
+                "totalRequests": round(float(self.total_requests), 4),
+                "errorRate": self.error_rate,
+            },
+            "profile": self.profile.to_dict(),
+            "diagnostics": self.diagnostics.to_dict(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Pure canonical scalar formulas (Single Source of Truth)
+# ---------------------------------------------------------------------------
+
+
+def normalize_cpu(
+    cpu_usage: float,
+    cpu_limit: float = DEFAULT_CPU_LIMIT_MILLICORES,
+    decimals: int = 4,
+) -> float:
+    """A. CPU Saturation: CPU_norm = clip(CPU_usage / CPU_limit, 0, 1)."""
+    limit = float(cpu_limit) if cpu_limit and float(cpu_limit) > 0.0 else DEFAULT_CPU_LIMIT_MILLICORES
+    usage = max(0.0, float(cpu_usage or 0.0))
+    return round(float(np.clip(usage / limit, 0.0, 1.0)), decimals)
+
+
+def normalize_memory(
+    memory_usage: float,
+    memory_limit: float = DEFAULT_MEMORY_LIMIT_MB,
+    decimals: int = 4,
+) -> float:
+    """B. Memory Footprint: RAM_norm = clip(RAM_usage / RAM_limit, 0, 1)."""
+    limit = float(memory_limit) if memory_limit and float(memory_limit) > 0.0 else DEFAULT_MEMORY_LIMIT_MB
+    usage = max(0.0, float(memory_usage or 0.0))
+    return round(float(np.clip(usage / limit, 0.0, 1.0)), decimals)
+
+
+def normalize_latency(
+    p95_latency_ms: float,
+    latency_slo_ms: float = DEFAULT_LATENCY_SLO_MS,
+    decimals: int = 4,
+) -> float:
+    """C. P95 Latency (SLO-based): Latency_norm = clip(P95_latency / Latency_SLO, 0, 1)."""
+    slo = float(latency_slo_ms) if latency_slo_ms and float(latency_slo_ms) > 0.0 else DEFAULT_LATENCY_SLO_MS
+    latency = max(0.0, float(p95_latency_ms or 0.0))
+    return round(float(np.clip(latency / slo, 0.0, 1.0)), decimals)
+
+
+def normalize_error_rate(
+    failed_requests: float,
+    total_requests: float,
+    decimals: int = 4,
+) -> float:
+    """D. Request-Based Error Rate: ErrorRate = clip(FailedRequests / TotalRequests, 0, 1)."""
+    total = float(total_requests or 0.0)
+    failed = max(0.0, float(failed_requests or 0.0))
+    if total <= 0.0:
+        return 0.0
+    return round(float(np.clip(failed / total, 0.0, 1.0)), decimals)
+
+
+def parse_k8s_cpu_millicores(raw_value: Any) -> Optional[float]:
+    """Parses Kubernetes CPU limit strings (e.g. '500m', '1', '1.5', '2000m') into millicores."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if val > 0 else None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("m"):
+            val = float(text[:-1])
+        elif text.endswith("n"):
+            val = float(text[:-1]) / 1_000_000.0
+        else:
+            val = float(text) * 1000.0
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def parse_k8s_memory_mb(raw_value: Any) -> Optional[float]:
+    """Parses Kubernetes memory limit strings (e.g. '512Mi', '1Gi', '256M') into MB."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if val > 0 else None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Gi"):
+            val = float(text[:-2]) * 1024.0
+        elif text.endswith("Mi"):
+            val = float(text[:-2])
+        elif text.endswith("Ki"):
+            val = float(text[:-2]) / 1024.0
+        elif text.endswith("G"):
+            val = float(text[:-1]) * 1000.0
+        elif text.endswith("M"):
+            val = float(text[:-1])
+        elif text.endswith("K"):
+            val = float(text[:-1]) / 1000.0
+        else:
+            # Raw bytes -> MiB
+            val = float(text) / (1024.0 * 1024.0)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Centralized Normalizer Class
+# ---------------------------------------------------------------------------
+
+
+class FeatureNormalizer:
+    """
+    Shared feature normalizer managing per-service resource limits, latency SLOs,
+    canonical 4D vector extraction, and diagnostic separation.
+    """
+
+    def __init__(
+        self,
+        default_cpu_limit_millicores: float = DEFAULT_CPU_LIMIT_MILLICORES,
+        default_memory_limit_mb: float = DEFAULT_MEMORY_LIMIT_MB,
+        default_latency_slo_ms: float = DEFAULT_LATENCY_SLO_MS,
+        service_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+        config_path: Optional[str] = None,
+    ) -> None:
+        self.default_profile = ServiceNormalizationProfile(
+            cpu_limit_millicores=max(1.0, float(default_cpu_limit_millicores)),
+            memory_limit_mb=max(1.0, float(default_memory_limit_mb)),
+            latency_slo_ms=max(1.0, float(default_latency_slo_ms)),
+            source="default",
+        )
+        self._service_profiles: Dict[str, ServiceNormalizationProfile] = {}
+
+        # 1. Load optional JSON config file if present
+        default_cfg_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "data",
+            "service_slo_config.json",
+        )
+        resolved_cfg_path = config_path or os.environ.get("SERVICE_SLO_CONFIG_PATH") or default_cfg_path
+        if resolved_cfg_path and os.path.exists(resolved_cfg_path):
+            try:
+                with open(resolved_cfg_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    self._ingest_profile_dict(loaded, source="config_file")
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+        # 2. Load optional JSON env var overrides (SERVICE_NORMALIZATION_CONFIG)
+        env_raw = os.environ.get("SERVICE_NORMALIZATION_CONFIG", "").strip()
+        if env_raw:
+            try:
+                parsed = json.loads(env_raw)
+                if isinstance(parsed, dict):
+                    self._ingest_profile_dict(parsed, source="env_config")
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+        # 3. Apply explicit constructor profiles
+        if service_profiles:
+            self._ingest_profile_dict(service_profiles, source="explicit_config")
+
+    def _ingest_profile_dict(
+        self, profiles: Dict[str, Any], source: str = "config"
+    ) -> None:
+        defaults = profiles.get("defaults")
+        if isinstance(defaults, dict):
+            self.default_profile = ServiceNormalizationProfile(
+                cpu_limit_millicores=max(
+                    1.0,
+                    float(
+                        defaults.get("cpuLimitMillicores")
+                        or defaults.get("cpu_limit_millicores")
+                        or self.default_profile.cpu_limit_millicores
+                    ),
+                ),
+                memory_limit_mb=max(
+                    1.0,
+                    float(
+                        defaults.get("memoryLimitMB")
+                        or defaults.get("memory_limit_mb")
+                        or self.default_profile.memory_limit_mb
+                    ),
+                ),
+                latency_slo_ms=max(
+                    1.0,
+                    float(
+                        defaults.get("latencySloMs")
+                        or defaults.get("latency_slo_ms")
+                        or self.default_profile.latency_slo_ms
+                    ),
+                ),
+                source=source,
+            )
+
+        services_map = profiles.get("services") if isinstance(profiles.get("services"), dict) else profiles
+        for raw_svc, entry in services_map.items():
+            if raw_svc == "defaults" or not isinstance(entry, dict):
+                continue
+            self.set_service_profile(
+                service_id=raw_svc,
+                cpu_limit_millicores=entry.get("cpuLimitMillicores", entry.get("cpu_limit_millicores")),
+                memory_limit_mb=entry.get("memoryLimitMB", entry.get("memory_limit_mb")),
+                latency_slo_ms=entry.get("latencySloMs", entry.get("latency_slo_ms")),
+                source=source,
+            )
+
+    def set_service_profile(
+        self,
+        service_id: str,
+        cpu_limit_millicores: Optional[float] = None,
+        memory_limit_mb: Optional[float] = None,
+        latency_slo_ms: Optional[float] = None,
+        source: str = "service_config",
+    ) -> ServiceNormalizationProfile:
+        key = _canonical_service_key(service_id)
+        existing = self._service_profiles.get(key, self.default_profile)
+        profile = ServiceNormalizationProfile(
+            cpu_limit_millicores=max(
+                1.0,
+                float(cpu_limit_millicores)
+                if cpu_limit_millicores is not None and float(cpu_limit_millicores) > 0
+                else existing.cpu_limit_millicores,
+            ),
+            memory_limit_mb=max(
+                1.0,
+                float(memory_limit_mb)
+                if memory_limit_mb is not None and float(memory_limit_mb) > 0
+                else existing.memory_limit_mb,
+            ),
+            latency_slo_ms=max(
+                1.0,
+                float(latency_slo_ms)
+                if latency_slo_ms is not None and float(latency_slo_ms) > 0
+                else existing.latency_slo_ms,
+            ),
+            source=source,
+        )
+        self._service_profiles[key] = profile
+        return profile
+
+    def resolve_profile(
+        self,
+        service_id: str,
+        live_cpu_limit_millicores: Optional[float] = None,
+        live_memory_limit_mb: Optional[float] = None,
+        live_latency_slo_ms: Optional[float] = None,
+    ) -> ServiceNormalizationProfile:
+        """
+        Resolves per-service limits & SLO with priority:
+          1. Live Kubernetes/Docker resource limits from telemetry (if positive)
+          2. Registered per-service profile (matching exact ID or canonical base name)
+          3. Global default profile
+        """
+        raw_key = str(service_id or "").strip().lower()
+        canon_key = _canonical_service_key(service_id)
+        base = (
+            self._service_profiles.get(raw_key)
+            or self._service_profiles.get(canon_key)
+            or self.default_profile
+        )
+
+        cpu_lim = base.cpu_limit_millicores
+        mem_lim = base.memory_limit_mb
+        lat_slo = base.latency_slo_ms
+        sources = [base.source]
+
+        if live_cpu_limit_millicores is not None and float(live_cpu_limit_millicores) > 0:
+            cpu_lim = float(live_cpu_limit_millicores)
+            sources.append("live_resource_limit")
+        if live_memory_limit_mb is not None and float(live_memory_limit_mb) > 0:
+            mem_lim = float(live_memory_limit_mb)
+            if "live_resource_limit" not in sources:
+                sources.append("live_resource_limit")
+        if live_latency_slo_ms is not None and float(live_latency_slo_ms) > 0:
+            lat_slo = float(live_latency_slo_ms)
+            sources.append("live_slo")
+
+        source_label = "+".join(dict.fromkeys(sources))
+        return ServiceNormalizationProfile(
+            cpu_limit_millicores=cpu_lim,
+            memory_limit_mb=mem_lim,
+            latency_slo_ms=lat_slo,
+            source=source_label,
+        )
+
+    def normalize_metrics(
+        self,
+        service_id: str,
+        cpu_usage_millicores: float,
+        memory_usage_mb: float,
+        p95_latency_ms: float,
+        failed_requests: float = 0.0,
+        total_requests: float = 0.0,
+        live_cpu_limit_millicores: Optional[float] = None,
+        live_memory_limit_mb: Optional[float] = None,
+        live_latency_slo_ms: Optional[float] = None,
+        diagnostics: Optional[DiagnosticSignals] = None,
+        decimals: int = 4,
+    ) -> NormalizedFeatureResult:
+        """Normalizes raw metrics into the canonical 4D vector using per-service limits & SLO."""
+        profile = self.resolve_profile(
+            service_id=service_id,
+            live_cpu_limit_millicores=live_cpu_limit_millicores,
+            live_memory_limit_mb=live_memory_limit_mb,
+            live_latency_slo_ms=live_latency_slo_ms,
+        )
+        cpu_norm = normalize_cpu(
+            cpu_usage_millicores, profile.cpu_limit_millicores, decimals=decimals
+        )
+        mem_norm = normalize_memory(
+            memory_usage_mb, profile.memory_limit_mb, decimals=decimals
+        )
+        lat_norm = normalize_latency(
+            p95_latency_ms, profile.latency_slo_ms, decimals=decimals
+        )
+        err_rate = normalize_error_rate(
+            failed_requests, total_requests, decimals=decimals
+        )
+        return NormalizedFeatureResult(
+            service_id=service_id,
+            cpu_norm=cpu_norm,
+            memory_norm=mem_norm,
+            latency_norm=lat_norm,
+            error_rate=err_rate,
+            failed_requests=max(0.0, float(failed_requests or 0.0)),
+            total_requests=max(0.0, float(total_requests or 0.0)),
+            profile=profile,
+            diagnostics=diagnostics or DiagnosticSignals(),
+        )
+
+    def normalize_snapshot(
+        self,
+        service_id: str,
+        snapshot: Dict[str, Any],
+        extra_failed_requests: float = 0.0,
+        extra_total_requests: float = 0.0,
+        p95_latency_override_ms: Optional[float] = None,
+        decimals: int = 4,
+    ) -> NormalizedFeatureResult:
+        """
+        Extracts and normalizes the canonical 4D vector from a Telemetry Collector
+        RawTelemetrySnapshot while separating OOM/packet-drop/log diagnostics.
+        """
+        prom = snapshot.get("prometheus") or {}
+        loki = snapshot.get("loki") or {}
+        k8s = snapshot.get("k8s") or {}
+        raw_diag = prom.get("diagnostics") or snapshot.get("diagnostics") or {}
+
+        cpu_usage = float(prom.get("cpuUsageMillicores") or 0.0)
+        mem_usage = float(prom.get("memoryUsageMB") or 0.0)
+        p95_ms = (
+            float(p95_latency_override_ms)
+            if p95_latency_override_ms is not None
+            else float(prom.get("p95LatencyMs") or prom.get("avgResponseTimeMs") or 0.0)
+        )
+
+        # Prefer live Kubernetes/Docker limits reported in k8s or prometheus snapshot
+        live_cpu_limit = (
+            k8s.get("cpuLimitMillicores")
+            or prom.get("cpuLimitMillicores")
+        )
+        live_mem_limit = (
+            k8s.get("memoryLimitMB")
+            or prom.get("memoryLimitMB")
+        )
+        live_latency_slo = (
+            k8s.get("latencySloMs")
+            or prom.get("latencySloMs")
+        )
+
+        # Request-based Error Rate: FailedRequests / TotalRequests (strictly HTTP requests)
+        prom_failed = float(prom.get("failedRequests") or 0.0)
+        prom_total = float(prom.get("totalRequests") or 0.0)
+        failed_requests = max(0.0, prom_failed) + max(0.0, float(extra_failed_requests or 0.0))
+        total_requests = max(0.0, prom_total) + max(0.0, float(extra_total_requests or 0.0))
+
+        # Keep OOM events, network packet drops, memory failures, and Loki logs strictly as diagnostics
+        diagnostics = DiagnosticSignals(
+            oom_events=float(raw_diag.get("oomEvents") or 0.0),
+            network_packet_drops=float(raw_diag.get("networkPacketDrops") or 0.0),
+            network_receive_errors=float(raw_diag.get("networkReceiveErrors") or 0.0),
+            memory_failures=float(raw_diag.get("memoryFailures") or 0.0),
+            loki_error_logs=int(loki.get("errorCount") or 0),
+            loki_total_logs=int(loki.get("totalCount") or 0),
+        )
+
+        return self.normalize_metrics(
+            service_id=service_id,
+            cpu_usage_millicores=cpu_usage,
+            memory_usage_mb=mem_usage,
+            p95_latency_ms=p95_ms,
+            failed_requests=failed_requests,
+            total_requests=total_requests,
+            live_cpu_limit_millicores=float(live_cpu_limit) if live_cpu_limit else None,
+            live_memory_limit_mb=float(live_mem_limit) if live_mem_limit else None,
+            live_latency_slo_ms=float(live_latency_slo) if live_latency_slo else None,
+            diagnostics=diagnostics,
+            decimals=decimals,
+        )
+
+    def normalize_dataframe(
+        self,
+        df: pd.DataFrame,
+        cpu_col: str = "cpu_usage_millicores",
+        cpu_limit_col: Optional[str] = "cpu_limit_millicores",
+        mem_col: str = "memory_usage_mb",
+        mem_limit_col: Optional[str] = "memory_limit_mb",
+        p95_col: str = "p95_latency_ms",
+        slo_col: Optional[str] = "latency_slo_ms",
+        failed_req_col: Optional[str] = "failed_requests",
+        total_req_col: Optional[str] = "total_requests",
+        latency_slo_ms: Optional[float] = None,
+    ) -> pd.DataFrame:
+        """
+        Vectorized Pandas normalization using the exact same 4 canonical formulas
+        for DeathStarBench training and offline batch evaluation.
+        """
+        out = df.copy()
+        n = len(out)
+        if n == 0:
+            for col in CANONICAL_FEATURE_COLUMNS:
+                out[col] = pd.Series(dtype=float)
+            return out
+
+        if cpu_col in out.columns:
+            cpu_vals = pd.to_numeric(out[cpu_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if cpu_limit_col and cpu_limit_col in out.columns:
+                cpu_lims = pd.to_numeric(out[cpu_limit_col], errors="coerce").fillna(
+                    self.default_profile.cpu_limit_millicores
+                ).to_numpy(dtype=float)
+            else:
+                cpu_lims = np.full(n, self.default_profile.cpu_limit_millicores, dtype=float)
+            cpu_lims = np.where(cpu_lims > 0, cpu_lims, self.default_profile.cpu_limit_millicores)
+            out["cpu_norm"] = np.round(np.clip(np.maximum(0.0, cpu_vals) / cpu_lims, 0.0, 1.0), 5)
+
+        if mem_col in out.columns:
+            mem_vals = pd.to_numeric(out[mem_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if mem_limit_col and mem_limit_col in out.columns:
+                mem_lims = pd.to_numeric(out[mem_limit_col], errors="coerce").fillna(
+                    self.default_profile.memory_limit_mb
+                ).to_numpy(dtype=float)
+            else:
+                mem_lims = np.full(n, self.default_profile.memory_limit_mb, dtype=float)
+            mem_lims = np.where(mem_lims > 0, mem_lims, self.default_profile.memory_limit_mb)
+            out["memory_norm"] = np.round(np.clip(np.maximum(0.0, mem_vals) / mem_lims, 0.0, 1.0), 5)
+
+        if p95_col in out.columns:
+            p95_vals = pd.to_numeric(out[p95_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            default_slo = float(latency_slo_ms) if latency_slo_ms and latency_slo_ms > 0 else self.default_profile.latency_slo_ms
+            if slo_col and slo_col in out.columns:
+                slos = pd.to_numeric(out[slo_col], errors="coerce").fillna(default_slo).to_numpy(dtype=float)
+            else:
+                slos = np.full(n, default_slo, dtype=float)
+            slos = np.where(slos > 0, slos, default_slo)
+            out["latency_norm"] = np.round(np.clip(np.maximum(0.0, p95_vals) / slos, 0.0, 1.0), 5)
+
+        if (
+            failed_req_col
+            and total_req_col
+            and failed_req_col in out.columns
+            and total_req_col in out.columns
+        ):
+            failed = np.maximum(
+                0.0,
+                pd.to_numeric(out[failed_req_col], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+            )
+            total = np.maximum(
+                0.0,
+                pd.to_numeric(out[total_req_col], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+            )
+            err_arr = np.where(total > 0.0, np.clip(failed / np.where(total > 0.0, total, 1.0), 0.0, 1.0), 0.0)
+            out["error_rate"] = np.round(err_arr, 5)
+        elif "error_rate" not in out.columns:
+            out["error_rate"] = 0.0
+
+        return out
+
+    def get_config_summary(self) -> Dict[str, Any]:
+        return {
+            "formulas": {
+                "cpu_norm": "clip(CPU_usage / CPU_limit, 0, 1)",
+                "memory_norm": "clip(RAM_usage / RAM_limit, 0, 1)",
+                "latency_norm": "clip(P95_latency / Latency_SLO, 0, 1)",
+                "error_rate": "clip(FailedRequests / TotalRequests, 0, 1)",
+            },
+            "featureOrder": list(CANONICAL_FEATURE_COLUMNS),
+            "diagnosticsSeparated": [
+                "oomEvents",
+                "networkPacketDrops",
+                "networkReceiveErrors",
+                "memoryFailures",
+                "lokiErrorLogs",
+            ],
+            "defaults": self.default_profile.to_dict(),
+            "serviceProfiles": {
+                svc: prof.to_dict() for svc, prof in sorted(self._service_profiles.items())
+            },
+        }
+
+
+_DEFAULT_NORMALIZER: Optional[FeatureNormalizer] = None
+
+
+def get_default_normalizer() -> FeatureNormalizer:
+    """Returns the process-wide singleton FeatureNormalizer (single source of truth)."""
+    global _DEFAULT_NORMALIZER
+    if _DEFAULT_NORMALIZER is None:
+        _DEFAULT_NORMALIZER = FeatureNormalizer()
+    return _DEFAULT_NORMALIZER

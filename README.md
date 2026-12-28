@@ -140,9 +140,10 @@ Open the frontend at `http://localhost:5173`. For local frontend development wit
 
 | Component | Cadence |
 |---|---|
-| Raw Prometheus telemetry | Scrape every 30 seconds |
+| Raw Prometheus telemetry | Scrape every 15 seconds |
+| Telemetry Collector snapshots | Background scrape and persist live snapshots every 15 seconds |
 | Anomaly detection | Score a rolling five-minute feature window; refresh the anomaly view every five minutes |
-| Live P-Score | Re-evaluate and refresh the dashboard every minute |
+| Live P-Score & S-Score | Re-evaluate on a 1-minute backend scheduler and refresh the dashboard every minute |
 | Fan-out topology | Refresh every 15 minutes or when a container deployment changes |
 | Historical drift | Add a record on deployment changes and once per day |
 | Maturity tier | Use the trailing 60-minute average of minute-level P-Score history |

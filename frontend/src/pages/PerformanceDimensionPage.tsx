@@ -25,7 +25,9 @@ import {
   Sliders,
   Cpu,
   Activity,
-  Zap
+  Zap,
+  Maximize2,
+  ShieldCheck
 } from 'lucide-react';
 import { PageContainer } from '../components/layout/PageContainer';
 import { TelemetryService } from '../services/telemetry';
@@ -88,7 +90,12 @@ interface ServiceEvaluation {
   serviceId: string;
   hasTelemetry: boolean;
   pScore: number;
+  sScore?: number;
+  opScore?: number;
+  gateApplied?: boolean;
+  scalabilityGateApplied?: boolean;
   maturityTier: MaturityTierInfo;
+  scalabilityTier?: MaturityTierInfo;
   apdexAndTail?: ApdexAndTailInfo;
   signals: {
     driftScore: number;
@@ -119,6 +126,12 @@ interface ServiceEvaluation {
     isAnomaly: boolean;
     prefiltered: boolean;
     featureAttributions?: FeatureAttributionsInfo;
+    scalingResponsivenessScore?: number;
+    scalingResponsivenessLevel?: string;
+    resourceElasticityScore?: number;
+    resourceElasticityLevel?: string;
+    scalingStabilityScore?: number;
+    scalingStabilityLevel?: string;
   };
   penalties: {
     driftPenaltyPts: number;
@@ -135,6 +148,10 @@ interface ServiceEvaluation {
     p95LatencyMs: number;
     p99LatencyMs?: number;
     rps: number;
+    uptimeSeconds?: number;
+    podReplicaCount?: number;
+    hpaTriggerEvents?: number;
+    podSpinUpLagSec?: number;
   };
 }
 
@@ -142,12 +159,21 @@ interface RecommendationItem {
   id?: string;
   ruleId: string;
   serviceId: string;
-  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE' | 'THROUGHPUT_OPTIMIZATION' | 'RESOURCE_EFFICIENCY';
+  category:
+    | 'DATABASE_INDEXING'
+    | 'REDIS_CACHING'
+    | 'CONTAINER_BASE_IMAGE'
+    | 'THROUGHPUT_OPTIMIZATION'
+    | 'RESOURCE_EFFICIENCY'
+    | 'SCALING_RESPONSIVENESS'
+    | 'RESOURCE_ELASTICITY'
+    | 'SCALING_STABILITY';
   title: string;
   impact: 'HIGH' | 'MEDIUM' | 'LOW';
   effort: 'HIGH' | 'MEDIUM' | 'LOW';
   description: string;
   expectedPScoreImprovement: string;
+  expectedSScoreImprovement?: string;
   projectedServiceDeltaPts?: number;
   projectedClusterDeltaPts?: number;
   triggerEvidence: string;
@@ -185,11 +211,16 @@ interface PScoreHistoryPoint {
   timestamp?: number;
   timeSlot?: string;
   overallPScore: number;
+  overallSScore?: number;
+  overallOpScore?: number;
   driftHealthScore: number;
   fanOutHealthScore: number;
   throughputHealthScore?: number;
   resourceHealthScore?: number;
   anomalyHealthScore: number;
+  scalingResponsivenessHealthScore?: number;
+  resourceElasticityHealthScore?: number;
+  scalingStabilityHealthScore?: number;
   apdexScore?: number;
   tierLevel?: number;
 }
@@ -206,15 +237,33 @@ interface PythonPScoreResponse {
   engine: string;
   evaluatedAt: number;
   evaluationLatencyMs: number;
+  scoreUpdateIntervalSec?: number;
   overallPScore: number;
+  overallSScore?: number;
+  overallOpScore?: number;
   maturityScore?: number;
   maturityTier: MaturityTierInfo;
+  scalabilityMaturityTier?: MaturityTierInfo;
+  opRubricRollup?: {
+    overallOpScore: number;
+    performancePts: number;
+    performanceMaxPts: number;
+    scalabilityPts: number;
+    scalabilityMaxPts: number;
+    totalOpPts: number;
+    maxOpPts: number;
+  };
   weights: {
     drift: number;
     fanout: number;
     throughput?: number;
     resource?: number;
     anomaly: number;
+  };
+  scalabilityWeights?: {
+    scalingResponsiveness: number;
+    resourceElasticity: number;
+    scalingStability: number;
   };
   ahpValidation?: AHPValidationInfo;
   clusterSubScores: {
@@ -230,6 +279,14 @@ interface PythonPScoreResponse {
     avgAnomalyPenalty: number;
     avgApdexScore?: number;
     avgTailLatencyRatio?: number;
+  };
+  clusterScalabilitySubScores?: {
+    scalingResponsivenessHealthScore: number;
+    resourceElasticityHealthScore: number;
+    scalingStabilityHealthScore: number;
+    avgResponsivenessPenalty: number;
+    avgElasticityPenalty: number;
+    avgStabilityPenalty: number;
   };
   pScoreHistory?: PScoreHistoryPoint[];
   serviceEvaluations: ServiceEvaluation[];
@@ -716,7 +773,7 @@ export const PerformanceDimensionPage: React.FC = () => {
     [selectedPresetId]
   );
 
-  const fetchCompositePScore = useCallback(async () => {
+  const fetchCompositePScore = useCallback(async (forceRefresh = false) => {
     setIsRefreshing(true);
     try {
       const collected = TelemetryService.getCollectedServices();
@@ -730,6 +787,9 @@ export const PerformanceDimensionPage: React.FC = () => {
       }
       if (useCustomPairwise) {
         qs += `&a12=${pairwiseJudgments.a12}&a13=${pairwiseJudgments.a13}&a23=${pairwiseJudgments.a23}`;
+      }
+      if (forceRefresh) {
+        qs += '&force=true';
       }
       const urls = [`/api/anomaly/pscore/evaluate${qs}`];
       let payload: PythonPScoreResponse | null = null;
@@ -764,8 +824,8 @@ export const PerformanceDimensionPage: React.FC = () => {
   }, [activePreset, useCustomPairwise, pairwiseJudgments]);
 
   useEffect(() => {
-    fetchCompositePScore();
-    const interval = setInterval(fetchCompositePScore, 60_000);
+    fetchCompositePScore(false);
+    const interval = setInterval(() => fetchCompositePScore(false), 60_000);
     return () => clearInterval(interval);
   }, [fetchCompositePScore]);
 
@@ -955,6 +1015,24 @@ export const PerformanceDimensionPage: React.FC = () => {
             <Cpu className="h-3 w-3" /> RESOURCE EFF
           </span>
         );
+      case 'SCALING_RESPONSIVENESS':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/12 border border-sky-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-sky-300">
+            <Zap className="h-3 w-3" /> SCALING RESP
+          </span>
+        );
+      case 'RESOURCE_ELASTICITY':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/12 border border-cyan-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-cyan-300">
+            <Maximize2 className="h-3 w-3" /> ELASTICITY
+          </span>
+        );
+      case 'SCALING_STABILITY':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/12 border border-indigo-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-indigo-300">
+            <ShieldCheck className="h-3 w-3" /> SCALING STAB
+          </span>
+        );
     }
   };
 
@@ -978,7 +1056,7 @@ export const PerformanceDimensionPage: React.FC = () => {
             trimmed
           );
           setSelectedServiceFilter(trimmed);
-          fetchCompositePScore();
+          fetchCompositePScore(true);
         }}
       />
 
@@ -989,12 +1067,12 @@ export const PerformanceDimensionPage: React.FC = () => {
         {/* Top Eyebrow & Pill Action Bar */}
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="perf-eyebrow">Performance &amp; Scalability · P-Score Engine</span>
+            <span className="perf-eyebrow">Performance &amp; Scalability · P-Score &amp; S-Score Engine</span>
             <EditorialNodesDoodle />
             {!errorMsg && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Live Telemetry
+                Live Telemetry · 15s Scrape / 1m Score
               </span>
             )}
           </div>
@@ -1002,7 +1080,7 @@ export const PerformanceDimensionPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={fetchCompositePScore}
+              onClick={() => fetchCompositePScore(true)}
               disabled={isRefreshing}
               className="perf-pill-secondary px-4 py-2 text-xs"
             >
@@ -1141,24 +1219,45 @@ export const PerformanceDimensionPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Right Elevated Composite P-Score Card */}
+          {/* Right Elevated Composite P-Score & S-Score Card */}
           <div className="lg:col-span-5">
             <div className="perf-card p-6 sm:p-7 space-y-6">
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <span className="perf-eyebrow">Composite Index</span>
-                  <div className="flex items-baseline gap-1.5 mt-2">
-                    <span className="text-5xl font-bold font-mono tracking-tight text-[#FB923C]">
-                      {isLoading || !activeData ? '--' : activeData.overallPScore.toFixed(1)}
-                    </span>
-                    <span className="text-sm font-mono text-zinc-500">/100</span>
-                  </div>
-                  {activeData?.maturityScore != null && (
-                    <div className="mt-1.5 font-mono text-[11px] text-zinc-400">
-                      1h Maturity Mean:{' '}
-                      <strong className="text-zinc-200">{activeData.maturityScore.toFixed(1)}</strong>
+                  <span className="perf-eyebrow">Operational Performance (35% OP)</span>
+                  <div className="flex flex-wrap items-baseline gap-4 mt-2">
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-[11px] font-mono uppercase text-zinc-400">P</span>
+                      <span className="text-4xl font-bold font-mono tracking-tight text-[#FB923C]">
+                        {isLoading || !activeData ? '--' : activeData.overallPScore.toFixed(1)}
+                      </span>
+                      <span className="text-xs font-mono text-zinc-500">/100</span>
                     </div>
-                  )}
+                    <div className="h-6 w-px bg-white/[0.1]" />
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-[11px] font-mono uppercase text-zinc-400">S</span>
+                      <span className="text-4xl font-bold font-mono tracking-tight text-sky-400">
+                        {isLoading || !activeData || activeData.overallSScore == null
+                          ? '--'
+                          : activeData.overallSScore.toFixed(1)}
+                      </span>
+                      <span className="text-xs font-mono text-zinc-500">/100</span>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-zinc-400">
+                    {activeData?.overallOpScore != null && (
+                      <span>
+                        Combined OP:{' '}
+                        <strong className="text-emerald-400">{activeData.overallOpScore.toFixed(1)}/100</strong>
+                      </span>
+                    )}
+                    {activeData?.maturityScore != null && (
+                      <span>
+                        1h Mean:{' '}
+                        <strong className="text-zinc-200">{activeData.maturityScore.toFixed(1)}</strong>
+                      </span>
+                    )}
+                  </div>
                   {simulationSummary.isSimulating && (
                     <span className="mt-2 inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3 py-0.5 font-mono text-xs font-semibold text-emerald-300">
                       → {simulationSummary.projectedOverallScore.toFixed(1)} (+{simulationSummary.totalClusterGain.toFixed(1)})
@@ -1168,7 +1267,7 @@ export const PerformanceDimensionPage: React.FC = () => {
                 <div className="flex flex-col items-end gap-2">
                   <EditorialSparkle className="h-5 w-5" />
                   <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-3 py-1 font-mono text-[10px] text-zinc-400">
-                    5-Pillar · 15% OP
+                    P 15% · S 20%
                   </span>
                 </div>
               </div>
@@ -1209,7 +1308,7 @@ export const PerformanceDimensionPage: React.FC = () => {
         <PerformanceScenarioInjector
           activeScenario={activeScenario}
           onSelectScenario={setActiveScenario}
-          onRefreshLive={fetchCompositePScore}
+          onRefreshLive={() => fetchCompositePScore(true)}
         />
       )}
 
@@ -1224,7 +1323,7 @@ export const PerformanceDimensionPage: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={fetchCompositePScore}
+            onClick={() => fetchCompositePScore(true)}
             className="rounded-full border border-rose-500/40 bg-rose-500/15 px-4 py-1.5 text-rose-200 hover:bg-rose-500/25 font-mono text-xs transition-colors"
           >
             Retry
@@ -1427,6 +1526,142 @@ export const PerformanceDimensionPage: React.FC = () => {
         </div>
       </section>
 
+      {/* Open Canvas Band: 3 Scalability Sub-Engine Health Cards (20% OP Rubric · S-Score) */}
+      <section className="space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1.5">
+            <span className="perf-eyebrow text-sky-400">3 Scalability Sub-Components (20% OP Rubric · S-Score)</span>
+            <h2 className="text-2xl sm:text-3xl font-medium tracking-[-0.02em] text-zinc-100">
+              Three pillars of{' '}
+              <EditorialHighlight accent="blue" underline="wave">
+                scalability
+              </EditorialHighlight>
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="text-sm text-zinc-400 max-w-md leading-relaxed">
+              Scaling Responsiveness (7%), Resource Elasticity (6%), and Scaling Stability (7%) combine into the live S-Score ({activeData?.overallSScore != null ? `${activeData.overallSScore.toFixed(1)}/100` : '--'}).
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {/* S1: Scaling Responsiveness */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-sky-500/25 bg-sky-500/10 text-sky-400">
+                <Zap className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.scalabilityWeights?.scalingResponsiveness ?? 0.35) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Scaling Responsiveness</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">HPA reaction speed, pod spin-up lag (15s–90s) &amp; stall detection (7% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-sky-400">
+                  {activeData?.clusterScalabilitySubScores?.scalingResponsivenessHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterScalabilitySubScores?.avgResponsivenessPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-sky-400 transition-all duration-500"
+                  style={{ width: `${activeData?.clusterScalabilitySubScores?.scalingResponsivenessHealthScore ?? 100}%` }}
+                />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </div>
+          </div>
+
+          {/* S2: Resource Elasticity */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-cyan-500/25 bg-cyan-500/10 text-cyan-400">
+                <Maximize2 className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.scalabilityWeights?.resourceElasticity ?? 0.30) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Resource Elasticity</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Replica proportionality vs traffic growth &amp; headroom efficiency (6% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-cyan-400">
+                  {activeData?.clusterScalabilitySubScores?.resourceElasticityHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterScalabilitySubScores?.avgElasticityPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-cyan-400 transition-all duration-500"
+                  style={{ width: `${activeData?.clusterScalabilitySubScores?.resourceElasticityHealthScore ?? 100}%` }}
+                />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </div>
+          </div>
+
+          {/* S3: Scaling Stability */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-indigo-500/25 bg-indigo-500/10 text-indigo-400">
+                <ShieldCheck className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.scalabilityWeights?.scalingStability ?? 0.35) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Scaling Stability</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Pod thrashing/flapping oscillations &amp; HPA trigger churn resistance (7% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-indigo-400">
+                  {activeData?.clusterScalabilitySubScores?.scalingStabilityHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterScalabilitySubScores?.avgStabilityPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-indigo-400 transition-all duration-500"
+                  style={{ width: `${activeData?.clusterScalabilitySubScores?.scalingStabilityHealthScore ?? 100}%` }}
+                />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Workspace Band: Microservices, Optimizations & Advanced */}
       <section className="space-y-7">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
@@ -1547,10 +1782,27 @@ export const PerformanceDimensionPage: React.FC = () => {
                       </div>
 
                       <div className="text-right">
-                        <div className="font-mono text-2xl font-bold text-[#FB923C]">
-                          {svc.pScore.toFixed(1)}
-                          <span className="text-xs font-normal text-zinc-500">/100</span>
+                        <div className="flex items-baseline justify-end gap-3 font-mono">
+                          <div>
+                            <span className="text-[10px] text-zinc-500 mr-1">P</span>
+                            <span className="text-2xl font-bold text-[#FB923C]">
+                              {svc.pScore.toFixed(1)}
+                            </span>
+                          </div>
+                          {svc.sScore != null && (
+                            <div>
+                              <span className="text-[10px] text-zinc-500 mr-1">S</span>
+                              <span className="text-2xl font-bold text-sky-400">
+                                {svc.sScore.toFixed(1)}
+                              </span>
+                            </div>
+                          )}
                         </div>
+                        {svc.opScore != null && (
+                          <div className="font-mono text-[10px] text-emerald-400 mt-0.5">
+                            OP {svc.opScore.toFixed(1)}/100
+                          </div>
+                        )}
                         {simDelta > 0 && (
                           <span className="font-mono text-xs font-semibold text-emerald-400">
                             → {projectedSvcScore.toFixed(1)}
@@ -1590,6 +1842,9 @@ export const PerformanceDimensionPage: React.FC = () => {
                         <span>Apdex <strong className="text-emerald-400">{svc.apdexAndTail?.apdexScore?.toFixed(2) ?? '0.99'}</strong></span>
                         <span>CPU {svc.rawMetrics.cpuUsageMillicores}m</span>
                         <span>RAM {svc.rawMetrics.memoryUsageMB}MB</span>
+                        {svc.rawMetrics.podReplicaCount != null && (
+                          <span>Replicas <strong className="text-sky-300">{svc.rawMetrics.podReplicaCount}</strong></span>
+                        )}
                       </div>
                       {driver && (
                         <span className="text-[11px] text-zinc-500 truncate max-w-[220px]" title={driver}>
@@ -1972,12 +2227,13 @@ export const PerformanceDimensionPage: React.FC = () => {
                       const derivedTierLevel =
                         pt.tierLevel ??
                         (pt.overallPScore >= 85 ? 4 : pt.overallPScore >= 70 ? 3 : pt.overallPScore >= 50 ? 2 : 1);
+                      const sScoreSuffix = pt.overallSScore != null ? ` | S-Score: ${pt.overallSScore.toFixed(1)}` : '';
                       const timeSuffix = pt.timeSlot ? ` @ ${pt.timeSlot}` : '';
                       return (
                         <div
                           key={`${pt.timestampMs ?? pt.timestamp ?? idx}-${idx}`}
                           className="flex-1 flex flex-col items-center"
-                          title={`P-Score: ${pt.overallPScore.toFixed(1)} (Tier L${derivedTierLevel})${timeSuffix}`}
+                          title={`P-Score: ${pt.overallPScore.toFixed(1)}${sScoreSuffix} (Tier L${derivedTierLevel})${timeSuffix}`}
                         >
                           <div
                             className={`w-full rounded-t-md ${barColor}`}

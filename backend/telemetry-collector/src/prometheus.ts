@@ -9,6 +9,7 @@ interface LatencySample {
 interface RequestCounterSnapshot {
   timestamp: number;
   totalRequests: number;
+  failedRequests: number;
 }
 
 export class PrometheusCollector {
@@ -167,9 +168,12 @@ export class PrometheusCollector {
 
   /**
    * Attempts to scrape the service's live /metrics endpoint to compute real request rate (RPS)
-   * from request counter deltas over time. Returns null if /metrics is unavailable.
+   * and request-based failed/total request deltas over time. Returns null if /metrics is unavailable.
    */
-  private async scrapeLiveServiceRps(serviceId: string, port: number): Promise<number | null> {
+  private async scrapeLiveServiceRequests(
+    serviceId: string,
+    port: number
+  ): Promise<{ rps: number | null; failedRequests: number; totalRequests: number } | null> {
     const urls = [
       `http://host.docker.internal:${port}/metrics`,
       `http://localhost:${port}/metrics`
@@ -185,6 +189,7 @@ export class PrometheusCollector {
 
         const text = await res.text();
         let totalRequests = 0;
+        let failedRequests = 0;
         let matchedCounter = false;
 
         for (const line of text.split('\n')) {
@@ -199,6 +204,9 @@ export class PrometheusCollector {
             const val = parseFloat(parts[parts.length - 1]);
             if (Number.isFinite(val) && val >= 0) {
               totalRequests += val;
+              if (/(?:status|status_code|code)="5\d{2}"/.test(trimmed)) {
+                failedRequests += val;
+              }
               matchedCounter = true;
             }
           }
@@ -207,14 +215,25 @@ export class PrometheusCollector {
         if (matchedCounter) {
           const now = Date.now();
           const prev = this.requestCounterCache.get(serviceId);
-          this.requestCounterCache.set(serviceId, { timestamp: now, totalRequests });
+          this.requestCounterCache.set(serviceId, { timestamp: now, totalRequests, failedRequests });
 
           if (prev && now > prev.timestamp && totalRequests >= prev.totalRequests) {
             const deltaSec = (now - prev.timestamp) / 1000;
+            const deltaTotal = Math.max(0, totalRequests - prev.totalRequests);
+            const deltaFailed = Math.max(0, failedRequests - prev.failedRequests);
             if (deltaSec > 0) {
-              return parseFloat(((totalRequests - prev.totalRequests) / deltaSec).toFixed(2));
+              return {
+                rps: parseFloat((deltaTotal / deltaSec).toFixed(2)),
+                failedRequests: deltaFailed,
+                totalRequests: deltaTotal,
+              };
             }
           }
+          return {
+            rps: null,
+            failedRequests,
+            totalRequests,
+          };
         }
       } catch {
         // continue
@@ -226,7 +245,8 @@ export class PrometheusCollector {
 
   /**
    * Fetches real live microservice metrics directly from Prometheus REST API.
-   * Queries CPU, Memory, Disk I/O, Avg Latency, P95 Latency, P99 Latency, and RPS individually.
+   * Queries CPU, Memory, Disk I/O, Avg/P95/P99 Latency, RPS, request-based failed/total requests,
+   * per-service container resource limits, and separate infra diagnostics (OOM / packet drops).
    * If Prometheus metrics are unavailable, falls back to Docker Engine stats and sliding-window HTTP probes.
    */
   public async fetchServiceMetrics(serviceId: string): Promise<PrometheusMetrics> {
@@ -238,6 +258,14 @@ export class PrometheusCollector {
       p95LatencyMs,
       p99LatencyMs,
       rpsVal,
+      failedRequestsVal,
+      totalRequestsVal,
+      cpuLimitMillicoresVal,
+      memoryLimitMBVal,
+      oomEventsVal,
+      packetDropsVal,
+      netRecvErrorsVal,
+      memFailuresVal,
     ] = await Promise.all([
       this.queryFirstAvailableMetric([
         `sum(rate(container_cpu_usage_seconds_total{container=~".*${serviceId}.*"}[5m])) * 1000`,
@@ -280,7 +308,52 @@ export class PrometheusCollector {
         `sum(rate(http_requests_total{job=~".*${serviceId}.*"}[5m]))`,
         `sum(rate(http_request_duration_seconds_count{job=~".*${serviceId}.*"}[5m]))`,
       ]),
+      // Request-based failed requests (5xx HTTP responses over 5m window)
+      this.queryFirstAvailableMetric([
+        `sum(increase(http_requests_total{service=~".*${serviceId}.*",status=~"5.."}[5m]))`,
+        `sum(increase(http_requests_total{job=~".*${serviceId}.*",status=~"5.."}[5m]))`,
+        `sum(increase(http_requests_total{service=~".*${serviceId}.*",status_code=~"5.."}[5m]))`,
+        `sum(increase(http_requests_total{job=~".*${serviceId}.*",status_code=~"5.."}[5m]))`,
+        `sum(increase(http_requests_total{job=~".*${serviceId}.*",code=~"5.."}[5m]))`,
+        `sum(increase(http_request_duration_seconds_count{job=~".*${serviceId}.*",status=~"5.."}[5m]))`,
+        `sum(increase(http_request_duration_seconds_count{job=~".*${serviceId}.*",status_code=~"5.."}[5m]))`,
+      ]),
+      // Request-based total requests (over 5m window)
+      this.queryFirstAvailableMetric([
+        `sum(increase(http_requests_total{service=~".*${serviceId}.*"}[5m]))`,
+        `sum(increase(http_request_duration_seconds_count{service=~".*${serviceId}.*"}[5m]))`,
+        `sum(increase(http_requests_total{job=~".*${serviceId}.*"}[5m]))`,
+        `sum(increase(http_request_duration_seconds_count{job=~".*${serviceId}.*"}[5m]))`,
+      ]),
+      // Per-container CPU limit (millicores) from cAdvisor/K8s Prometheus
+      this.queryFirstAvailableMetric([
+        `sum(container_spec_cpu_quota{container=~".*${serviceId}.*"} / container_spec_cpu_period{container=~".*${serviceId}.*"}) * 1000`,
+      ]),
+      // Per-container memory limit (MB) from cAdvisor/K8s Prometheus
+      this.queryFirstAvailableMetric([
+        `sum(container_spec_memory_limit_bytes{container=~".*${serviceId}.*"}) / (1024 * 1024)`,
+      ]),
+      // Separate diagnostic signals (NEVER mixed into HTTP request error rate)
+      this.queryFirstAvailableMetric([
+        `sum(increase(container_oom_events_total{container=~".*${serviceId}.*"}[5m]))`,
+      ]),
+      this.queryFirstAvailableMetric([
+        `sum(increase(container_network_receive_packets_dropped_total{container=~".*${serviceId}.*"}[5m]))`,
+      ]),
+      this.queryFirstAvailableMetric([
+        `sum(increase(container_network_receive_errors_total{container=~".*${serviceId}.*"}[5m]))`,
+      ]),
+      this.queryFirstAvailableMetric([
+        `sum(increase(container_memory_failures_total{container=~".*${serviceId}.*"}[5m]))`,
+      ]),
     ]);
+
+    const diagnostics = {
+      oomEvents: parseFloat((oomEventsVal ?? 0.0).toFixed(4)),
+      networkPacketDrops: parseFloat((packetDropsVal ?? 0.0).toFixed(4)),
+      networkReceiveErrors: parseFloat((netRecvErrorsVal ?? 0.0).toFixed(4)),
+      memoryFailures: parseFloat((memFailuresVal ?? 0.0).toFixed(4)),
+    };
 
     const hasPrometheusData = [
       cpuMillicores,
@@ -298,10 +371,14 @@ export class PrometheusCollector {
       if (target) {
         const pingResult = await this.pingServicePort(target.port);
         if (pingResult.isAlive) {
-          const [windowStats, scrapedRps] = await Promise.all([
+          const [windowStats, scrapedReqs] = await Promise.all([
             this.collectSlidingWindowLatencyStats(serviceId, target.port, pingResult.latencyMs),
-            this.scrapeLiveServiceRps(serviceId, target.port),
+            this.scrapeLiveServiceRequests(serviceId, target.port),
           ]);
+
+          const failedReq = scrapedReqs?.failedRequests ?? 0;
+          const totalReq = scrapedReqs?.totalRequests ?? 0;
+          const reqErrRate = totalReq > 0 ? Math.min(1, Math.max(0, failedReq / totalReq)) : 0;
 
           return {
             cpuUsageMillicores: target.stats.cpuUsageMillicores,
@@ -310,13 +387,29 @@ export class PrometheusCollector {
             avgResponseTimeMs: windowStats.avgResponseTimeMs,
             p95LatencyMs: windowStats.p95LatencyMs,
             p99LatencyMs: windowStats.p99LatencyMs,
-            rps: scrapedRps !== null ? scrapedRps : windowStats.windowRps,
+            rps: scrapedReqs?.rps !== null && scrapedReqs?.rps !== undefined ? scrapedReqs.rps : windowStats.windowRps,
+            failedRequests: parseFloat(failedReq.toFixed(4)),
+            totalRequests: parseFloat(totalReq.toFixed(4)),
+            requestErrorRate: parseFloat(reqErrRate.toFixed(4)),
+            ...(target.stats.cpuLimitMillicores ? { cpuLimitMillicores: target.stats.cpuLimitMillicores } : {}),
+            ...(target.stats.memoryLimitMB ? { memoryLimitMB: target.stats.memoryLimitMB } : {}),
+            diagnostics,
           };
         }
       }
     }
 
     if (hasPrometheusData) {
+      const failedReq = Math.max(0, failedRequestsVal ?? 0);
+      const totalReq = Math.max(0, totalRequestsVal ?? 0);
+      const reqErrRate = totalReq > 0 ? Math.min(1, failedReq / totalReq) : 0;
+      const validCpuLimit = cpuLimitMillicoresVal && cpuLimitMillicoresVal > 0 ? parseFloat(cpuLimitMillicoresVal.toFixed(2)) : undefined;
+      // Ignore unbounded host-level cgroup limits (> 64 GiB) when no explicit container limit is configured
+      const validMemLimit =
+        memoryLimitMBVal && memoryLimitMBVal > 0 && memoryLimitMBVal <= 65536
+          ? parseFloat(memoryLimitMBVal.toFixed(2))
+          : undefined;
+
       return {
         cpuUsageMillicores: parseFloat((cpuMillicores ?? 0.0).toFixed(2)),
         memoryUsageMB: parseFloat((memoryMB ?? 0.0).toFixed(2)),
@@ -325,6 +418,12 @@ export class PrometheusCollector {
         p95LatencyMs: parseFloat((p95LatencyMs ?? 0.0).toFixed(2)),
         p99LatencyMs: parseFloat((p99LatencyMs ?? 0.0).toFixed(2)),
         rps: parseFloat((rpsVal ?? 0.0).toFixed(2)),
+        failedRequests: parseFloat(failedReq.toFixed(4)),
+        totalRequests: parseFloat(totalReq.toFixed(4)),
+        requestErrorRate: parseFloat(reqErrRate.toFixed(4)),
+        ...(validCpuLimit ? { cpuLimitMillicores: validCpuLimit } : {}),
+        ...(validMemLimit ? { memoryLimitMB: validMemLimit } : {}),
+        diagnostics,
       };
     }
 
@@ -336,6 +435,10 @@ export class PrometheusCollector {
       p95LatencyMs: 0.0,
       p99LatencyMs: 0.0,
       rps: 0.0,
+      failedRequests: 0.0,
+      totalRequests: 0.0,
+      requestErrorRate: 0.0,
+      diagnostics,
     };
   }
 }

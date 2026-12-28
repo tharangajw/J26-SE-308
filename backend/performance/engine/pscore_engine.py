@@ -8,6 +8,10 @@ import concurrent.futures
 from typing import Dict, List, Any, Optional
 import numpy as np
 from isolation_forest import AnomalyDetectionService
+from feature_normalizer import (
+    FeatureNormalizer,
+    get_default_normalizer,
+)
 
 
 SAATY_SCALE_VALUES = np.array(
@@ -37,6 +41,8 @@ MATURITY_TIER_WINDOW_MS = 60 * 60 * 1000
 MATURITY_TIER_MAX_POINTS = 60
 ANOMALY_WINDOW_MS = 5 * 60 * 1000
 SCALING_WINDOW_MS = 15 * 60 * 1000
+CRITICAL_GATE_THRESHOLD = 0.80
+CRITICAL_GATE_CAP = 50.0
 logger = logging.getLogger(__name__)
 
 
@@ -77,9 +83,11 @@ class PScoreAndRecommendationEngine:
         collector_url: str = "http://telemetry-collector:8787",
         history_path: Optional[str] = None,
         sync_to_collector: Optional[bool] = None,
+        normalizer: Optional[FeatureNormalizer] = None,
     ):
         self.detector = detector
         self.collector_url = collector_url
+        self.normalizer = normalizer or get_default_normalizer()
         total_rubric = sum(PERF_RUBRIC_WEIGHTS.values())
         self.default_weights = {
             k: round(v / total_rubric, 4) for k, v in PERF_RUBRIC_WEIGHTS.items()
@@ -173,7 +181,7 @@ class PScoreAndRecommendationEngine:
         elasticity_health: Optional[float] = None,
         stability_health: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        if overall_pscore <= 0:
+        if overall_pscore <= 0 and (overall_sscore is None or overall_sscore <= 0):
             return self.pscore_history
 
         now = time.time()
@@ -474,6 +482,7 @@ class PScoreAndRecommendationEngine:
         observed_rps: float,
         baseline_rps: float,
         error_rate: float = 0.0,
+        healthy_low_demand: bool = False,
     ) -> Dict[str, Any]:
         safe_rps = max(0.0, float(observed_rps))
         safe_err = min(1.0, max(0.0, float(error_rate)))
@@ -483,7 +492,9 @@ class PScoreAndRecommendationEngine:
         if safe_rps <= 0.0 and effective_baseline <= 0.0:
             penalty = min(1.0, safe_err) if safe_err > 0.0 else 0.0
             retention_ratio = 1.0 - penalty
-        elif effective_baseline <= 0.0:
+        elif effective_baseline <= 0.0 or healthy_low_demand:
+            # When incoming demand is simply lower during a healthy/quiet period
+            # (no saturation, drift, anomaly, or error surge), do not penalize as a capacity drop.
             penalty = safe_err
             retention_ratio = 1.0 - penalty
         else:
@@ -508,6 +519,7 @@ class PScoreAndRecommendationEngine:
             "baselineRps": round(effective_baseline, 2),
             "errorRate": round(safe_err, 4),
             "capacityRetentionPct": round(retention_ratio * 100.0, 1),
+            "healthyLowDemandAdjusted": bool(healthy_low_demand),
         }
 
     # Sub-Component 4: Resource Efficiency (2% of OP / 13.3% of P-Score)
@@ -879,6 +891,8 @@ class PScoreAndRecommendationEngine:
         cpu_limit_millicores: float = 1000.0,
         memory_limit_mb: float = 512.0,
         custom_weights: Optional[Dict[str, float]] = None,
+        gate_threshold: float = CRITICAL_GATE_THRESHOLD,
+        gate_cap: float = CRITICAL_GATE_CAP,
     ) -> Dict[str, Any]:
         total_rubric = sum(SCALABILITY_RUBRIC_WEIGHTS.values())
         w_resp = float(
@@ -944,11 +958,17 @@ class PScoreAndRecommendationEngine:
         stab_weighted = stab_penalty * norm_weights["scalingStability"]
         total_penalty = resp_weighted + elas_weighted + stab_weighted
 
-        s_score = round(max(0.0, min(100.0, 100.0 * (1.0 - total_penalty))), 1)
+        raw_s_score = max(0.0, min(100.0, 100.0 * (1.0 - total_penalty)))
+        gate_applied = max(resp_penalty, elas_penalty, stab_penalty) >= float(gate_threshold)
+        gated_s_score = min(raw_s_score, float(gate_cap)) if gate_applied else raw_s_score
+        s_score = round(gated_s_score, 1)
         tier_info = PScoreAndRecommendationEngine.map_score_to_tier(s_score)
 
         return {
             "sScore": s_score,
+            "gateApplied": gate_applied,
+            "gateThreshold": float(gate_threshold),
+            "gateCap": float(gate_cap),
             "maturityTier": tier_info,
             "weights": norm_weights,
             "rubricPercentOfOverall": {
@@ -1557,6 +1577,7 @@ class PScoreAndRecommendationEngine:
             prom = snap.get("prometheus") or {}
             loki = snap.get("loki") or {}
             k8s = snap.get("k8s") or {}
+            jaeger_traces = snap.get("jaeger") or []
 
             drift_info = drift_map.get(svc_id) or {}
             fanout_info = fanout_map.get(svc_id) or {}
@@ -1565,11 +1586,147 @@ class PScoreAndRecommendationEngine:
             k8s_source_ok = bool((snap.get("sources") or {}).get("kubernetes"))
 
             override = (latest_overrides or {}).get(svc_id)
-            if (
+            has_feature_override = bool(
                 override
                 and isinstance(override.get("feature_vector"), list)
                 and len(override["feature_vector"]) == 4
-            ):
+            )
+            override_k8s = (override or {}).get("scalability") if isinstance(override, dict) else None
+            has_scalability_override = isinstance(override_k8s, dict) and bool(override_k8s)
+
+            has_prom_signal = any(
+                float(prom.get(k) or 0.0) > 0.0
+                for k in (
+                    "cpuUsageMillicores",
+                    "memoryUsageMB",
+                    "diskIoBytesPerSec",
+                    "avgResponseTimeMs",
+                    "p95LatencyMs",
+                    "p99LatencyMs",
+                    "rps",
+                )
+            )
+            has_loki_signal = int(loki.get("totalCount") or 0) > 0 or int(loki.get("errorCount") or 0) > 0
+            has_jaeger_signal = isinstance(jaeger_traces, list) and len(jaeger_traces) > 0
+            has_k8s_signal = (
+                int(k8s.get("podReplicaCount") or 0) > 0
+                or float(k8s.get("uptimeSeconds") or 0.0) > 0.0
+            )
+            has_telemetry = bool(
+                drift_info.get("hasTelemetry")
+                or fanout_info.get("hasTelemetry")
+                or has_prom_signal
+                or has_loki_signal
+                or has_jaeger_signal
+                or has_k8s_signal
+                or has_feature_override
+                or has_scalability_override
+            )
+
+            if not has_telemetry:
+                empty_tier = self.map_score_to_tier(0.0)
+                empty_op = self.compute_operational_performance_rollup(0.0, 0.0)
+                empty_apdex = self.compute_apdex_and_tail(0.0, 0.0, 0.0, 0)
+                empty_scalability = self.compute_scalability_score(
+                    pod_spin_up_lag_sec=0.0,
+                    observed_rps=0.0,
+                    baseline_rps=0.0,
+                    pod_replica_count=0,
+                    baseline_replicas=1,
+                    hpa_trigger_events=0,
+                    replica_history=[],
+                    cpu_millicores=0.0,
+                    memory_mb=0.0,
+                    custom_weights=norm_scale_weights,
+                )
+                empty_scalability["sScore"] = 0.0
+                empty_scalability["gateApplied"] = False
+                empty_scalability["maturityTier"] = empty_tier
+                service_evaluations.append(
+                    {
+                        "serviceId": svc_id,
+                        "hasTelemetry": False,
+                        "pScore": 0.0,
+                        "sScore": 0.0,
+                        "opScore": 0.0,
+                        "gateApplied": False,
+                        "scalabilityGateApplied": False,
+                        "maturityTier": empty_tier,
+                        "scalabilityTier": empty_tier,
+                        "opRubricRollup": empty_op,
+                        "apdexAndTail": empty_apdex,
+                        "scalability": empty_scalability,
+                        "signals": {
+                            "driftScore": 0.0,
+                            "driftLevel": drift_info.get("driftLevel", "NO_DATA"),
+                            "liveP95LatencyMs": 0.0,
+                            "historicalBaselineMs": 0.0,
+                            "fanOutScore": 0.0,
+                            "fanOutLevel": fanout_info.get("fanOutLevel", "NO_DATA"),
+                            "directFanOutCount": 0,
+                            "maxDependencyDepth": 0,
+                            "executionPattern": "SINGLE",
+                            "sequentialRatio": 0.0,
+                            "isApiGateway": False,
+                            "attenuationFactor": 1.0,
+                            "throughputScore": 0.0,
+                            "throughputLevel": "NO_DATA",
+                            "observedRps": 0.0,
+                            "successfulRps": 0.0,
+                            "baselineRps": 0.0,
+                            "capacityRetentionPct": 0.0,
+                            "resourceScore": 0.0,
+                            "resourceLevel": "NO_DATA",
+                            "cpuUtilizationPct": 0.0,
+                            "memoryUtilizationPct": 0.0,
+                            "cpuPerRequestMillicores": 0.0,
+                            "memoryPerRequestMB": 0.0,
+                            "anomalyScore": 0.0,
+                            "isAnomaly": False,
+                            "prefiltered": False,
+                            "featureAttributions": None,
+                            "scalingResponsivenessScore": 0.0,
+                            "scalingResponsivenessLevel": "NO_DATA",
+                            "resourceElasticityScore": 0.0,
+                            "resourceElasticityLevel": "NO_DATA",
+                            "scalingStabilityScore": 0.0,
+                            "scalingStabilityLevel": "NO_DATA",
+                        },
+                        "penalties": {
+                            "driftPenaltyPts": 0.0,
+                            "fanOutPenaltyPts": 0.0,
+                            "throughputPenaltyPts": 0.0,
+                            "resourcePenaltyPts": 0.0,
+                            "anomalyPenaltyPts": 0.0,
+                            "totalPenaltyPts": 0.0,
+                        },
+                        "rawMetrics": {
+                            "cpuUsageMillicores": 0.0,
+                            "memoryUsageMB": 0.0,
+                            "avgResponseTimeMs": 0.0,
+                            "p95LatencyMs": 0.0,
+                            "p99LatencyMs": 0.0,
+                            "rps": 0.0,
+                            "uptimeSeconds": 0.0,
+                            "podReplicaCount": 0,
+                            "hpaTriggerEvents": 0,
+                            "podSpinUpLagSec": 0.0,
+                        },
+                    }
+                )
+                continue
+
+            # Centralized per-service relative normalization (Single Source of Truth):
+            # CPU_usage/CPU_limit, RAM_usage/RAM_limit, P95_latency/Latency_SLO, FailedRequests/TotalRequests
+            norm_res = self.normalizer.normalize_snapshot(
+                service_id=svc_id,
+                snapshot=snap,
+                decimals=4,
+            )
+            svc_profile = norm_res.profile
+            svc_diagnostics = norm_res.diagnostics
+
+            if has_feature_override:
                 vec = override["feature_vector"]
                 ov_uptime = override.get("pod_uptime_sec")
                 if ov_uptime is not None:
@@ -1581,34 +1738,11 @@ class PScoreAndRecommendationEngine:
                 rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
                 anom_res = self.detector.predict(rolling_vec, uptime_sec)
             else:
-                cpu_norm = min(
-                    1.0, max(0.0, float(prom.get("cpuUsageMillicores") or 0.0) / 1000.0)
-                )
-                mem_norm = min(
-                    1.0, max(0.0, float(prom.get("memoryUsageMB") or 0.0) / 512.0)
-                )
-                lat_norm = min(
-                    1.0, max(0.0, float(prom.get("p95LatencyMs") or 0.0) / 200.0)
-                )
-                loki_err = float(loki.get("errorCount") or 0.0)
-                loki_tot = float(loki.get("totalCount") or 0.0)
-                err_norm = min(
-                    1.0,
-                    max(
-                        0.0,
-                        (loki_err / loki_tot) if loki_tot > 0 else (loki_err / 10.0),
-                    ),
-                )
                 if raw_k8s_uptime is not None and (k8s_source_ok or float(raw_k8s_uptime) > 0):
                     uptime_sec = float(raw_k8s_uptime)
                 else:
                     uptime_sec = 120.0
-                vec = [
-                    round(cpu_norm, 3),
-                    round(mem_norm, 3),
-                    round(lat_norm, 3),
-                    round(err_norm, 3),
-                ]
+                vec = norm_res.feature_vector
                 rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
                 anom_res = self.detector.predict(rolling_vec, uptime_sec)
 
@@ -1626,44 +1760,82 @@ class PScoreAndRecommendationEngine:
                 min(1.0, max(0.0, float(anom_res.get("anomaly_score") or 0.0))), 3
             )
 
+            # Resource readings scaled against per-service CPU & Memory limits
+            cpu_m_val = float(prom.get("cpuUsageMillicores") or 0.0)
+            mem_mb_val = float(prom.get("memoryUsageMB") or 0.0)
+            if has_feature_override:
+                cpu_m_val = max(
+                    cpu_m_val,
+                    float(override["feature_vector"][0]) * svc_profile.cpu_limit_millicores,
+                )
+                mem_mb_val = max(
+                    mem_mb_val,
+                    float(override["feature_vector"][1]) * svc_profile.memory_limit_mb,
+                )
+            peak_util = max(
+                min(1.0, max(0.0, cpu_m_val) / max(1.0, svc_profile.cpu_limit_millicores)),
+                min(1.0, max(0.0, mem_mb_val) / max(1.0, svc_profile.memory_limit_mb)),
+            )
+
             # Sub-Component 3: Throughput Efficiency (3% / 15% -> 20% of P-Score)
+            # Uses request-based ErrorRate = FailedRequests / TotalRequests (strictly separated from OOM/packet drops)
             obs_rps = float(prom.get("rps") or 0.0)
             if override and isinstance(override.get("prediction"), dict):
                 obs_rps = max(obs_rps, float(override["prediction"].get("live_rps") or 0.0))
-            loki_err_cnt = float(loki.get("errorCount") or 0.0)
-            loki_tot_cnt = float(loki.get("totalCount") or 0.0)
-            live_err_rate = min(
-                1.0,
-                max(
-                    0.0,
-                    (loki_err_cnt / loki_tot_cnt)
-                    if loki_tot_cnt > 0
-                    else (loki_err_cnt / 10.0),
-                ),
-            )
-            if override and isinstance(override.get("feature_vector"), list) and len(override["feature_vector"]) == 4:
+            live_err_rate = norm_res.error_rate
+            if has_feature_override:
                 live_err_rate = max(live_err_rate, float(override["feature_vector"][3]))
 
             prev_base_rps = self.throughput_baselines.get(svc_id, 0.0)
+            is_healthy_steady = (
+                live_err_rate < 0.05
+                and peak_util <= 0.65
+                and drift_score < 0.20
+                and not bool(anom_res.get("is_anomaly"))
+            )
             if obs_rps > 0.0:
                 if prev_base_rps <= 0.0:
-                    self.throughput_baselines[svc_id] = obs_rps
-                elif live_err_rate < 0.05 and obs_rps > prev_base_rps:
-                    self.throughput_baselines[svc_id] = obs_rps
+                    # Normalize initial baseline if first observation occurs during saturation
+                    self.throughput_baselines[svc_id] = (
+                        round(obs_rps * (0.50 / peak_util), 2)
+                        if peak_util > 0.70
+                        else obs_rps
+                    )
+                elif is_healthy_steady:
+                    # Bounded EMA adapts smoothly to steady-state traffic without ratcheting to transient load-test peaks
+                    if obs_rps < prev_base_rps * 0.50 and peak_util < 0.40:
+                        self.throughput_baselines[svc_id] = round(
+                            0.5 * prev_base_rps + 0.5 * obs_rps, 2
+                        )
+                    else:
+                        capped_obs = min(obs_rps, prev_base_rps * 1.25)
+                        self.throughput_baselines[svc_id] = round(
+                            0.8 * prev_base_rps + 0.2 * capped_obs, 2
+                        )
+
             baseline_rps = self.throughput_baselines.get(svc_id, obs_rps)
+            is_healthy_low_demand = (
+                obs_rps < baseline_rps
+                and live_err_rate < 0.05
+                and peak_util < 0.50
+                and drift_score < 0.15
+                and not bool(anom_res.get("is_anomaly"))
+            )
             throughput_info = self.compute_throughput_efficiency(
-                obs_rps, baseline_rps, live_err_rate
+                obs_rps,
+                baseline_rps,
+                live_err_rate,
+                healthy_low_demand=is_healthy_low_demand,
             )
             throughput_score = float(throughput_info["throughputScore"])
 
             # Sub-Component 4: Resource Efficiency (2% / 15% -> 13.3% of P-Score)
-            cpu_m_val = float(prom.get("cpuUsageMillicores") or 0.0)
-            mem_mb_val = float(prom.get("memoryUsageMB") or 0.0)
-            if override and isinstance(override.get("feature_vector"), list) and len(override["feature_vector"]) == 4:
-                cpu_m_val = max(cpu_m_val, float(override["feature_vector"][0]) * 1000.0)
-                mem_mb_val = max(mem_mb_val, float(override["feature_vector"][1]) * 512.0)
             resource_info = self.compute_resource_efficiency(
-                cpu_m_val, mem_mb_val, obs_rps
+                cpu_m_val,
+                mem_mb_val,
+                obs_rps,
+                cpu_limit_millicores=svc_profile.cpu_limit_millicores,
+                memory_limit_mb=svc_profile.memory_limit_mb,
             )
             resource_score = float(resource_info["resourceScore"])
 
@@ -1680,14 +1852,21 @@ class PScoreAndRecommendationEngine:
                 + anomaly_penalty
             )
 
-            p_score = round(max(0.0, min(100.0, 100.0 * (1.0 - total_penalty))), 1)
+            raw_p_score = max(0.0, min(100.0, 100.0 * (1.0 - total_penalty)))
+            p_gate_applied = (
+                max(drift_score, fanout_score, throughput_score, resource_score, anomaly_score)
+                >= CRITICAL_GATE_THRESHOLD
+            )
+            p_score = round(
+                min(raw_p_score, CRITICAL_GATE_CAP) if p_gate_applied else raw_p_score,
+                1,
+            )
             tier_info = self.map_score_to_tier(p_score)
 
             # Scalability Evaluation (S-Score: 20% of overall OP Assessment Rubric)
             raw_replicas = int(k8s.get("podReplicaCount") or 0)
             raw_hpa_events = int(k8s.get("hpaTriggerEvents") or 0)
             raw_spinup_lag = float(k8s.get("podSpinUpLagSec") or 0.0)
-            override_k8s = (override or {}).get("scalability") if isinstance(override, dict) else None
             if isinstance(override_k8s, dict):
                 if override_k8s.get("podReplicaCount") is not None:
                     raw_replicas = int(override_k8s["podReplicaCount"])
@@ -1699,10 +1878,6 @@ class PScoreAndRecommendationEngine:
             effective_replicas = raw_replicas if raw_replicas > 0 else 1
             scaling_window = self._record_scaling_sample(
                 svc_id, effective_replicas, raw_hpa_events, obs_rps
-            )
-            peak_util = max(
-                min(1.0, max(0.0, cpu_m_val) / 1000.0),
-                min(1.0, max(0.0, mem_mb_val) / 512.0),
             )
             if svc_id not in self.scalability_rps_baselines:
                 if prev_base_rps > 0.0:
@@ -1740,6 +1915,8 @@ class PScoreAndRecommendationEngine:
                 replica_history=override_history or scaling_window["replicaHistory"],
                 cpu_millicores=cpu_m_val,
                 memory_mb=mem_mb_val,
+                cpu_limit_millicores=svc_profile.cpu_limit_millicores,
+                memory_limit_mb=svc_profile.memory_limit_mb,
                 custom_weights=norm_scale_weights,
             )
             s_score = float(scalability_info["sScore"])
@@ -1765,17 +1942,6 @@ class PScoreAndRecommendationEngine:
             )
             all_recommendations.extend(recs)
 
-            has_telemetry = bool(
-                drift_info.get("hasTelemetry")
-                or fanout_info.get("hasTelemetry")
-                or prom.get("cpuUsageMillicores", 0) > 0
-                or prom.get("memoryUsageMB", 0) > 0
-                or prom.get("avgResponseTimeMs", 0) > 0
-                or k8s.get("podReplicaCount", 0) > 0
-                or k8s.get("uptimeSeconds", 0) > 0
-                or svc_id in snapshots_map
-            )
-
             service_evaluations.append(
                 {
                     "serviceId": svc_id,
@@ -1783,11 +1949,15 @@ class PScoreAndRecommendationEngine:
                     "pScore": p_score,
                     "sScore": s_score,
                     "opScore": op_rollup["overallOpScore"],
+                    "gateApplied": p_gate_applied,
+                    "scalabilityGateApplied": bool(scalability_info.get("gateApplied")),
                     "maturityTier": tier_info,
                     "scalabilityTier": scalability_info["maturityTier"],
                     "opRubricRollup": op_rollup,
                     "apdexAndTail": apdex_tail,
                     "scalability": scalability_info,
+                    "normalizationProfile": svc_profile.to_dict(),
+                    "diagnostics": svc_diagnostics.to_dict(),
                     "signals": {
                         "driftScore": drift_score,
                         "driftLevel": drift_info.get("driftLevel", "NO_DRIFT"),
@@ -2018,6 +2188,7 @@ class PScoreAndRecommendationEngine:
                 "avgStabilityPenalty": avg_stab_score,
             },
             "pScoreHistory": history_records,
+            "normalizationConfig": self.normalizer.get_config_summary(),
             "discoveredServices": discovery,
             "serviceEvaluations": service_evaluations,
             "recommendations": all_recommendations,
