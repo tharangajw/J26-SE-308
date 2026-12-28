@@ -6,8 +6,17 @@ import time
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Sequence, Union
 from prefilter import PodStartupFilter
+from feature_normalizer import (
+    NOMINAL_HEALTHY_BOUNDS,
+    NORMALIZATION_SPEC,
+    SCHEMA_FEATURES,
+    SCHEMA_VERSION,
+    get_default_normalizer,
+    validate_feature_vector,
+    validate_schema_compatibility,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +33,18 @@ class AnomalyDetectionService:
         storage_path: Optional[str] = None,
         model_path: Optional[str] = None,
         benchmark_path: Optional[str] = None,
+        strict_schema: bool = False,
     ):
         self.contamination = contamination
         self.n_estimators = n_estimators
+        self.strict_schema = strict_schema
+        normalizer = get_default_normalizer()
+        self.schema_version: str = normalizer.schema_version
+        self.schema_features: List[str] = list(normalizer.feature_order)
+        self.normalization_spec: Dict[str, str] = dict(normalizer.normalization_spec)
+        self.schema_validated: bool = True
+        self.schema_mismatch_reason: Optional[str] = None
+        self.loaded_artifact_schema_version: Optional[str] = None
         self.model = IsolationForest(
             contamination=self.contamination,
             n_estimators=self.n_estimators,
@@ -37,6 +55,10 @@ class AnomalyDetectionService:
         self.model_source = "reference_lattice"
         self.trained_samples_count = 0
         self.baseline_medians = np.array([0.15, 0.15, 0.10, 0.0])
+        # One-sided degradation guard loaded from versioned schema config (never hardcoded)
+        self.nominal_healthy_bounds = np.array(
+            normalizer.nominal_healthy_bounds or NOMINAL_HEALTHY_BOUNDS, dtype=float
+        )
         self.feature_names = [
             "CPU Saturation",
             "Memory Footprint",
@@ -84,54 +106,117 @@ class AnomalyDetectionService:
 
         self._load_and_fit_real_model()
 
-    # Loads a pre-trained serialized Isolation Forest artifact if available; otherwise
-    # loads persisted telemetry samples from storage or falls back to a reference lattice.
+    # Loads a pre-trained serialized Isolation Forest artifact if available and schema-compatible;
+    # otherwise loads schema-compatible persisted telemetry samples or falls back to a reference lattice.
     def _load_and_fit_real_model(self) -> None:
-        """Loads pre-trained model artifact or persisted telemetry vectors and initializes the model."""
-        # 1. Load clean real training samples buffer if present
+        """Loads pre-trained model artifact or persisted telemetry vectors with schema version validation."""
+        # 1. Load clean real training samples buffer if present and schema-compatible
         try:
             if os.path.exists(self.storage_path):
                 with open(self.storage_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
-                if isinstance(loaded, list):
-                    self.real_training_samples = [
-                        [float(x) for x in row[:4]]
-                        for row in loaded
-                        if isinstance(row, list) and len(row) == 4
-                    ]
+                raw_rows: List[Any] = []
+                if isinstance(loaded, dict):
+                    buf_schema = loaded.get("schema_version")
+                    buf_features = loaded.get("features")
+                    ok, reason = validate_schema_compatibility(
+                        buf_schema,
+                        buf_features,
+                        expected_schema_version=self.schema_version,
+                        expected_features=self.schema_features,
+                    )
+                    if not ok:
+                        logger.warning(
+                            "Ignoring persisted training samples in %s due to schema mismatch: %s",
+                            self.storage_path,
+                            reason,
+                        )
+                        raw_rows = []
+                    else:
+                        raw_rows = loaded.get("samples") if isinstance(loaded.get("samples"), list) else []
+                elif isinstance(loaded, list):
+                    raw_rows = loaded
+
+                clean_samples: List[List[float]] = []
+                for row in raw_rows:
+                    if isinstance(row, list) and len(row) == len(self.schema_features):
+                        try:
+                            clean_samples.append(
+                                validate_feature_vector(row, expected_features=self.schema_features)
+                            )
+                        except ValueError:
+                            continue
+                self.real_training_samples = clean_samples
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             logger.exception("Unable to load persisted Isolation Forest training samples")
             self.real_training_samples = []
 
-        # 2. Prefer pre-trained empirical DeathStarBench model artifact when present
+        # 2. Prefer pre-trained empirical DeathStarBench model artifact when present & schema-compatible
         if self.model_path and os.path.exists(self.model_path):
             try:
                 with open(self.model_path, "rb") as f:
                     artifact = pickle.load(f)
                 if isinstance(artifact, dict) and "model" in artifact:
-                    self.model = artifact["model"]
-                    self.baseline_medians = np.array(
-                        artifact.get("baseline_medians", [0.15, 0.15, 0.10, 0.0]),
-                        dtype=float,
+                    art_schema = artifact.get("schema_version")
+                    art_features = artifact.get("features")
+                    ok, reason = validate_schema_compatibility(
+                        art_schema,
+                        art_features,
+                        expected_schema_version=self.schema_version,
+                        expected_features=self.schema_features,
                     )
-                    self.contamination = float(
-                        artifact.get("contamination", self.contamination)
-                    )
-                    self.trained_samples_count = int(
-                        artifact.get("trained_samples_count", len(self.real_training_samples))
-                    )
-                    self.model_source = str(
-                        artifact.get("model_source", "deathstarbench_trained")
-                    )
-                    self.is_trained = True
-                    self._last_fit_sample_count = max(
-                        self.trained_samples_count, len(self.real_training_samples)
-                    )
-                    try:
-                        self._last_fit_at = os.path.getmtime(self.model_path)
-                    except OSError:
-                        self._last_fit_at = time.time()
-                    return
+                    if not ok:
+                        logger.warning(
+                            "Rejecting pre-trained Isolation Forest artifact %s: %s",
+                            self.model_path,
+                            reason,
+                        )
+                        self.schema_validated = False
+                        self.schema_mismatch_reason = reason
+                        self.loaded_artifact_schema_version = str(art_schema)
+                    elif art_schema is None and self.strict_schema:
+                        reason = (
+                            f"Artifact {self.model_path} has no schema_version metadata "
+                            f"(expected schema_version='{self.schema_version}')"
+                        )
+                        logger.warning("Rejecting unversioned artifact in strict mode: %s", reason)
+                        self.schema_validated = False
+                        self.schema_mismatch_reason = reason
+                        self.loaded_artifact_schema_version = "unversioned_legacy"
+                    else:
+                        self.model = artifact["model"]
+                        self.baseline_medians = np.array(
+                            artifact.get("baseline_medians", [0.15, 0.15, 0.10, 0.0]),
+                            dtype=float,
+                        )
+                        self.contamination = float(
+                            artifact.get("contamination", self.contamination)
+                        )
+                        self.trained_samples_count = int(
+                            artifact.get("trained_samples_count", len(self.real_training_samples))
+                        )
+                        self.model_source = str(
+                            artifact.get("model_source", "deathstarbench_trained")
+                        )
+                        self.loaded_artifact_schema_version = (
+                            str(art_schema) if art_schema is not None else "unversioned_legacy"
+                        )
+                        self.schema_validated = art_schema is not None
+                        self.schema_mismatch_reason = (
+                            None
+                            if art_schema is not None
+                            else "Legacy artifact without schema_version metadata; re-run train_and_evaluate.py to stamp v"
+                            + self.schema_version
+                        )
+                        self.is_trained = True
+                        self._last_fit_sample_count = max(
+                            self.trained_samples_count, len(self.real_training_samples)
+                        )
+                        try:
+                            self._last_fit_at = os.path.getmtime(self.model_path)
+                        except OSError:
+                            self._last_fit_at = time.time()
+                        return
             except Exception:
                 logger.exception(
                     "Unable to load pre-trained Isolation Forest artifact; falling back to JSON samples"
@@ -142,12 +227,14 @@ class AnomalyDetectionService:
             self.model_source = "online_samples"
             self.trained_samples_count = len(self.real_training_samples)
             self._last_fit_sample_count = len(self.real_training_samples)
+            self.loaded_artifact_schema_version = self.schema_version
+            self.schema_validated = True
             try:
                 self._last_fit_at = os.path.getmtime(self.storage_path)
             except OSError:
                 self._last_fit_at = time.time()
         else:
-            # Deterministic reference lattice across normal operational bounds [0.02..0.40]
+            # Deterministic reference lattice across normal operational bounds [0.02..0.38]
             # used only until live container snapshots are ingested
             grid_vals = np.linspace(0.02, 0.38, 10)
             lattice = [
@@ -158,6 +245,7 @@ class AnomalyDetectionService:
             self.model.fit(np.array(lattice, dtype=float))
             self.model_source = "reference_lattice"
             self.trained_samples_count = 0
+            self.loaded_artifact_schema_version = self.schema_version
             self.is_trained = True
 
     def save_trained_artifact(
@@ -168,7 +256,7 @@ class AnomalyDetectionService:
         benchmark_report: Optional[Dict[str, Any]] = None,
         benchmark_path: Optional[str] = None,
     ) -> None:
-        """Persists the fitted Isolation Forest model and optional benchmark evaluation report."""
+        """Persists the fitted Isolation Forest model stamped with schema_version & feature order."""
         target_model = model_path or self.model_path
         if target_model:
             os.makedirs(os.path.dirname(target_model), exist_ok=True)
@@ -178,6 +266,9 @@ class AnomalyDetectionService:
                 else max(self.trained_samples_count, len(self.real_training_samples))
             )
             payload = {
+                "schema_version": self.schema_version,
+                "features": list(self.schema_features),
+                "normalization": dict(self.normalization_spec),
                 "model": self.model,
                 "baseline_medians": self.baseline_medians.tolist(),
                 "contamination": self.contamination,
@@ -189,6 +280,9 @@ class AnomalyDetectionService:
                 pickle.dump(payload, f)
             self.model_source = model_source
             self.trained_samples_count = count
+            self.loaded_artifact_schema_version = self.schema_version
+            self.schema_validated = True
+            self.schema_mismatch_reason = None
 
         target_bench = benchmark_path or self.benchmark_path
         if benchmark_report is not None and target_bench:
@@ -217,33 +311,64 @@ class AnomalyDetectionService:
         self.trained_samples_count = int(len(data))
         self.is_trained = True
 
-    # Persists collected real telemetry vectors into the data directory
-    # so learned cluster patterns survive service restarts.
+    # Persists collected real telemetry vectors in a versioned schema envelope
+    # so 7-day retraining always enforces the exact same feature definitions across restarts.
     def _persist_training_samples(self) -> None:
         try:
             os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
+            envelope = {
+                "schema_version": self.schema_version,
+                "features": list(self.schema_features),
+                "normalization": dict(self.normalization_spec),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "samples": self.real_training_samples,
+            }
             with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(self.real_training_samples, f)
+                json.dump(envelope, f)
         except OSError:
             logger.exception("Unable to persist Isolation Forest training samples")
 
-    # Ingests live telemetry vectors outside the 90s startup window into an online buffer
-    # and periodically refits the Isolation Forest to adapt to genuine cluster patterns.
+    # Ingests schema-validated live telemetry vectors outside the 90s startup window into an online buffer
+    # and runs 7-day distribution-adaptation retraining strictly under the same feature schema.
     def record_real_telemetry_sample(
-        self, feature_vector: List[float], pod_uptime_sec: float
-    ) -> None:
+        self,
+        feature_vector: Union[Sequence[Any], Dict[str, Any]],
+        pod_uptime_sec: float,
+        schema_version: Optional[str] = None,
+        feature_names: Optional[Sequence[str]] = None,
+    ) -> bool:
         """
-        Records a real normalized telemetry vector (outside the 90s startup window)
-        and incrementally refits the Isolation Forest model on real cluster behavior.
+        Records a validated normalized telemetry vector (outside the 90s startup window)
+        under the active feature schema and runs 7-day retraining for distribution adaptation.
+        Returns True if the sample was accepted into the retraining buffer.
         """
-        if len(feature_vector) != 4:
-            return
-        if self.prefilter.is_in_startup_window(pod_uptime_sec):
-            return
-        if all(float(v) <= 0.0 for v in feature_vector):
-            return
+        ok, reason = validate_schema_compatibility(
+            schema_version,
+            feature_names,
+            expected_schema_version=self.schema_version,
+            expected_features=self.schema_features,
+        )
+        if not ok:
+            logger.warning("Rejected retraining sample due to schema mismatch: %s", reason)
+            return False
 
-        clean_vec = [round(float(np.clip(v, 0.0, 1.0)), 4) for v in feature_vector]
+        if self.prefilter.is_in_startup_window(pod_uptime_sec):
+            return False
+
+        try:
+            validated = validate_feature_vector(
+                feature_vector,
+                feature_names=feature_names,
+                expected_features=self.schema_features,
+            )
+        except ValueError as exc:
+            logger.warning("Rejected invalid retraining sample: %s", exc)
+            return False
+
+        if all(float(v) <= 0.0 for v in validated):
+            return False
+
+        clean_vec = [round(float(v), 4) for v in validated]
         self.real_training_samples.append(clean_vec)
         if len(self.real_training_samples) > self.max_training_samples:
             del self.real_training_samples[
@@ -264,6 +389,12 @@ class AnomalyDetectionService:
         if has_bootstrap_data or weekly_retrain_due:
             self._fit_on_samples(np.array(self.real_training_samples, dtype=float))
             self._persist_training_samples()
+            if self.model_path:
+                self.save_trained_artifact(
+                    model_path=self.model_path,
+                    trained_samples_count=len(self.real_training_samples),
+                    model_source="online_weekly_retrained" if weekly_retrain_due else "online_bootstrapped",
+                )
             self._samples_since_last_fit = 0
             self._last_fit_at = now
             self._last_fit_sample_count = len(self.real_training_samples)
@@ -271,6 +402,7 @@ class AnomalyDetectionService:
         elif self._samples_since_last_persist >= 5:
             self._persist_training_samples()
             self._samples_since_last_persist = 0
+        return True
 
     # Implements Explainable AI (XAI) via single-feature ablation to determine percentage
     # contributions of CPU, RAM, latency, and error rate, identifying the root-cause driver.
@@ -311,25 +443,75 @@ class AnomalyDetectionService:
             "dominantDriver": self.feature_names[dominant_idx],
         }
 
-    # Predicts runtime anomalies by verifying pod uptime against the startup window,
-    # computing Isolation Forest outlier scores, and attributing dominant metric drivers.
+    def _is_within_healthy_nominal_bounds(self, feature_vector: list) -> bool:
+        """
+        Returns True when all 4 normalized features [cpu, ram, latency_slo, error_rate]
+        are simultaneously within healthy nominal operating bounds. Prevents two-sided
+        Isolation Forest from flagging fast/idle healthy services as lower-tail anomalies.
+        """
+        vec = np.asarray(feature_vector, dtype=float)
+        if vec.shape != (4,):
+            return False
+        return bool(np.all(vec <= self.nominal_healthy_bounds))
+
+    # Predicts runtime anomalies after enforcing schema version match, strict 4D input validation,
+    # missing-telemetry protection (never masking missing data as 0), and 90s startup suppression.
     def predict(
         self,
-        feature_vector: list,
+        feature_vector: Union[Sequence[Any], Dict[str, Any]],
         pod_uptime_sec: float = 120.0,
         record_for_training: bool = True,
+        feature_names: Optional[Sequence[str]] = None,
+        schema_version: Optional[str] = None,
+        missing_features: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
-        X = np.array(feature_vector, dtype=float).reshape(1, -1)
+        # Step 0A: Validate training/inference schema version & feature order compatibility
+        ok, schema_err = validate_schema_compatibility(
+            schema_version,
+            feature_names,
+            expected_schema_version=self.schema_version,
+            expected_features=self.schema_features,
+        )
+        if not ok:
+            raise ValueError(schema_err)
+
+        # Step 0B: Missing telemetry guard — NEVER fill missing metrics with 0.0 to hide an anomaly
+        if missing_features:
+            missing_list = [str(m) for m in missing_features]
+            return {
+                "is_anomaly": False,
+                "anomaly_score": None,
+                "decision_function_score": None,
+                "status": "INCOMPLETE_TELEMETRY",
+                "input_valid": False,
+                "missing_features": missing_list,
+                "prefiltered": False,
+                "schema_version": self.schema_version,
+                "reason": (
+                    f"Incomplete telemetry (missing: {', '.join(missing_list)}). "
+                    "Skipped ML inference instead of zero-filling to avoid hiding anomalies."
+                ),
+                "feature_attributions": None,
+                "trained_samples_count": max(self.trained_samples_count, len(self.real_training_samples)),
+                "model_source": self.model_source,
+            }
+
+        # Step 0C: Strict 4D Model Input Validation (presence, order, finite, ratio bounds)
+        validated_vec = validate_feature_vector(
+            feature_vector,
+            feature_names=feature_names,
+            expected_features=self.schema_features,
+        )
+
+        X = np.array(validated_vec, dtype=float).reshape(1, -1)
         decision_score = float(self.model.decision_function(X)[0])
         raw_pred_is_outlier = bool(self.model.predict(X)[0] == -1)
-        attributions = self.compute_feature_attributions(feature_vector, decision_score)
-
-        if raw_pred_is_outlier:
-            self.raw_outlier_count += 1
+        attributions = self.compute_feature_attributions(validated_vec, decision_score)
 
         # Step 1: Pre-filter check (Cao & Long 90s rule)
         if self.prefilter.is_in_startup_window(pod_uptime_sec):
             if raw_pred_is_outlier:
+                self.raw_outlier_count += 1
                 self.suppressed_startup_outlier_count += 1
             live_fpr_reduction = (
                 round(
@@ -343,19 +525,49 @@ class AnomalyDetectionService:
                 "is_anomaly": False,
                 "anomaly_score": 0.0,
                 "decision_function_score": 0.0,
+                "status": "PREFILTERED_STARTUP",
+                "input_valid": True,
+                "missing_features": [],
                 "prefiltered": True,
+                "schema_version": self.schema_version,
                 "reason": f"Pod in startup window ({pod_uptime_sec}s < 90s)",
                 "feature_attributions": attributions,
                 "false_positive_reduction_percent": live_fpr_reduction,
                 "trained_samples_count": len(self.real_training_samples),
             }
 
+        # Step 2: One-sided degradation guard (suppress lower-tail false positives on healthy/idle services)
+        if self._is_within_healthy_nominal_bounds(validated_vec):
+            if record_for_training:
+                self.record_real_telemetry_sample(
+                    validated_vec, pod_uptime_sec, schema_version=self.schema_version
+                )
+            return {
+                "is_anomaly": False,
+                "anomaly_score": 0.0,
+                "decision_function_score": round(max(0.0, decision_score), 4),
+                "status": "NOMINAL",
+                "input_valid": True,
+                "missing_features": [],
+                "prefiltered": False,
+                "schema_version": self.schema_version,
+                "reason": "Nominal Operating Bounds (All normalized metrics within healthy SLO/limit band)",
+                "feature_attributions": attributions,
+                "trained_samples_count": max(self.trained_samples_count, len(self.real_training_samples)),
+                "model_source": self.model_source,
+            }
+
+        if raw_pred_is_outlier:
+            self.raw_outlier_count += 1
+
         # Feed only clean, non-anomalous post-warmup observations into online training buffer
         # so severe runtime spikes never poison the learned normal baseline
         if record_for_training and not raw_pred_is_outlier:
-            self.record_real_telemetry_sample(feature_vector, pod_uptime_sec)
+            self.record_real_telemetry_sample(
+                validated_vec, pod_uptime_sec, schema_version=self.schema_version
+            )
 
-        # Step 2: Isolation Forest Inference
+        # Step 3: Isolation Forest Inference
         raw_anomaly_score = max(0.0, 0.25 - (decision_score * 3.5))
         norm_anomaly_score = min(1.0, float(raw_anomaly_score))
 
@@ -363,7 +575,11 @@ class AnomalyDetectionService:
             "is_anomaly": raw_pred_is_outlier,
             "anomaly_score": round(norm_anomaly_score, 3),
             "decision_function_score": round(decision_score, 4),
+            "status": "ANOMALY" if raw_pred_is_outlier else "NORMAL",
+            "input_valid": True,
+            "missing_features": [],
             "prefiltered": False,
+            "schema_version": self.schema_version,
             "reason": f"Isolation Forest Evaluation (Primary Driver: {attributions['dominantDriver']})",
             "feature_attributions": attributions,
             "trained_samples_count": max(self.trained_samples_count, len(self.real_training_samples)),
@@ -413,7 +629,8 @@ class AnomalyDetectionService:
 
             raw_pred = self.model.predict(X_batch) == -1
             in_startup = uptimes_batch < self.prefilter.startup_window_sec
-            pred = raw_pred & (~in_startup)
+            healthy_nominal = np.all(X_batch <= self.nominal_healthy_bounds, axis=1)
+            pred = raw_pred & (~in_startup) & (~healthy_nominal)
 
             self.raw_outlier_count += int(np.sum(raw_pred))
             self.suppressed_startup_outlier_count += int(np.sum(raw_pred & in_startup))

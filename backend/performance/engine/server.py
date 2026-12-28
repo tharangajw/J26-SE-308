@@ -169,7 +169,10 @@ GENERIC_SERVICE_TOKENS = {"service", "svc", "api", "app", "ms", "microservice"}
 
 class InferenceRequest(BaseModel):
     service_id: str
-    feature_vector: List[float]  # [cpu_norm, memory_norm, p95_latency_norm, error_rate]
+    feature_vector: Optional[List[Any]] = None  # [cpu_utilization, memory_utilization, p95_latency_ratio, request_error_rate]
+    features: Optional[Dict[str, Any]] = None   # Optional named feature dictionary (validated against schema order)
+    feature_names: Optional[List[str]] = None   # Optional explicit order check
+    schema_version: Optional[str] = None        # Optional schema version check against deployed model
     pod_uptime_sec: Optional[float] = 120.0
 
 
@@ -782,9 +785,18 @@ def record_live_traffic(
         decimals=4,
     )
     feature_vector = norm_res.feature_vector
-    result = detector.predict(feature_vector, effective_uptime)
+    result = detector.predict(
+        feature_vector,
+        effective_uptime,
+        record_for_training=norm_res.telemetry_complete,
+        feature_names=normalizer.feature_order,
+        schema_version=normalizer.schema_version,
+        missing_features=norm_res.missing_features if not norm_res.telemetry_complete else None,
+    )
     result["service_id"] = service_id
     result["live_rps"] = round(effective_rps, 2)
+    result["telemetryComplete"] = norm_res.telemetry_complete
+    result["missingFeatures"] = list(norm_res.missing_features)
     result["normalizationProfile"] = norm_res.profile.to_dict()
     result["diagnostics"] = norm_res.diagnostics.to_dict()
     result["raw_metrics"] = {
@@ -829,6 +841,11 @@ def health_check():
         "status": "ONLINE",
         "model_trained": detector.is_trained,
         "model_source": detector.model_source,
+        "schema_version": detector.schema_version,
+        "loaded_artifact_schema_version": detector.loaded_artifact_schema_version,
+        "schema_validated": detector.schema_validated,
+        "schema_mismatch_reason": detector.schema_mismatch_reason,
+        "schema_features": detector.schema_features,
         "trained_samples_count": max(detector.trained_samples_count, len(detector.real_training_samples)),
         "contamination": detector.contamination,
         "benchmark_summary": summary,
@@ -875,22 +892,44 @@ def set_service_normalization_profile(
     }
 
 
-# Direct ML inference endpoint accepting a 4D normalized vector [CPU, RAM, Latency, Errors]
+# Direct ML inference endpoint accepting a validated 4D normalized vector or named feature dict
 # and returning outlier classification, decision score, and dominant driver attributions.
 @app.post("/predict")
 def predict_anomaly(req: InferenceRequest):
-    if len(req.feature_vector) != 4:
+    payload_input = req.features if req.features is not None else req.feature_vector
+    if payload_input is None:
         raise HTTPException(
-            status_code=400, detail="Feature vector must contain exactly 4 normalized values."
+            status_code=400,
+            detail="Either 'feature_vector' (4 floats) or 'features' (named feature dict) is required.",
         )
 
     uptime = req.pod_uptime_sec if req.pod_uptime_sec is not None else 120.0
-    result = detector.predict(req.feature_vector, uptime)
+    try:
+        result = detector.predict(
+            payload_input,
+            uptime,
+            feature_names=req.feature_names,
+            schema_version=req.schema_version,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     result["service_id"] = req.service_id
+
+    if isinstance(payload_input, dict):
+        stored_vec = [
+            float(payload_input.get(name, payload_input.get(alias, 0.0)))
+            for name, alias in zip(
+                normalizer.feature_order,
+                ["cpu_norm", "memory_norm", "latency_norm", "error_rate"],
+            )
+        ]
+    else:
+        stored_vec = [float(v) for v in payload_input]
 
     latest_telemetry[req.service_id] = {
         "service_id": req.service_id,
-        "feature_vector": req.feature_vector,
+        "feature_vector": stored_vec,
         "pod_uptime_sec": uptime,
         "prediction": result,
         "updated_at": time.time(),

@@ -1,7 +1,58 @@
 {
   "dataset": "DeathStarBench SocialNetwork Empirical Interference Dataset (5s Grid)",
-  "generatedAt": "2026-12-07T05:13:03Z",
+  "generatedAt": "2026-12-28T17:51:50Z",
   "splitStrategy": "GroupShuffleSplit 70% Train / 30% Test by experiment_id (Zero Data Leakage)",
+  "normalizationArchitecture": {
+    "schema_version": "1.0",
+    "features": [
+      "cpu_utilization",
+      "memory_utilization",
+      "p95_latency_ratio",
+      "request_error_rate"
+    ],
+    "datasetColumnAliases": {
+      "cpu_utilization": "cpu_norm",
+      "memory_utilization": "memory_norm",
+      "p95_latency_ratio": "latency_norm",
+      "request_error_rate": "error_rate"
+    },
+    "normalization": {
+      "cpu": "usage_over_limit",
+      "memory": "usage_over_limit",
+      "latency": "p95_over_slo",
+      "error": "failed_over_total"
+    },
+    "formulas": {
+      "cpu_utilization": "clip(CPU_usage / CPU_limit, 0, 1)",
+      "memory_utilization": "clip(RAM_usage / RAM_limit, 0, 1)",
+      "p95_latency_ratio": "clip(P95_latency / Latency_SLO, 0, 1)",
+      "request_error_rate": "clip(FailedRequests / TotalRequests, 0, 1)"
+    },
+    "validation": {
+      "min_ratio": 0.0,
+      "max_ratio": 1.0,
+      "nominal_healthy_bounds": [
+        0.35,
+        0.35,
+        0.35,
+        0.02
+      ]
+    },
+    "diagnosticsSeparated": [
+      "oomEvents",
+      "networkPacketDrops",
+      "networkReceiveErrors",
+      "memoryFailures",
+      "lokiErrorLogs"
+    ],
+    "defaults": {
+      "cpuLimitMillicores": 1000.0,
+      "memoryLimitMB": 512.0,
+      "latencySloMs": 200.0,
+      "source": "schema_v1.0"
+    },
+    "serviceProfiles": {}
+  },
   "totalRows": 17194,
   "totalExperiments": 174,
   "trainExperiments": 121,
@@ -16,46 +67,46 @@
     "contamination": 0.05,
     "trainNormalRows": 5492,
     "unseenTestRows": 5460,
-    "precision": 0.851,
-    "recall": 0.3022,
-    "f1Score": 0.446,
-    "rocAuc": 0.7873,
-    "prAuc": 0.7722,
+    "precision": 0.8902,
+    "recall": 0.3305,
+    "f1Score": 0.482,
+    "rocAuc": 0.8332,
+    "prAuc": 0.8157,
     "confusionMatrix": {
-      "tp": 845,
-      "fp": 148,
-      "fn": 1951,
-      "tn": 2516
+      "tp": 924,
+      "fp": 114,
+      "fn": 1872,
+      "tn": 2550
     },
-    "falsePositiveReductionPercent": 40.32,
+    "falsePositiveReductionPercent": 50.43,
     "coldStartFilterAccuracyPercent": 100.0,
     "faultTypeBreakdown": {
       "cpu": {
-        "precision": 0.8529,
-        "recall": 0.3802,
-        "f1Score": 0.5259,
-        "rocAuc": 0.7726,
-        "tp": 771,
-        "fp": 133,
-        "fn": 1257
+        "precision": 0.9029,
+        "recall": 0.3486,
+        "f1Score": 0.503,
+        "rocAuc": 0.8366,
+        "tp": 707,
+        "fp": 76,
+        "fn": 1321
       },
       "mem": {
-        "precision": 0.9167,
-        "recall": 0.1347,
-        "f1Score": 0.2349,
-        "rocAuc": 0.7009,
-        "tp": 66,
-        "fp": 6,
-        "fn": 424
+        "precision": 0.8361,
+        "recall": 0.3122,
+        "f1Score": 0.4546,
+        "rocAuc": 0.521,
+        "tp": 153,
+        "fp": 30,
+        "fn": 337
       },
       "net": {
-        "precision": 0.4706,
-        "recall": 0.0288,
-        "f1Score": 0.0543,
-        "rocAuc": 0.4789,
-        "tp": 8,
-        "fp": 9,
-        "fn": 270
+        "precision": 0.8889,
+        "recall": 0.2302,
+        "f1Score": 0.3657,
+        "rocAuc": 0.4384,
+        "tp": 64,
+        "fp": 8,
+        "fn": 214
       }
     }
   },
@@ -96,7 +147,7 @@
         "precision": 0.8109,
         "recall": 0.998,
         "f1Score": 0.8948,
-        "rocAuc": 0.4595,
+        "rocAuc": 0.4596,
         "tp": 489,
         "fp": 114,
         "fn": 1

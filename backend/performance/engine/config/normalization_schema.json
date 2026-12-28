@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "features": [
+    "cpu_utilization",
+    "memory_utilization",
+    "p95_latency_ratio",
+    "request_error_rate"
+  ],
+  "dataset_column_aliases": {
+    "cpu_utilization": "cpu_norm",
+    "memory_utilization": "memory_norm",
+    "p95_latency_ratio": "latency_norm",
+    "request_error_rate": "error_rate"
+  },
+  "normalization": {
+    "cpu": "usage_over_limit",
+    "memory": "usage_over_limit",
+    "latency": "p95_over_slo",
+    "error": "failed_over_total"
+  },
+  "defaults": {
+    "cpuLimitMillicores": 1000.0,
+    "memoryLimitMB": 512.0,
+    "latencySloMs": 200.0,
+    "sloBaselineMultiplier": 4.0
+  },
+  "validation": {
+    "min_ratio": 0.0,
+    "max_ratio": 1.0,
+    "nominal_healthy_bounds": [0.35, 0.35, 0.35, 0.02]
+  },
+  "diagnostics_separated": [
+    "oomEvents",
+    "networkPacketDrops",
+    "networkReceiveErrors",
+    "memoryFailures",
+    "lokiErrorLogs"
+  ],
+  "services": {}
+}

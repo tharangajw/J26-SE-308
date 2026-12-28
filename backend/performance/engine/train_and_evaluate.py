@@ -16,6 +16,8 @@ if SCRIPT_DIR not in sys.path:
 from isolation_forest import AnomalyDetectionService
 from feature_normalizer import (
     CANONICAL_FEATURE_COLUMNS,
+    DEFAULT_LATENCY_SLO_MS,
+    derive_service_latency_slo,
     get_default_normalizer,
 )
 
@@ -66,6 +68,38 @@ def build_cold_start_samples(count: int = 100) -> pd.DataFrame:
             "is_anomaly": [False] * count,
         }
     )
+
+
+def attach_causal_experiment_slos(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Computes a strictly causal, label-blind per-experiment latency SLO from each experiment's
+    earliest warm-up buckets (first 90s / earliest 18 buckets) via derive_service_latency_slo().
+    Ensures DeathStarBench normal P95 latency sits near ~0.25 of SLO (aligned with live services)
+    instead of saturating at 1.0 under a single-service 200ms SLO.
+    """
+    out = df.copy()
+    if "p95_latency_ms" not in out.columns or "experiment_id" not in out.columns:
+        return out
+
+    if "timestamp" in out.columns:
+        out = out.sort_values(["experiment_id", "timestamp"]).reset_index(drop=True)
+
+    slo_by_exp: dict[str, float] = {}
+    for exp_id, grp in out.groupby("experiment_id", sort=False):
+        if "timestamp" in grp.columns:
+            t0 = float(grp["timestamp"].iloc[0])
+            warmup = grp[grp["timestamp"] <= t0 + 90.0]
+            if len(warmup) < 3:
+                warmup = grp.iloc[: min(5, len(grp))]
+        else:
+            warmup = grp.iloc[: min(18, len(grp))]
+        base_p95 = max(5.0, float(np.median(pd.to_numeric(warmup["p95_latency_ms"], errors="coerce").dropna())))
+        slo_by_exp[str(exp_id)] = derive_service_latency_slo(
+            base_p95, min_slo_ms=DEFAULT_LATENCY_SLO_MS
+        )
+
+    out["latency_slo_ms"] = out["experiment_id"].astype(str).map(slo_by_exp)
+    return out
 
 
 def add_causal_rolling_features(df: pd.DataFrame, window_buckets: int = 6) -> pd.DataFrame:
@@ -198,7 +232,12 @@ def run_evaluation(
         uptimes = eval_test["pod_uptime_sec"].to_numpy(dtype=float)
         actual = eval_test["is_anomaly"].to_numpy(dtype=bool)
         decision_scores = -service.model.decision_function(X_test)
-        pred = (service.model.predict(X_test) == -1) & (uptimes >= service.prefilter.startup_window_sec)
+        healthy_nominal = np.all(X_test <= service.nominal_healthy_bounds, axis=1)
+        pred = (
+            (service.model.predict(X_test) == -1)
+            & (uptimes >= service.prefilter.startup_window_sec)
+            & (~healthy_nominal)
+        )
 
         tp = int(np.sum(pred & actual))
         fp = int(np.sum(pred & (~actual)))
@@ -277,9 +316,10 @@ def main() -> None:
     print(f"[1/5] Loading dataset: {CSV_PATH}", flush=True)
     normalizer = get_default_normalizer()
     df = pd.read_csv(CSV_PATH)
-    # Re-apply shared SLO-based latency normalization when raw p95_latency_ms is available
-    # so offline training stays 100% consistent with live inference.
+    # Re-apply shared causal workload-calibrated SLO normalization when raw p95_latency_ms is available
+    # so DeathStarBench normal P95 (~0.25 of SLO) matches live microservice SLO scaling without ceiling saturation.
     if "p95_latency_ms" in df.columns:
+        df = attach_causal_experiment_slos(df)
         df = normalizer.normalize_dataframe(
             df,
             cpu_col="__absent__",
@@ -361,14 +401,21 @@ def main() -> None:
         benchmark_path=BENCHMARK_JSON_PATH,
     )
 
-    # Replace old real_training_samples.json with clean representative normal baseline samples (<= 1000)
+    # Replace old real_training_samples.json with versioned clean normal baseline samples (<= 1000)
     sample_count = min(1000, len(X_train_live))
     step_indices = np.linspace(0, len(X_train_live) - 1, sample_count, dtype=int)
     clean_samples = [
         [round(float(v), 4) for v in X_train_live[i]] for i in step_indices
     ]
+    samples_envelope = {
+        "schema_version": normalizer.schema_version,
+        "features": list(normalizer.feature_order),
+        "normalization": dict(normalizer.normalization_spec),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "samples": clean_samples,
+    }
     with open(SAMPLES_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(clean_samples, f)
+        json.dump(samples_envelope, f)
 
     print(f"  Saved model artifact:     {MODEL_ARTIFACT_PATH}")
     print(f"  Saved benchmark report:   {BENCHMARK_JSON_PATH}")

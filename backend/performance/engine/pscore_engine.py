@@ -1736,15 +1736,36 @@ class PScoreAndRecommendationEngine:
                 else:
                     uptime_sec = 120.0
                 rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
-                anom_res = self.detector.predict(rolling_vec, uptime_sec)
+                anom_res = self.detector.predict(
+                    rolling_vec,
+                    uptime_sec,
+                    feature_names=self.normalizer.feature_order,
+                    schema_version=self.normalizer.schema_version,
+                )
             else:
                 if raw_k8s_uptime is not None and (k8s_source_ok or float(raw_k8s_uptime) > 0):
                     uptime_sec = float(raw_k8s_uptime)
                 else:
                     uptime_sec = 120.0
                 vec = norm_res.feature_vector
-                rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
-                anom_res = self.detector.predict(rolling_vec, uptime_sec)
+                if not norm_res.telemetry_complete:
+                    # Do NOT feed missing/zero-masked telemetry into rolling window or ML model
+                    anom_res = self.detector.predict(
+                        vec,
+                        uptime_sec,
+                        record_for_training=False,
+                        feature_names=self.normalizer.feature_order,
+                        schema_version=self.normalizer.schema_version,
+                        missing_features=norm_res.missing_features,
+                    )
+                else:
+                    rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
+                    anom_res = self.detector.predict(
+                        rolling_vec,
+                        uptime_sec,
+                        feature_names=self.normalizer.feature_order,
+                        schema_version=self.normalizer.schema_version,
+                    )
 
             drift_score = round(
                 min(1.0, max(0.0, float(drift_info.get("driftScore") or 0.0))), 3
@@ -1956,6 +1977,10 @@ class PScoreAndRecommendationEngine:
                     "opRubricRollup": op_rollup,
                     "apdexAndTail": apdex_tail,
                     "scalability": scalability_info,
+                    "schemaVersion": self.normalizer.schema_version,
+                    "telemetryComplete": norm_res.telemetry_complete,
+                    "missingFeatures": list(norm_res.missing_features),
+                    "mlInferenceStatus": anom_res.get("status", "NORMAL"),
                     "normalizationProfile": svc_profile.to_dict(),
                     "diagnostics": svc_diagnostics.to_dict(),
                     "signals": {

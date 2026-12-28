@@ -14,6 +14,7 @@ if SCRIPT_DIR not in sys.path:
 
 from feature_normalizer import (
     DEFAULT_LATENCY_SLO_MS,
+    derive_service_latency_slo,
     normalize_cpu,
     normalize_error_rate,
     normalize_latency,
@@ -343,6 +344,9 @@ def main() -> None:
         base_mem = max(0.02, float(np.median(mem_grid[base_mask])))
         base_p95 = max(5.0, float(np.median(p95_crit[base_mask])))
         base_p50 = max(5.0, float(np.median(p50_crit[base_mask])))
+        # Causal workload-calibrated latency SLO: normal steady-state P95 lands around ~0.25 of SLO
+        # (matching live single-service SLO scaling without saturating at 1.0)
+        experiment_slo_ms = derive_service_latency_slo(base_p95, min_slo_ms=LATENCY_SLO_MS)
 
         # Exact ground-truth ON/OFF mask across all phase windows
         is_anom_arr = np.zeros(len(grid_ts), dtype=bool)
@@ -384,8 +388,8 @@ def main() -> None:
                     "memory_norm": round(float(mem_grid[i]), 5),
                     "p95_latency_ms": round(float(p95_crit[i]), 3),
                     "p50_latency_ms": round(float(p50_crit[i]), 3),
-                    "latency_slo_ms": round(float(LATENCY_SLO_MS), 2),
-                    "latency_norm": normalize_latency(float(p95_crit[i]), LATENCY_SLO_MS, decimals=5),
+                    "latency_slo_ms": round(float(experiment_slo_ms), 2),
+                    "latency_norm": normalize_latency(float(p95_crit[i]), experiment_slo_ms, decimals=5),
                     "error_rate": round(float(err_grid[i]), 5),
                     # Separate infrastructure diagnostic signals (not mixed into request error_rate)
                     "diag_oom_events_rate": round(float(diag_oom_rate[i]), 5),

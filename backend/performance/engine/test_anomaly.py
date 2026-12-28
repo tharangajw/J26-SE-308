@@ -1201,9 +1201,9 @@ def test_training_pipeline_and_live_inference_produce_identical_feature_vectors(
         det = AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json"))
         orig_predict = det.predict
 
-        def spy_predict(vec, uptime=120.0, record_for_training=True):
+        def spy_predict(vec, uptime=120.0, record_for_training=True, **kwargs):
             captured_vectors.append(list(vec))
-            return orig_predict(vec, uptime, record_for_training=False)
+            return orig_predict(vec, uptime, record_for_training=False, **kwargs)
 
         engine = PScoreAndRecommendationEngine(
             detector=det,
@@ -1242,6 +1242,226 @@ def test_training_pipeline_and_live_inference_produce_identical_feature_vectors(
     assert eval_res["serviceEvaluations"][0]["diagnostics"]["oomEvents"] == 2.0
     assert eval_res["serviceEvaluations"][0]["diagnostics"]["networkPacketDrops"] == 10.0
     assert eval_res["serviceEvaluations"][0]["normalizationProfile"]["latencySloMs"] == 200.0
+
+
+def test_healthy_nominal_demo_vectors_never_trigger_false_anomaly_and_slo_derivation():
+    from feature_normalizer import derive_service_latency_slo, normalize_latency
+
+    # DeathStarBench end-to-end baseline (180ms) derives 720ms SLO -> normal lands at 0.25 (not saturated at 1.0)
+    dsb_slo = derive_service_latency_slo(180.0, min_slo_ms=200.0)
+    assert dsb_slo == 720.0
+    assert normalize_latency(180.0, dsb_slo) == 0.25
+    assert normalize_latency(540.0, dsb_slo) == 0.75
+
+    # Fast live microservice baseline (30ms) keeps 200ms floor SLO -> normal lands at 0.15
+    live_slo = derive_service_latency_slo(30.0, min_slo_ms=200.0)
+    assert live_slo == 200.0
+    assert normalize_latency(30.0, live_slo) == 0.15
+
+    # Even against the currently deployed DeathStarBench artifact, normal & idle demo vectors must NOT be anomalies
+    deployed = AnomalyDetectionService()
+    normal_chk = deployed.predict([0.20, 0.25, 0.12, 0.00], pod_uptime_sec=300.0, record_for_training=False)
+    idle_chk = deployed.predict([0.05, 0.08, 0.04, 0.00], pod_uptime_sec=300.0, record_for_training=False)
+    spike_chk = deployed.predict([0.95, 0.90, 0.85, 0.15], pod_uptime_sec=300.0, record_for_training=False)
+    startup_chk = deployed.predict([0.95, 0.90, 0.85, 0.15], pod_uptime_sec=40.0, record_for_training=False)
+
+    assert normal_chk["is_anomaly"] is False
+    assert normal_chk["anomaly_score"] == 0.0
+    assert idle_chk["is_anomaly"] is False
+    assert idle_chk["anomaly_score"] == 0.0
+    assert spike_chk["is_anomaly"] is True
+    assert spike_chk["anomaly_score"] > 0.3
+    assert startup_chk["is_anomaly"] is False
+    assert startup_chk["prefiltered"] is True
+
+
+def test_versioned_normalization_schema_validation_between_training_and_inference():
+    import pickle
+    from feature_normalizer import (
+        SCHEMA_FEATURES,
+        SCHEMA_VERSION,
+        load_normalization_schema,
+    )
+
+    schema = load_normalization_schema()
+    assert schema["schema_version"] == "1.0"
+    assert schema["features"] == [
+        "cpu_utilization",
+        "memory_utilization",
+        "p95_latency_ratio",
+        "request_error_rate",
+    ]
+    assert schema["normalization"] == {
+        "cpu": "usage_over_limit",
+        "memory": "usage_over_limit",
+        "latency": "p95_over_slo",
+        "error": "failed_over_total",
+    }
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        storage_path = os.path.join(temp_dir, "samples.json")
+        model_path = os.path.join(temp_dir, "model.pkl")
+
+        svc = AnomalyDetectionService(storage_path=storage_path, model_path=model_path)
+        svc._fit_on_samples(np.array([[0.15, 0.20, 0.12, 0.0], [0.25, 0.30, 0.20, 0.01]]))
+        svc.save_trained_artifact(model_path=model_path, trained_samples_count=2)
+
+        # Matching schema loads cleanly and marks schema_validated=True
+        reloaded = AnomalyDetectionService(storage_path=storage_path, model_path=model_path, strict_schema=True)
+        assert reloaded.schema_validated is True
+        assert reloaded.loaded_artifact_schema_version == SCHEMA_VERSION
+        assert reloaded.model_source == "deathstarbench_trained"
+
+        # Tamper artifact with mismatched schema_version -> MUST be rejected
+        with open(model_path, "rb") as f:
+            art = pickle.load(f)
+        art["schema_version"] = "2.0"
+        with open(model_path, "wb") as f:
+            pickle.dump(art, f)
+
+        mismatched = AnomalyDetectionService(storage_path=storage_path, model_path=model_path)
+        assert mismatched.schema_validated is False
+        assert mismatched.schema_mismatch_reason is not None
+        assert "2.0" in mismatched.schema_mismatch_reason
+        assert mismatched.model_source != "deathstarbench_trained"
+
+        # Tamper artifact with swapped feature order -> MUST be rejected
+        art["schema_version"] = SCHEMA_VERSION
+        art["features"] = list(reversed(SCHEMA_FEATURES))
+        with open(model_path, "wb") as f:
+            pickle.dump(art, f)
+
+        wrong_order = AnomalyDetectionService(storage_path=storage_path, model_path=model_path)
+        assert wrong_order.schema_validated is False
+        assert wrong_order.schema_mismatch_reason is not None
+        assert "Feature order mismatch" in wrong_order.schema_mismatch_reason
+
+
+def test_strict_model_input_validation_and_missing_telemetry_protection():
+    import pytest
+    from feature_normalizer import FeatureNormalizer, SCHEMA_FEATURES
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        svc = AnomalyDetectionService(storage_path=os.path.join(temp_dir, "samples.json"))
+
+        # 1. Missing features / wrong count
+        with pytest.raises(ValueError, match="exactly 4 features"):
+            svc.predict([0.2, 0.3, 0.1], pod_uptime_sec=300.0)
+
+        # 2. NaN & Infinity rejected
+        with pytest.raises(ValueError, match="non-finite"):
+            svc.predict([float("nan"), 0.2, 0.1, 0.0], pod_uptime_sec=300.0)
+        with pytest.raises(ValueError, match="non-finite"):
+            svc.predict([0.2, float("inf"), 0.1, 0.0], pod_uptime_sec=300.0)
+
+        # 3. Negative or unexpected out-of-range ratios rejected
+        with pytest.raises(ValueError, match="outside valid bounds"):
+            svc.predict([-0.1, 0.2, 0.1, 0.0], pod_uptime_sec=300.0)
+        with pytest.raises(ValueError, match="outside valid bounds"):
+            svc.predict([0.2, 1.4, 0.1, 0.0], pod_uptime_sec=300.0)
+
+        # 4. Wrong feature order rejected
+        with pytest.raises(ValueError, match="Feature order mismatch"):
+            svc.predict(
+                [0.2, 0.3, 0.1, 0.0],
+                pod_uptime_sec=300.0,
+                feature_names=list(reversed(SCHEMA_FEATURES)),
+            )
+
+        # 5. Schema version mismatch rejected
+        with pytest.raises(ValueError, match="Schema version mismatch"):
+            svc.predict([0.2, 0.3, 0.1, 0.0], pod_uptime_sec=300.0, schema_version="9.9")
+
+        # 6. Named dict accepted in canonical training order
+        named_res = svc.predict(
+            {
+                "request_error_rate": 0.0,
+                "p95_latency_ratio": 0.12,
+                "memory_utilization": 0.25,
+                "cpu_utilization": 0.20,
+            },
+            pod_uptime_sec=300.0,
+            record_for_training=False,
+        )
+        assert named_res["input_valid"] is True
+        assert named_res["is_anomaly"] is False
+
+        # 7. Missing telemetry MUST NOT silently zero-fill and hide anomalies
+        normalizer = FeatureNormalizer()
+        incomplete_snap = {
+            "serviceId": "order-service",
+            "prometheus": {
+                "cpuUsageMillicores": 400.0,
+                "memoryUsageMB": None,  # Missing RAM telemetry!
+                "p95LatencyMs": None,   # Missing Latency telemetry!
+            },
+            "loki": {},
+            "k8s": {"podReplicaCount": 1, "uptimeSeconds": 300},
+        }
+        norm = normalizer.normalize_snapshot("order-service", incomplete_snap)
+        assert norm.telemetry_complete is False
+        assert "memory_utilization" in norm.missing_features
+        assert "p95_latency_ratio" in norm.missing_features
+
+        ml_res = svc.predict(
+            norm.feature_vector,
+            pod_uptime_sec=300.0,
+            missing_features=norm.missing_features,
+        )
+        assert ml_res["status"] == "INCOMPLETE_TELEMETRY"
+        assert ml_res["input_valid"] is False
+        assert ml_res["anomaly_score"] is None
+        assert "memory_utilization" in ml_res["missing_features"]
+
+
+def test_weekly_retraining_enforces_same_schema_and_persists_versioned_envelope():
+    import pickle
+    from feature_normalizer import SCHEMA_FEATURES, SCHEMA_VERSION
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        storage_path = os.path.join(temp_dir, "samples.json")
+        model_path = os.path.join(temp_dir, "model.pkl")
+
+        svc = AnomalyDetectionService(storage_path=storage_path, model_path=model_path)
+
+        # Reject invalid / mismatched schema samples from entering retraining buffer
+        assert svc.record_real_telemetry_sample([0.2, 0.2, 0.1, 0.0], 300.0, schema_version="0.9") is False
+        assert svc.record_real_telemetry_sample([float("nan"), 0.2, 0.1, 0.0], 300.0) is False
+        assert svc.record_real_telemetry_sample([-0.5, 0.2, 0.1, 0.0], 300.0) is False
+        assert len(svc.real_training_samples) == 0
+
+        # Feed 20 valid samples -> bootstrap fit + versioned persistence
+        for i in range(20):
+            accepted = svc.record_real_telemetry_sample(
+                [0.10 + i / 200.0, 0.20, 0.15, 0.0],
+                pod_uptime_sec=300.0,
+                schema_version=SCHEMA_VERSION,
+                feature_names=SCHEMA_FEATURES,
+            )
+            assert accepted is True
+
+        # Verify persisted training buffer uses versioned schema envelope
+        with open(storage_path, "r", encoding="utf-8") as f:
+            envelope = json.load(f)
+        assert envelope["schema_version"] == SCHEMA_VERSION
+        assert envelope["features"] == SCHEMA_FEATURES
+        assert len(envelope["samples"]) == 20
+
+        # Trigger 7-day weekly retrain and verify .pkl artifact keeps exact schema_version
+        svc._last_fit_at -= svc.retrain_interval_seconds
+        assert svc.record_real_telemetry_sample([0.22, 0.24, 0.18, 0.0], 300.0) is True
+        with open(model_path, "rb") as f:
+            artifact = pickle.load(f)
+        assert artifact["schema_version"] == SCHEMA_VERSION
+        assert artifact["features"] == SCHEMA_FEATURES
+        assert artifact["model_source"] == "online_weekly_retrained"
+
+        # If storage file has an old schema version, reload MUST discard incompatible samples
+        envelope["schema_version"] = "0.5"
+        with open(storage_path, "w", encoding="utf-8") as f:
+            json.dump(envelope, f)
+        reloaded = AnomalyDetectionService(storage_path=storage_path)
+        assert reloaded.real_training_samples == []
 
 
 if __name__ == "__main__":

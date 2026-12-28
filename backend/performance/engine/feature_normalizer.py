@@ -22,28 +22,172 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-CANONICAL_FEATURE_COLUMNS = [
-    "cpu_norm",
-    "memory_norm",
-    "latency_norm",
-    "error_rate",
+DEFAULT_SCHEMA_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "config",
+    "normalization_schema.json",
+)
+
+
+def load_normalization_schema(schema_path: Optional[str] = None) -> Dict[str, Any]:
+    """Loads the external versioned normalization schema JSON (Single Source of Truth)."""
+    path = schema_path or os.environ.get("NORMALIZATION_SCHEMA_PATH") or DEFAULT_SCHEMA_PATH
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not data.get("schema_version") or not isinstance(data.get("features"), list):
+        raise ValueError(f"Invalid normalization schema file: {path}")
+    return data
+
+
+_ACTIVE_SCHEMA = load_normalization_schema()
+SCHEMA_VERSION: str = str(_ACTIVE_SCHEMA["schema_version"])
+SCHEMA_FEATURES: List[str] = [str(f) for f in _ACTIVE_SCHEMA["features"]]
+NORMALIZATION_SPEC: Dict[str, str] = {
+    str(k): str(v) for k, v in (_ACTIVE_SCHEMA.get("normalization") or {}).items()
+}
+DATASET_COLUMN_ALIASES: Dict[str, str] = {
+    str(k): str(v) for k, v in (_ACTIVE_SCHEMA.get("dataset_column_aliases") or {}).items()
+}
+CANONICAL_FEATURE_COLUMNS: List[str] = [
+    DATASET_COLUMN_ALIASES.get(feat, feat) for feat in SCHEMA_FEATURES
 ]
 
+_SCHEMA_DEFAULTS = _ACTIVE_SCHEMA.get("defaults") or {}
+_SCHEMA_VALIDATION = _ACTIVE_SCHEMA.get("validation") or {}
+
 DEFAULT_CPU_LIMIT_MILLICORES = float(
-    os.environ.get("DEFAULT_CPU_LIMIT_MILLICORES", "1000.0")
+    os.environ.get(
+        "DEFAULT_CPU_LIMIT_MILLICORES",
+        str(_SCHEMA_DEFAULTS.get("cpuLimitMillicores", 1000.0)),
+    )
 )
 DEFAULT_MEMORY_LIMIT_MB = float(
-    os.environ.get("DEFAULT_MEMORY_LIMIT_MB", "512.0")
+    os.environ.get(
+        "DEFAULT_MEMORY_LIMIT_MB",
+        str(_SCHEMA_DEFAULTS.get("memoryLimitMB", 512.0)),
+    )
 )
 DEFAULT_LATENCY_SLO_MS = float(
-    os.environ.get("DEFAULT_LATENCY_SLO_MS", "200.0")
+    os.environ.get(
+        "DEFAULT_LATENCY_SLO_MS",
+        str(_SCHEMA_DEFAULTS.get("latencySloMs", 200.0)),
+    )
 )
+SLO_BASELINE_MULTIPLIER = float(
+    os.environ.get(
+        "SLO_BASELINE_MULTIPLIER",
+        str(_SCHEMA_DEFAULTS.get("sloBaselineMultiplier", 4.0)),
+    )
+)
+RATIO_MIN = float(_SCHEMA_VALIDATION.get("min_ratio", 0.0))
+RATIO_MAX = float(_SCHEMA_VALIDATION.get("max_ratio", 1.0))
+NOMINAL_HEALTHY_BOUNDS: List[float] = [
+    float(v)
+    for v in (_SCHEMA_VALIDATION.get("nominal_healthy_bounds") or [0.35, 0.35, 0.35, 0.02])
+]
+
+
+def validate_schema_compatibility(
+    artifact_schema_version: Optional[str],
+    artifact_features: Optional[Sequence[str]] = None,
+    expected_schema_version: str = SCHEMA_VERSION,
+    expected_features: Sequence[str] = SCHEMA_FEATURES,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates that a training model artifact or persisted training buffer uses the exact same
+    schema_version and feature order as the live inference pipeline.
+    """
+    if artifact_schema_version is not None and str(artifact_schema_version) != str(expected_schema_version):
+        return (
+            False,
+            f"Schema version mismatch: artifact='{artifact_schema_version}' != pipeline='{expected_schema_version}'",
+        )
+    if artifact_features is not None:
+        art_list = [str(f) for f in artifact_features]
+        exp_list = [str(f) for f in expected_features]
+        alias_list = [DATASET_COLUMN_ALIASES.get(f, f) for f in exp_list]
+        if art_list != exp_list and art_list != alias_list:
+            return (
+                False,
+                f"Feature order mismatch: artifact={art_list} != expected={exp_list}",
+            )
+    return True, None
+
+
+def validate_feature_vector(
+    feature_input: Union[Sequence[Any], Dict[str, Any]],
+    feature_names: Optional[Sequence[str]] = None,
+    expected_features: Sequence[str] = SCHEMA_FEATURES,
+    min_ratio: float = RATIO_MIN,
+    max_ratio: float = RATIO_MAX,
+) -> List[float]:
+    """
+    Strictly validates a 4-dimensional model input vector before Isolation Forest inference or retraining:
+      1. All 4 features must be present (no missing telemetry silently hidden as 0.0).
+      2. Exact training feature order must match when feature_names are supplied.
+      3. Values must be numeric and finite (rejects None, NaN, +Inf, -Inf).
+      4. Ratios must fall within valid operational bounds [min_ratio, max_ratio] (rejects negative/unexpected ratios).
+    """
+    exp_list = [str(f) for f in expected_features]
+    alias_list = [DATASET_COLUMN_ALIASES.get(f, f) for f in exp_list]
+
+    if isinstance(feature_input, dict):
+        ordered: List[Any] = []
+        missing: List[str] = []
+        for canonical_name, alias_name in zip(exp_list, alias_list):
+            if canonical_name in feature_input:
+                val = feature_input[canonical_name]
+            elif alias_name in feature_input:
+                val = feature_input[alias_name]
+            else:
+                missing.append(canonical_name)
+                continue
+            if val is None:
+                missing.append(canonical_name)
+            else:
+                ordered.append(val)
+        if missing:
+            raise ValueError(
+                f"Missing required model input features: {', '.join(missing)}"
+            )
+        raw_values = ordered
+    else:
+        if feature_names is not None:
+            names_list = [str(n) for n in feature_names]
+            if names_list != exp_list and names_list != alias_list:
+                raise ValueError(
+                    f"Feature order mismatch: received {names_list}, expected {exp_list}"
+                )
+        raw_values = list(feature_input)
+        if len(raw_values) != len(exp_list):
+            raise ValueError(
+                f"Model input must contain exactly {len(exp_list)} features ({', '.join(exp_list)}); got {len(raw_values)}"
+            )
+
+    validated: List[float] = []
+    for idx, (fname, raw_val) in enumerate(zip(exp_list, raw_values)):
+        if raw_val is None or isinstance(raw_val, bool):
+            raise ValueError(f"Feature '{fname}' (index {idx}) is missing or non-numeric")
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Feature '{fname}' (index {idx}) is not a valid float: {raw_val!r}") from exc
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"Feature '{fname}' (index {idx}) contains non-finite value ({val})")
+        if val < min_ratio or val > max_ratio:
+            raise ValueError(
+                f"Feature '{fname}' (index {idx}) ratio {val} is outside valid bounds [{min_ratio}, {max_ratio}]"
+            )
+        validated.append(val)
+
+    return validated
 
 
 def _canonical_service_key(service_id: str) -> str:
@@ -114,6 +258,12 @@ class NormalizedFeatureResult:
     total_requests: float
     profile: ServiceNormalizationProfile
     diagnostics: DiagnosticSignals
+    schema_version: str = SCHEMA_VERSION
+    missing_features: Tuple[str, ...] = ()
+
+    @property
+    def telemetry_complete(self) -> bool:
+        return len(self.missing_features) == 0
 
     @property
     def feature_vector(self) -> List[float]:
@@ -124,11 +274,23 @@ class NormalizedFeatureResult:
             self.error_rate,
         ]
 
+    @property
+    def feature_dict(self) -> Dict[str, float]:
+        return dict(zip(SCHEMA_FEATURES, self.feature_vector))
+
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "schemaVersion": self.schema_version,
             "serviceId": self.service_id,
+            "telemetryComplete": self.telemetry_complete,
+            "missingFeatures": list(self.missing_features),
+            "featureOrder": list(SCHEMA_FEATURES),
             "featureVector": self.feature_vector,
             "features": {
+                "cpu_utilization": self.cpu_norm,
+                "memory_utilization": self.memory_norm,
+                "p95_latency_ratio": self.latency_norm,
+                "request_error_rate": self.error_rate,
                 "cpu_norm": self.cpu_norm,
                 "memory_norm": self.memory_norm,
                 "latency_norm": self.latency_norm,
@@ -180,6 +342,24 @@ def normalize_latency(
     slo = float(latency_slo_ms) if latency_slo_ms and float(latency_slo_ms) > 0.0 else DEFAULT_LATENCY_SLO_MS
     latency = max(0.0, float(p95_latency_ms or 0.0))
     return round(float(np.clip(latency / slo, 0.0, 1.0)), decimals)
+
+
+def derive_service_latency_slo(
+    baseline_p95_ms: float,
+    min_slo_ms: float = DEFAULT_LATENCY_SLO_MS,
+    multiplier: float = SLO_BASELINE_MULTIPLIER,
+) -> float:
+    """
+    Derives a workload-calibrated service latency SLO from a causal steady-state P95 baseline:
+      Latency_SLO = max(min_slo_ms, multiplier * baseline_p95_ms)
+    With multiplier=4.0, normal steady-state operation lands around ~0.25 of SLO across both
+    end-to-end DeathStarBench workflows and fast single-hop live microservices, preventing
+    ceiling saturation at 1.0 and avoiding train/inference distribution shift.
+    """
+    floor = max(1.0, float(min_slo_ms or DEFAULT_LATENCY_SLO_MS))
+    base = max(0.0, float(baseline_p95_ms or 0.0))
+    mult = max(1.0, float(multiplier or SLO_BASELINE_MULTIPLIER))
+    return round(max(floor, base * mult), 2)
 
 
 def normalize_error_rate(
@@ -261,19 +441,54 @@ class FeatureNormalizer:
 
     def __init__(
         self,
-        default_cpu_limit_millicores: float = DEFAULT_CPU_LIMIT_MILLICORES,
-        default_memory_limit_mb: float = DEFAULT_MEMORY_LIMIT_MB,
-        default_latency_slo_ms: float = DEFAULT_LATENCY_SLO_MS,
+        default_cpu_limit_millicores: Optional[float] = None,
+        default_memory_limit_mb: Optional[float] = None,
+        default_latency_slo_ms: Optional[float] = None,
         service_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
         config_path: Optional[str] = None,
+        schema_path: Optional[str] = None,
     ) -> None:
+        schema = load_normalization_schema(schema_path)
+        self.schema_version: str = str(schema["schema_version"])
+        self.feature_order: List[str] = [str(f) for f in schema["features"]]
+        self.normalization_spec: Dict[str, str] = {
+            str(k): str(v) for k, v in (schema.get("normalization") or {}).items()
+        }
+        schema_defaults = schema.get("defaults") or {}
+        schema_validation = schema.get("validation") or {}
+        self.ratio_min: float = float(schema_validation.get("min_ratio", RATIO_MIN))
+        self.ratio_max: float = float(schema_validation.get("max_ratio", RATIO_MAX))
+        self.nominal_healthy_bounds: List[float] = [
+            float(v)
+            for v in (schema_validation.get("nominal_healthy_bounds") or NOMINAL_HEALTHY_BOUNDS)
+        ]
+
+        cpu_def = (
+            float(default_cpu_limit_millicores)
+            if default_cpu_limit_millicores is not None
+            else float(schema_defaults.get("cpuLimitMillicores", DEFAULT_CPU_LIMIT_MILLICORES))
+        )
+        mem_def = (
+            float(default_memory_limit_mb)
+            if default_memory_limit_mb is not None
+            else float(schema_defaults.get("memoryLimitMB", DEFAULT_MEMORY_LIMIT_MB))
+        )
+        slo_def = (
+            float(default_latency_slo_ms)
+            if default_latency_slo_ms is not None
+            else float(schema_defaults.get("latencySloMs", DEFAULT_LATENCY_SLO_MS))
+        )
+
         self.default_profile = ServiceNormalizationProfile(
-            cpu_limit_millicores=max(1.0, float(default_cpu_limit_millicores)),
-            memory_limit_mb=max(1.0, float(default_memory_limit_mb)),
-            latency_slo_ms=max(1.0, float(default_latency_slo_ms)),
-            source="default",
+            cpu_limit_millicores=max(1.0, cpu_def),
+            memory_limit_mb=max(1.0, mem_def),
+            latency_slo_ms=max(1.0, slo_def),
+            source=f"schema_v{self.schema_version}",
         )
         self._service_profiles: Dict[str, ServiceNormalizationProfile] = {}
+
+        if isinstance(schema.get("services"), dict) and schema["services"]:
+            self._ingest_profile_dict(schema["services"], source=f"schema_v{self.schema_version}")
 
         # 1. Load optional JSON config file if present
         default_cfg_path = os.path.join(
@@ -441,6 +656,7 @@ class FeatureNormalizer:
         live_memory_limit_mb: Optional[float] = None,
         live_latency_slo_ms: Optional[float] = None,
         diagnostics: Optional[DiagnosticSignals] = None,
+        missing_features: Optional[Sequence[str]] = None,
         decimals: int = 4,
     ) -> NormalizedFeatureResult:
         """Normalizes raw metrics into the canonical 4D vector using per-service limits & SLO."""
@@ -472,7 +688,19 @@ class FeatureNormalizer:
             total_requests=max(0.0, float(total_requests or 0.0)),
             profile=profile,
             diagnostics=diagnostics or DiagnosticSignals(),
+            schema_version=self.schema_version,
+            missing_features=tuple(missing_features or ()),
         )
+
+    @staticmethod
+    def _is_valid_number(value: Any) -> bool:
+        if value is None or isinstance(value, bool):
+            return False
+        try:
+            fval = float(value)
+        except (TypeError, ValueError):
+            return False
+        return not (math.isnan(fval) or math.isinf(fval))
 
     def normalize_snapshot(
         self,
@@ -485,20 +713,40 @@ class FeatureNormalizer:
     ) -> NormalizedFeatureResult:
         """
         Extracts and normalizes the canonical 4D vector from a Telemetry Collector
-        RawTelemetrySnapshot while separating OOM/packet-drop/log diagnostics.
+        RawTelemetrySnapshot while separating OOM/packet-drop/log diagnostics
+        and explicitly recording any missing required telemetry features (never
+        silently hiding missing metrics as 0.0).
         """
         prom = snapshot.get("prometheus") or {}
         loki = snapshot.get("loki") or {}
         k8s = snapshot.get("k8s") or {}
         raw_diag = prom.get("diagnostics") or snapshot.get("diagnostics") or {}
 
-        cpu_usage = float(prom.get("cpuUsageMillicores") or 0.0)
-        mem_usage = float(prom.get("memoryUsageMB") or 0.0)
-        p95_ms = (
-            float(p95_latency_override_ms)
-            if p95_latency_override_ms is not None
-            else float(prom.get("p95LatencyMs") or prom.get("avgResponseTimeMs") or 0.0)
-        )
+        missing_features: List[str] = []
+
+        raw_cpu = prom.get("cpuUsageMillicores")
+        if self._is_valid_number(raw_cpu):
+            cpu_usage = float(raw_cpu)
+        else:
+            cpu_usage = 0.0
+            missing_features.append(self.feature_order[0])
+
+        raw_mem = prom.get("memoryUsageMB")
+        if self._is_valid_number(raw_mem):
+            mem_usage = float(raw_mem)
+        else:
+            mem_usage = 0.0
+            missing_features.append(self.feature_order[1])
+
+        if p95_latency_override_ms is not None and self._is_valid_number(p95_latency_override_ms):
+            p95_ms = float(p95_latency_override_ms)
+        elif self._is_valid_number(prom.get("p95LatencyMs")):
+            p95_ms = float(prom.get("p95LatencyMs"))
+        elif self._is_valid_number(prom.get("avgResponseTimeMs")):
+            p95_ms = float(prom.get("avgResponseTimeMs"))
+        else:
+            p95_ms = 0.0
+            missing_features.append(self.feature_order[2])
 
         # Prefer live Kubernetes/Docker limits reported in k8s or prometheus snapshot
         live_cpu_limit = (
@@ -515,8 +763,21 @@ class FeatureNormalizer:
         )
 
         # Request-based Error Rate: FailedRequests / TotalRequests (strictly HTTP requests)
-        prom_failed = float(prom.get("failedRequests") or 0.0)
-        prom_total = float(prom.get("totalRequests") or 0.0)
+        raw_failed = prom.get("failedRequests")
+        raw_total = prom.get("totalRequests")
+        if (raw_failed is not None and not self._is_valid_number(raw_failed)) or (
+            raw_total is not None and not self._is_valid_number(raw_total)
+        ):
+            missing_features.append(self.feature_order[3])
+            prom_failed = 0.0
+            prom_total = 0.0
+        else:
+            prom_failed = float(raw_failed or 0.0)
+            prom_total = float(raw_total or 0.0)
+            if prom_failed > 0.0 and prom_total <= 0.0 and float(extra_total_requests or 0.0) <= 0.0:
+                # Failed requests exist without total request denominator: mark missing instead of hiding as 0.0
+                missing_features.append(self.feature_order[3])
+
         failed_requests = max(0.0, prom_failed) + max(0.0, float(extra_failed_requests or 0.0))
         total_requests = max(0.0, prom_total) + max(0.0, float(extra_total_requests or 0.0))
 
@@ -541,6 +802,7 @@ class FeatureNormalizer:
             live_memory_limit_mb=float(live_mem_limit) if live_mem_limit else None,
             live_latency_slo_ms=float(live_latency_slo) if live_latency_slo else None,
             diagnostics=diagnostics,
+            missing_features=missing_features,
             decimals=decimals,
         )
 
@@ -623,13 +885,21 @@ class FeatureNormalizer:
 
     def get_config_summary(self) -> Dict[str, Any]:
         return {
+            "schema_version": self.schema_version,
+            "features": list(self.feature_order),
+            "datasetColumnAliases": dict(DATASET_COLUMN_ALIASES),
+            "normalization": dict(self.normalization_spec),
             "formulas": {
-                "cpu_norm": "clip(CPU_usage / CPU_limit, 0, 1)",
-                "memory_norm": "clip(RAM_usage / RAM_limit, 0, 1)",
-                "latency_norm": "clip(P95_latency / Latency_SLO, 0, 1)",
-                "error_rate": "clip(FailedRequests / TotalRequests, 0, 1)",
+                "cpu_utilization": "clip(CPU_usage / CPU_limit, 0, 1)",
+                "memory_utilization": "clip(RAM_usage / RAM_limit, 0, 1)",
+                "p95_latency_ratio": "clip(P95_latency / Latency_SLO, 0, 1)",
+                "request_error_rate": "clip(FailedRequests / TotalRequests, 0, 1)",
             },
-            "featureOrder": list(CANONICAL_FEATURE_COLUMNS),
+            "validation": {
+                "min_ratio": self.ratio_min,
+                "max_ratio": self.ratio_max,
+                "nominal_healthy_bounds": list(self.nominal_healthy_bounds),
+            },
             "diagnosticsSeparated": [
                 "oomEvents",
                 "networkPacketDrops",
