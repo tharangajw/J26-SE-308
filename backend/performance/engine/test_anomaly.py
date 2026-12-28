@@ -1464,5 +1464,111 @@ def test_weekly_retraining_enforces_same_schema_and_persists_versioned_envelope(
         assert reloaded.real_training_samples == []
 
 
+def test_causal_rolling_model_promotion_and_live_streaming_inference():
+    from feature_normalizer import CausalRollingCalibrator, FeatureNormalizer
+
+    calibrator = CausalRollingCalibrator(window_sec=30.0, max_samples=6)
+    # 1. Steady normal traffic establishes causal baseline (~0.15 CPU, ~0.20 RAM, 20ms P95, 15ms P50)
+    v1 = calibrator.observe("orders", cpu_norm=0.15, mem_norm=0.20, p95_ms=20.0, p50_ms=15.0, uptime_sec=200.0, now_sec=1000.0)
+    assert all(0.0 <= x <= 0.35 for x in v1)
+
+    # 2. Sudden 4x spike drives causal relative features high without poisoning baseline
+    v_spike = calibrator.observe("orders", cpu_norm=0.75, mem_norm=0.80, p95_ms=180.0, p50_ms=40.0, uptime_sec=235.0, now_sec=1035.0)
+    assert v_spike[0] > 0.70  # cpu_rel_norm_roll elevated
+    assert v_spike[1] > 0.70  # mem_rel_norm_roll elevated
+    assert v_spike[2] > 0.70  # lat_rel_norm_roll elevated
+    assert calibrator.get_baseline("orders")["cpu"] < 0.25  # baseline not poisoned
+
+    # 3. Promote Causal Baseline-Calibrated model into deployed artifact & verify live reload + PScore routing
+    with tempfile.TemporaryDirectory() as temp_dir:
+        storage_path = os.path.join(temp_dir, "samples.json")
+        model_path = os.path.join(temp_dir, "promoted_model.pkl")
+
+        np.random.seed(42)
+        canon_normal = np.column_stack([
+            np.random.uniform(0.08, 0.32, 200),
+            np.random.uniform(0.10, 0.32, 200),
+            np.random.uniform(0.05, 0.30, 200),
+            np.zeros(200),
+        ])
+        causal_normal = np.column_stack([
+            np.random.uniform(0.15, 0.32, 200),
+            np.random.uniform(0.15, 0.32, 200),
+            np.random.uniform(0.05, 0.22, 200),
+            np.random.uniform(0.02, 0.15, 200),
+        ])
+
+        live_svc = AnomalyDetectionService(contamination=0.10, storage_path=storage_path, model_path=model_path)
+        live_svc._fit_on_samples(canon_normal)
+
+        causal_svc = AnomalyDetectionService(contamination=0.15, storage_path=os.path.join(temp_dir, "causal.json"))
+        causal_svc._fit_on_samples(causal_normal)
+
+        live_svc.attach_causal_rolling_model(causal_svc, promoted_model_type="causal_rolling_promoted")
+        live_svc.save_trained_artifact(
+            model_path=model_path,
+            trained_samples_count=len(canon_normal),
+            model_source="deathstarbench_causal_rolling_promoted",
+        )
+
+        # Reload artifact as server.py does on boot
+        reloaded = AnomalyDetectionService(storage_path=storage_path, model_path=model_path, strict_schema=True)
+        assert reloaded.schema_validated is True
+        assert reloaded.has_causal_rolling_model is True
+        assert reloaded.promoted_model_type == "causal_rolling_promoted"
+
+        # Verify PScoreAndRecommendationEngine routes live telemetry through promoted causal rolling model
+        engine = PScoreAndRecommendationEngine(
+            detector=reloaded,
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+            normalizer=FeatureNormalizer(),
+        )
+        # Seed healthy baseline for order-service
+        engine.causal_calibrator.observe("order-service", 0.15, 0.20, 20.0, 15.0, uptime_sec=200.0, now_sec=1000.0)
+
+        spike_snapshot = {
+            "serviceId": "order-service",
+            "prometheus": {
+                "cpuUsageMillicores": 850.0,
+                "memoryUsageMB": 440.0,
+                "avgResponseTimeMs": 60.0,
+                "p95LatencyMs": 190.0,
+                "p99LatencyMs": 260.0,
+                "rps": 50.0,
+                "failedRequests": 0.0,
+                "totalRequests": 1000.0,
+            },
+            "loki": {"errorCount": 0, "totalCount": 100},
+            "k8s": {
+                "podReplicaCount": 1,
+                "hpaTriggerEvents": 0,
+                "podSpinUpLagSec": 5.0,
+                "uptimeSeconds": 300.0,
+            },
+            "sources": {"prometheus": True, "loki": True, "jaeger": False, "kubernetes": True},
+        }
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["order-service"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {"snapshots": [spike_snapshot]}
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [{"serviceId": "order-service", "driftScore": 0.4, "hasTelemetry": True}],
+                    "fanOutTopologyAnalysis": [{"serviceId": "order-service", "attenuatedFanOutScore": 0.1, "hasTelemetry": True}],
+                }
+            return {}
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            eval_res = engine.evaluate_cluster_pscore(requested_services=["order-service"])
+
+        svc_eval = eval_res["serviceEvaluations"][0]
+        assert svc_eval["mlInferenceMode"] == "causal_rolling_promoted"
+        assert svc_eval["signals"]["isAnomaly"] is True
+        assert svc_eval["signals"]["anomalyScore"] > 0.3
+
+
 if __name__ == "__main__":
     test_anomaly_detection()

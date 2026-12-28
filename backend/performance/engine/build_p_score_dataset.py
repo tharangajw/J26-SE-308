@@ -14,6 +14,7 @@ if SCRIPT_DIR not in sys.path:
 
 from feature_normalizer import (
     DEFAULT_LATENCY_SLO_MS,
+    compute_causal_relative_features,
     derive_service_latency_slo,
     normalize_cpu,
     normalize_error_rate,
@@ -358,20 +359,17 @@ def main() -> None:
 
         for i in eval_indices:
             t_curr = float(grid_ts[i])
-            # Relative causal ratios mapped to [0, 1]: normal (~1.0x) -> ~0.15, 3x+ spike -> ~1.0
-            cpu_ratio = float(cpu_grid[i]) / base_cpu
-            mem_ratio = float(mem_grid[i]) / base_mem
-            p95_ratio = float(p95_crit[i]) / base_p95
-            p50_ratio = float(p50_crit[i]) / base_p50
-
-            cpu_rel_norm = float(np.clip((cpu_ratio - 0.5) / 2.0, 0.0, 1.0))
-            mem_rel_norm = float(np.clip((mem_ratio - 0.5) / 2.0, 0.0, 1.0))
-            # Combine P50 & P95 relative shift for clean tail-latency sensitivity
-            lat_rel_norm = float(
-                np.clip(((0.5 * p50_ratio + 0.5 * p95_ratio) - 0.8) / 2.2, 0.0, 1.0)
-            )
-            tail_amp_norm = float(
-                np.clip((float(p95_crit[i]) / max(1.0, float(p50_crit[i])) - 1.0) / 5.0, 0.0, 1.0)
+            # Relative causal ratios via shared feature_normalizer (Single Source of Truth)
+            cpu_rel_norm, mem_rel_norm, lat_rel_norm, tail_amp_norm = compute_causal_relative_features(
+                cpu_norm=float(cpu_grid[i]),
+                mem_norm=float(mem_grid[i]),
+                p95_ms=float(p95_crit[i]),
+                p50_ms=float(p50_crit[i]),
+                base_cpu=base_cpu,
+                base_mem=base_mem,
+                base_p95=base_p95,
+                base_p50=base_p50,
+                decimals=5,
             )
 
             pod_uptime_sec = (

@@ -785,6 +785,18 @@ def record_live_traffic(
         decimals=4,
     )
     feature_vector = norm_res.feature_vector
+    causal_vec = (
+        pscore_engine.causal_calibrator.observe(
+            service_id,
+            cpu_norm=feature_vector[0],
+            mem_norm=feature_vector[1],
+            p95_ms=effective_p95_ms,
+            p50_ms=float(prom.get("avgResponseTimeMs") or effective_p95_ms),
+            uptime_sec=effective_uptime,
+        )
+        if norm_res.telemetry_complete and detector.has_causal_rolling_model
+        else None
+    )
     result = detector.predict(
         feature_vector,
         effective_uptime,
@@ -792,6 +804,7 @@ def record_live_traffic(
         feature_names=normalizer.feature_order,
         schema_version=normalizer.schema_version,
         missing_features=norm_res.missing_features if not norm_res.telemetry_complete else None,
+        causal_feature_vector=causal_vec,
     )
     result["service_id"] = service_id
     result["live_rps"] = round(effective_rps, 2)
@@ -841,6 +854,8 @@ def health_check():
         "status": "ONLINE",
         "model_trained": detector.is_trained,
         "model_source": detector.model_source,
+        "promoted_model_type": detector.promoted_model_type,
+        "causal_rolling_promoted": detector.has_causal_rolling_model,
         "schema_version": detector.schema_version,
         "loaded_artifact_schema_version": detector.loaded_artifact_schema_version,
         "schema_validated": detector.schema_validated,

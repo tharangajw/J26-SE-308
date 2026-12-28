@@ -105,19 +105,23 @@ def attach_causal_experiment_slos(df: pd.DataFrame) -> pd.DataFrame:
 def add_causal_rolling_features(df: pd.DataFrame, window_buckets: int = 6) -> pd.DataFrame:
     """
     Applies a strictly causal (past-only) rolling mean per experiment_id
-    (6 x 5s = 30s rolling window), matching online streaming evaluation with zero future leakage.
+    (6 x 5s = 30s rolling window) to BOTH canonical 4D features and causal baseline-calibrated
+    relative features, matching online streaming evaluation with zero future leakage.
     """
     out = df.copy()
     if "timestamp" in out.columns:
         out = out.sort_values(["experiment_id", "timestamp"]).reset_index(drop=True)
 
-    cols = ["cpu_rel_norm", "mem_rel_norm", "lat_rel_norm", "tail_amp_norm"]
-    if set(cols).issubset(out.columns):
-        for c in cols:
-            out[f"{c}_roll"] = (
-                out.groupby("experiment_id")[c]
-                .transform(lambda s: s.rolling(window=window_buckets, min_periods=1).mean())
-            )
+    for col_group in (
+        list(CANONICAL_FEATURE_COLUMNS),
+        ["cpu_rel_norm", "mem_rel_norm", "lat_rel_norm", "tail_amp_norm"],
+    ):
+        if set(col_group).issubset(out.columns):
+            for c in col_group:
+                out[f"{c}_roll"] = (
+                    out.groupby("experiment_id")[c]
+                    .transform(lambda s: s.rolling(window=window_buckets, min_periods=1).mean())
+                )
     return out
 
 
@@ -348,15 +352,20 @@ def main() -> None:
     test_exps = int(test_df["experiment_id"].nunique())
     print(f"      Train experiments: {train_exps} | Test experiments: {test_exps}", flush=True)
 
-    print("\n[3/5] Training & Evaluating Production 4D Model [cpu_norm, memory_norm, latency_norm, error_rate]...", flush=True)
+    print("\n[3/5] Tuning & Evaluating Canonical 4D 30s-Rolling Model [cpu_norm_roll, memory_norm_roll, latency_norm_roll, error_rate_roll]...", flush=True)
+    canon_roll_cols = [f"{c}_roll" for c in CANONICAL_FEATURE_COLUMNS]
+    mode1_cols = canon_roll_cols if set(canon_roll_cols).issubset(df.columns) else list(CANONICAL_FEATURE_COLUMNS)
+    mode1_candidates = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30]
+    best_c_mode1 = select_best_contamination_on_train_only(train_df, mode1_cols, mode1_candidates)
     live_service, X_train_live, raw_summary = run_evaluation(
-        "Mode 1 (Deployed Live Contract): Shared-Normalized 5s Features [cpu_norm, memory_norm, latency_norm, error_rate]",
+        "Mode 1 (Canonical 4D 30s-Rolling Tuned): [cpu_norm_roll, memory_norm_roll, latency_norm_roll, error_rate_roll]",
         train_df,
         test_df,
-        list(CANONICAL_FEATURE_COLUMNS),
-        contamination=0.05,
+        mode1_cols,
+        contamination=best_c_mode1,
     )
 
+    causal_service = None
     causal_summary = None
     roll_cols = [
         "cpu_rel_norm_roll",
@@ -365,38 +374,55 @@ def main() -> None:
         "tail_amp_norm_roll",
     ]
     if set(roll_cols).issubset(df.columns):
-        print("\n[4/5] Tuning & Evaluating Causal 30s-Rolling Baseline-Calibrated Model...", flush=True)
+        print("\n[4/5] Tuning, Evaluating & Promoting Causal 30s-Rolling Baseline-Calibrated Model...", flush=True)
         candidates = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30]
         best_c = select_best_contamination_on_train_only(train_df, roll_cols, candidates)
-        _, _, causal_summary = run_evaluation(
-            "Mode 2: Causal Baseline-Calibrated + 30s Rolling Window (Tuned)",
+        causal_service, _, causal_summary = run_evaluation(
+            "Mode 2 (Promoted Live Streaming Model): Causal Baseline-Calibrated + 30s Rolling Window (Tuned)",
             train_df,
             test_df,
             roll_cols,
             contamination=best_c,
         )
+        # Promote Causal Baseline-Calibrated 30s-Rolling model into the deployed live bundle
+        live_service.attach_causal_rolling_model(
+            causal_service,
+            promoted_model_type="causal_rolling_promoted",
+        )
 
     # 5. Persist production artifacts for FastAPI AnomalyDetectionService
-    print("\n[5/5] Integrating trained model & benchmarks into backend/performance/engine/data/...", flush=True)
+    print("\n[5/5] Integrating promoted model & benchmarks into backend/performance/engine/data/...", flush=True)
     os.makedirs(DATA_DIR, exist_ok=True)
+
+    # Select primary deployed evaluation summary based on promoted live streaming model
+    if causal_summary is not None and causal_summary["f1Score"] >= raw_summary["f1Score"]:
+        deployed_eval = causal_summary
+        promoted_model_name = "causal_rolling_promoted"
+    else:
+        deployed_eval = raw_summary
+        promoted_model_name = "canonical_4d_rolling_tuned"
+        if causal_service is not None:
+            live_service.promoted_model_type = promoted_model_name
 
     benchmark_report = {
         "dataset": "DeathStarBench SocialNetwork Empirical Interference Dataset (5s Grid)",
         "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "splitStrategy": "GroupShuffleSplit 70% Train / 30% Test by experiment_id (Zero Data Leakage)",
+        "promotedModel": promoted_model_name,
         "normalizationArchitecture": normalizer.get_config_summary(),
         "totalRows": int(len(df)),
         "totalExperiments": int(df["experiment_id"].nunique()),
         "trainExperiments": train_exps,
         "testExperiments": test_exps,
-        "deployedModelEvaluation": raw_summary,
+        "deployedModelEvaluation": deployed_eval,
+        "canonicalRollingEvaluation": raw_summary,
         "causalRollingEvaluation": causal_summary,
     }
 
     live_service.save_trained_artifact(
         model_path=MODEL_ARTIFACT_PATH,
         trained_samples_count=len(X_train_live),
-        model_source="deathstarbench_trained",
+        model_source=f"deathstarbench_{promoted_model_name}",
         benchmark_report=benchmark_report,
         benchmark_path=BENCHMARK_JSON_PATH,
     )
@@ -425,13 +451,23 @@ def main() -> None:
     reloaded = AnomalyDetectionService()
     normal_chk = reloaded.predict([0.20, 0.25, 0.12, 0.0], pod_uptime_sec=300.0, record_for_training=False)
     spike_chk = reloaded.predict([0.95, 0.90, 0.85, 0.15], pod_uptime_sec=300.0, record_for_training=False)
+    causal_spike_chk = reloaded.predict(
+        [0.85, 0.80, 0.75, 0.0],
+        pod_uptime_sec=300.0,
+        record_for_training=False,
+        causal_feature_vector=[0.95, 0.90, 0.85, 0.60],
+    )
     startup_chk = reloaded.predict([0.95, 0.90, 0.85, 0.15], pod_uptime_sec=40.0, record_for_training=False)
 
     print("\n=== Live Reload Sanity Check ===")
-    print(f"  model_source:          {reloaded.model_source}")
-    print(f"  trained_samples_count: {reloaded.trained_samples_count:,}")
+    print(f"  model_source:            {reloaded.model_source}")
+    print(f"  promoted_model_type:     {reloaded.promoted_model_type}")
+    print(f"  causal_rolling_promoted: {reloaded.has_causal_rolling_model}")
+    print(f"  schema_validated:        {reloaded.schema_validated} (v{reloaded.schema_version})")
+    print(f"  trained_samples_count:   {reloaded.trained_samples_count:,}")
     print(f"  Normal [0.20,0.25,0.12,0.00] @300s  -> is_anomaly={normal_chk['is_anomaly']} (score={normal_chk['anomaly_score']})")
     print(f"  Spike  [0.95,0.90,0.85,0.15] @300s  -> is_anomaly={spike_chk['is_anomaly']} (score={spike_chk['anomaly_score']})")
+    print(f"  Causal [0.95,0.90,0.85,0.60] @300s  -> is_anomaly={causal_spike_chk['is_anomaly']} (mode={causal_spike_chk['inference_mode']}, score={causal_spike_chk['anomaly_score']})")
     print(f"  Startup[0.95,0.90,0.85,0.15] @40s   -> is_anomaly={startup_chk['is_anomaly']} (prefiltered={startup_chk['prefiltered']})")
     print(f"\nIntegration complete in {time.perf_counter() - overall_start:.2f}s!", flush=True)
 

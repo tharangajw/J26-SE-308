@@ -29,6 +29,19 @@
     "max_ratio": 1.0,
     "nominal_healthy_bounds": [0.35, 0.35, 0.35, 0.02]
   },
+  "causal_rolling": {
+    "enabled": true,
+    "window_seconds": 30.0,
+    "bucket_seconds": 5.0,
+    "window_buckets": 6,
+    "warmup_baseline_seconds": 90.0,
+    "features": [
+      "cpu_rel_norm_roll",
+      "mem_rel_norm_roll",
+      "lat_rel_norm_roll",
+      "tail_amp_norm_roll"
+    ]
+  },
   "diagnostics_separated": [
     "oomEvents",
     "networkPacketDrops",

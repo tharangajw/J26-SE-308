@@ -9,6 +9,7 @@ from sklearn.ensemble import IsolationForest
 from typing import Dict, Any, List, Optional, Sequence, Union
 from prefilter import PodStartupFilter
 from feature_normalizer import (
+    CAUSAL_ROLLING_FEATURES,
     NOMINAL_HEALTHY_BOUNDS,
     NORMALIZATION_SPEC,
     SCHEMA_FEATURES,
@@ -50,6 +51,12 @@ class AnomalyDetectionService:
             n_estimators=self.n_estimators,
             random_state=42,
         )
+        # Promoted Causal Baseline-Calibrated 30s-Rolling model for live streaming inference
+        self.causal_rolling_model: Optional[IsolationForest] = None
+        self.causal_baseline_medians = np.array([0.25, 0.25, 0.09, 0.08], dtype=float)
+        self.causal_contamination: Optional[float] = None
+        self.causal_feature_names: List[str] = list(CAUSAL_ROLLING_FEATURES)
+        self.promoted_model_type: str = "canonical_4d"
         self.prefilter = PodStartupFilter(startup_window_sec=90.0)
         self.is_trained = False
         self.model_source = "reference_lattice"
@@ -192,6 +199,24 @@ class AnomalyDetectionService:
                         self.contamination = float(
                             artifact.get("contamination", self.contamination)
                         )
+                        if artifact.get("causal_rolling_model") is not None:
+                            self.causal_rolling_model = artifact["causal_rolling_model"]
+                            self.causal_baseline_medians = np.array(
+                                artifact.get("causal_baseline_medians", [0.25, 0.25, 0.09, 0.08]),
+                                dtype=float,
+                            )
+                            self.causal_contamination = (
+                                float(artifact["causal_contamination"])
+                                if artifact.get("causal_contamination") is not None
+                                else None
+                            )
+                            self.promoted_model_type = str(
+                                artifact.get("promoted_model_type", "causal_rolling_promoted")
+                            )
+                        else:
+                            self.promoted_model_type = str(
+                                artifact.get("promoted_model_type", "canonical_4d")
+                            )
                         self.trained_samples_count = int(
                             artifact.get("trained_samples_count", len(self.real_training_samples))
                         )
@@ -248,6 +273,21 @@ class AnomalyDetectionService:
             self.loaded_artifact_schema_version = self.schema_version
             self.is_trained = True
 
+    @property
+    def has_causal_rolling_model(self) -> bool:
+        return self.causal_rolling_model is not None
+
+    def attach_causal_rolling_model(
+        self,
+        causal_service: "AnomalyDetectionService",
+        promoted_model_type: str = "causal_rolling_promoted",
+    ) -> None:
+        """Promotes a fitted Causal Baseline-Calibrated 30s-Rolling model for live streaming inference."""
+        self.causal_rolling_model = causal_service.model
+        self.causal_baseline_medians = np.array(causal_service.baseline_medians, dtype=float)
+        self.causal_contamination = float(causal_service.contamination)
+        self.promoted_model_type = promoted_model_type
+
     def save_trained_artifact(
         self,
         model_path: Optional[str] = None,
@@ -256,7 +296,7 @@ class AnomalyDetectionService:
         benchmark_report: Optional[Dict[str, Any]] = None,
         benchmark_path: Optional[str] = None,
     ) -> None:
-        """Persists the fitted Isolation Forest model stamped with schema_version & feature order."""
+        """Persists the fitted Isolation Forest model(s) stamped with schema_version & feature order."""
         target_model = model_path or self.model_path
         if target_model:
             os.makedirs(os.path.dirname(target_model), exist_ok=True)
@@ -268,10 +308,15 @@ class AnomalyDetectionService:
             payload = {
                 "schema_version": self.schema_version,
                 "features": list(self.schema_features),
+                "causal_features": list(self.causal_feature_names),
                 "normalization": dict(self.normalization_spec),
                 "model": self.model,
                 "baseline_medians": self.baseline_medians.tolist(),
                 "contamination": self.contamination,
+                "causal_rolling_model": self.causal_rolling_model,
+                "causal_baseline_medians": self.causal_baseline_medians.tolist(),
+                "causal_contamination": self.causal_contamination,
+                "promoted_model_type": self.promoted_model_type,
                 "trained_samples_count": count,
                 "model_source": model_source,
                 "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -407,22 +452,28 @@ class AnomalyDetectionService:
     # Implements Explainable AI (XAI) via single-feature ablation to determine percentage
     # contributions of CPU, RAM, latency, and error rate, identifying the root-cause driver.
     def compute_feature_attributions(
-        self, feature_vector: list, full_decision_score: float
+        self,
+        feature_vector: list,
+        full_decision_score: float,
+        model_override: Optional[IsolationForest] = None,
+        medians_override: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
         Explainable AI (XAI): Computes marginal feature attribution percentages
         by ablating each feature to its normal operational median and measuring
         the Isolation Forest decision-function shift + magnitude exceedance.
         """
+        active_model = model_override or self.model
+        active_medians = medians_override if medians_override is not None else self.baseline_medians
         vec = np.array(feature_vector, dtype=float)
         raw_impacts = np.zeros(4, dtype=float)
 
         for i in range(4):
             ablated = vec.copy()
-            ablated[i] = self.baseline_medians[i]
-            ablated_score = float(self.model.decision_function(ablated.reshape(1, -1))[0])
+            ablated[i] = active_medians[i]
+            ablated_score = float(active_model.decision_function(ablated.reshape(1, -1))[0])
             marginal_shift = max(0.0, ablated_score - full_decision_score)
-            exceedance = max(0.0, vec[i] - self.baseline_medians[i])
+            exceedance = max(0.0, vec[i] - active_medians[i])
             raw_impacts[i] = marginal_shift * 2.5 + exceedance + (vec[i] * 0.15)
 
         total = float(np.sum(raw_impacts))
@@ -456,6 +507,8 @@ class AnomalyDetectionService:
 
     # Predicts runtime anomalies after enforcing schema version match, strict 4D input validation,
     # missing-telemetry protection (never masking missing data as 0), and 90s startup suppression.
+    # Uses the promoted Causal Baseline-Calibrated 30s-Rolling model when causal_feature_vector
+    # is supplied by the live streaming pipeline, with canonical 4D fallback for direct API calls.
     def predict(
         self,
         feature_vector: Union[Sequence[Any], Dict[str, Any]],
@@ -464,6 +517,7 @@ class AnomalyDetectionService:
         feature_names: Optional[Sequence[str]] = None,
         schema_version: Optional[str] = None,
         missing_features: Optional[Sequence[str]] = None,
+        causal_feature_vector: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
         # Step 0A: Validate training/inference schema version & feature order compatibility
         ok, schema_err = validate_schema_compatibility(
@@ -483,6 +537,7 @@ class AnomalyDetectionService:
                 "anomaly_score": None,
                 "decision_function_score": None,
                 "status": "INCOMPLETE_TELEMETRY",
+                "inference_mode": "skipped_incomplete",
                 "input_valid": False,
                 "missing_features": missing_list,
                 "prefiltered": False,
@@ -503,10 +558,34 @@ class AnomalyDetectionService:
             expected_features=self.schema_features,
         )
 
-        X = np.array(validated_vec, dtype=float).reshape(1, -1)
-        decision_score = float(self.model.decision_function(X)[0])
-        raw_pred_is_outlier = bool(self.model.predict(X)[0] == -1)
-        attributions = self.compute_feature_attributions(validated_vec, decision_score)
+        use_causal_promoted = (
+            self.causal_rolling_model is not None and causal_feature_vector is not None
+        )
+        if use_causal_promoted:
+            validated_causal = validate_feature_vector(
+                causal_feature_vector,
+                expected_features=self.causal_feature_names,
+            )
+            X_causal = np.array(validated_causal, dtype=float).reshape(1, -1)
+            decision_score = float(self.causal_rolling_model.decision_function(X_causal)[0])
+            raw_pred_is_outlier = bool(self.causal_rolling_model.predict(X_causal)[0] == -1)
+            # Also catch severe HTTP 5xx request error surges from canonical feature[3]
+            if validated_vec[3] >= 0.10:
+                raw_pred_is_outlier = True
+                decision_score = min(decision_score, -float(validated_vec[3]))
+            attributions = self.compute_feature_attributions(
+                validated_causal,
+                decision_score,
+                model_override=self.causal_rolling_model,
+                medians_override=self.causal_baseline_medians,
+            )
+            inference_mode = "causal_rolling_promoted"
+        else:
+            X = np.array(validated_vec, dtype=float).reshape(1, -1)
+            decision_score = float(self.model.decision_function(X)[0])
+            raw_pred_is_outlier = bool(self.model.predict(X)[0] == -1)
+            attributions = self.compute_feature_attributions(validated_vec, decision_score)
+            inference_mode = "canonical_4d"
 
         # Step 1: Pre-filter check (Cao & Long 90s rule)
         if self.prefilter.is_in_startup_window(pod_uptime_sec):
@@ -526,6 +605,7 @@ class AnomalyDetectionService:
                 "anomaly_score": 0.0,
                 "decision_function_score": 0.0,
                 "status": "PREFILTERED_STARTUP",
+                "inference_mode": inference_mode,
                 "input_valid": True,
                 "missing_features": [],
                 "prefiltered": True,
@@ -547,6 +627,7 @@ class AnomalyDetectionService:
                 "anomaly_score": 0.0,
                 "decision_function_score": round(max(0.0, decision_score), 4),
                 "status": "NOMINAL",
+                "inference_mode": inference_mode,
                 "input_valid": True,
                 "missing_features": [],
                 "prefiltered": False,
@@ -576,11 +657,12 @@ class AnomalyDetectionService:
             "anomaly_score": round(norm_anomaly_score, 3),
             "decision_function_score": round(decision_score, 4),
             "status": "ANOMALY" if raw_pred_is_outlier else "NORMAL",
+            "inference_mode": inference_mode,
             "input_valid": True,
             "missing_features": [],
             "prefiltered": False,
             "schema_version": self.schema_version,
-            "reason": f"Isolation Forest Evaluation (Primary Driver: {attributions['dominantDriver']})",
+            "reason": f"Isolation Forest Evaluation ({inference_mode} · Primary Driver: {attributions['dominantDriver']})",
             "feature_attributions": attributions,
             "trained_samples_count": max(self.trained_samples_count, len(self.real_training_samples)),
             "model_source": self.model_source,

@@ -9,6 +9,7 @@ from typing import Dict, List, Any, Optional
 import numpy as np
 from isolation_forest import AnomalyDetectionService
 from feature_normalizer import (
+    CausalRollingCalibrator,
     FeatureNormalizer,
     get_default_normalizer,
 )
@@ -88,6 +89,7 @@ class PScoreAndRecommendationEngine:
         self.detector = detector
         self.collector_url = collector_url
         self.normalizer = normalizer or get_default_normalizer()
+        self.causal_calibrator = CausalRollingCalibrator()
         total_rubric = sum(PERF_RUBRIC_WEIGHTS.values())
         self.default_weights = {
             k: round(v / total_rubric, 4) for k, v in PERF_RUBRIC_WEIGHTS.items()
@@ -1760,11 +1762,26 @@ class PScoreAndRecommendationEngine:
                     )
                 else:
                     rolling_vec = self._rolling_anomaly_vector(svc_id, vec, uptime_sec)
+                    live_p95_for_causal = float(
+                        prom.get("p95LatencyMs") or prom.get("avgResponseTimeMs") or 0.0
+                    )
+                    live_p50_for_causal = float(
+                        prom.get("avgResponseTimeMs") or live_p95_for_causal
+                    )
+                    causal_vec = self.causal_calibrator.observe(
+                        svc_id,
+                        cpu_norm=vec[0],
+                        mem_norm=vec[1],
+                        p95_ms=live_p95_for_causal,
+                        p50_ms=live_p50_for_causal,
+                        uptime_sec=uptime_sec,
+                    )
                     anom_res = self.detector.predict(
                         rolling_vec,
                         uptime_sec,
                         feature_names=self.normalizer.feature_order,
                         schema_version=self.normalizer.schema_version,
+                        causal_feature_vector=causal_vec if self.detector.has_causal_rolling_model else None,
                     )
 
             drift_score = round(
@@ -1981,6 +1998,7 @@ class PScoreAndRecommendationEngine:
                     "telemetryComplete": norm_res.telemetry_complete,
                     "missingFeatures": list(norm_res.missing_features),
                     "mlInferenceStatus": anom_res.get("status", "NORMAL"),
+                    "mlInferenceMode": anom_res.get("inference_mode", "canonical_4d"),
                     "normalizationProfile": svc_profile.to_dict(),
                     "diagnostics": svc_diagnostics.to_dict(),
                     "signals": {

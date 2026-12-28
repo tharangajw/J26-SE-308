@@ -92,6 +92,21 @@ NOMINAL_HEALTHY_BOUNDS: List[float] = [
     float(v)
     for v in (_SCHEMA_VALIDATION.get("nominal_healthy_bounds") or [0.35, 0.35, 0.35, 0.02])
 ]
+_SCHEMA_CAUSAL = _ACTIVE_SCHEMA.get("causal_rolling") or {}
+CAUSAL_ROLLING_FEATURES: List[str] = [
+    str(f)
+    for f in (
+        _SCHEMA_CAUSAL.get("features")
+        or [
+            "cpu_rel_norm_roll",
+            "mem_rel_norm_roll",
+            "lat_rel_norm_roll",
+            "tail_amp_norm_roll",
+        ]
+    )
+]
+CAUSAL_ROLLING_WINDOW_SEC: float = float(_SCHEMA_CAUSAL.get("window_seconds", 30.0))
+CAUSAL_ROLLING_BUCKETS: int = int(_SCHEMA_CAUSAL.get("window_buckets", 6))
 
 
 def validate_schema_compatibility(
@@ -360,6 +375,153 @@ def derive_service_latency_slo(
     base = max(0.0, float(baseline_p95_ms or 0.0))
     mult = max(1.0, float(multiplier or SLO_BASELINE_MULTIPLIER))
     return round(max(floor, base * mult), 2)
+
+
+def compute_causal_relative_features(
+    cpu_norm: float,
+    mem_norm: float,
+    p95_ms: float,
+    p50_ms: float,
+    base_cpu: float,
+    base_mem: float,
+    base_p95: float,
+    base_p50: float,
+    decimals: int = 5,
+) -> List[float]:
+    """
+    Single Source of Truth for Causal Baseline-Calibrated relative features used by BOTH
+    offline DeathStarBench training (build_p_score_dataset.py / train_and_evaluate.py) and
+    live streaming inference (CausalRollingCalibrator in pscore_engine.py / server.py):
+
+      1. cpu_rel_norm  = clip((cpu_norm / base_cpu - 0.5) / 2.0, 0, 1)
+      2. mem_rel_norm  = clip((mem_norm / base_mem - 0.5) / 2.0, 0, 1)
+      3. lat_rel_norm  = clip(((0.5 * p50_ratio + 0.5 * p95_ratio) - 0.8) / 2.2, 0, 1)
+      4. tail_amp_norm = clip((p95_ms / max(1.0, p50_ms) - 1.0) / 5.0, 0, 1)
+    """
+    safe_base_cpu = max(0.02, float(base_cpu or 0.02))
+    safe_base_mem = max(0.02, float(base_mem or 0.02))
+    safe_base_p95 = max(5.0, float(base_p95 or 5.0))
+    safe_p95 = max(0.0, float(p95_ms or 0.0))
+    safe_p50 = max(0.0, float(p50_ms or 0.0)) if (p50_ms and float(p50_ms) > 0.0) else safe_p95
+    safe_base_p50 = max(1.0, float(base_p50 or safe_base_p95))
+
+    cpu_ratio = max(0.0, float(cpu_norm or 0.0)) / safe_base_cpu
+    mem_ratio = max(0.0, float(mem_norm or 0.0)) / safe_base_mem
+    p95_ratio = safe_p95 / safe_base_p95
+    p50_ratio = safe_p50 / safe_base_p50
+
+    cpu_rel_norm = float(np.clip((cpu_ratio - 0.5) / 2.0, 0.0, 1.0))
+    mem_rel_norm = float(np.clip((mem_ratio - 0.5) / 2.0, 0.0, 1.0))
+    lat_rel_norm = float(np.clip(((0.5 * p50_ratio + 0.5 * p95_ratio) - 0.8) / 2.2, 0.0, 1.0))
+    tail_amp_norm = float(np.clip((safe_p95 / max(1.0, safe_p50) - 1.0) / 5.0, 0.0, 1.0))
+
+    return [
+        round(cpu_rel_norm, decimals),
+        round(mem_rel_norm, decimals),
+        round(lat_rel_norm, decimals),
+        round(tail_amp_norm, decimals),
+    ]
+
+
+class CausalRollingCalibrator:
+    """
+    Maintains a strictly causal (past-only) per-service warm-up baseline and 30-second
+    rolling feature window for live microservice inference, producing the exact same
+    4D causal rolling vector [cpu_rel_norm_roll, mem_rel_norm_roll, lat_rel_norm_roll,
+    tail_amp_norm_roll] trained by train_and_evaluate.py.
+    """
+
+    def __init__(
+        self,
+        window_sec: float = CAUSAL_ROLLING_WINDOW_SEC,
+        max_samples: int = CAUSAL_ROLLING_BUCKETS,
+        baseline_ema_alpha: float = 0.05,
+    ) -> None:
+        self.window_sec = max(5.0, float(window_sec))
+        self.max_samples = max(1, int(max_samples))
+        self.baseline_ema_alpha = float(baseline_ema_alpha)
+        self._baselines: Dict[str, Dict[str, float]] = {}
+        self._windows: Dict[str, List[Dict[str, Any]]] = {}
+
+    def observe(
+        self,
+        service_id: str,
+        cpu_norm: float,
+        mem_norm: float,
+        p95_ms: float,
+        p50_ms: Optional[float] = None,
+        uptime_sec: float = 120.0,
+        now_sec: Optional[float] = None,
+    ) -> List[float]:
+        """
+        Records a live normalized observation, updates the causal baseline only on healthy
+        nominal samples (preventing spike poisoning), and returns the 30s causal rolling mean.
+        """
+        import time as _time
+
+        ts = float(now_sec) if now_sec is not None else _time.time()
+        eff_p95 = max(0.5, float(p95_ms or 0.0))
+        eff_p50 = float(p50_ms) if (p50_ms is not None and float(p50_ms) > 0.0) else eff_p95
+        eff_cpu = max(0.0, float(cpu_norm or 0.0))
+        eff_mem = max(0.0, float(mem_norm or 0.0))
+
+        window = self._windows.setdefault(service_id, [])
+        if (
+            uptime_sec < 90.0
+            or (window and window[-1]["uptime_sec"] < 90.0)
+            or (window and uptime_sec < window[-1]["uptime_sec"])
+        ):
+            window.clear()
+
+        base = self._baselines.get(service_id)
+        if base is None:
+            # Initialize baseline from first observed steady-state sample (clamped to healthy floor/cap
+            # so booting mid-spike does not poison the baseline)
+            base = {
+                "cpu": max(0.02, min(0.35, eff_cpu if eff_cpu > 0.0 else 0.15)),
+                "mem": max(0.02, min(0.35, eff_mem if eff_mem > 0.0 else 0.15)),
+                "p95": max(5.0, min(100.0, eff_p95)),
+                "p50": max(1.0, min(80.0, eff_p50)),
+            }
+            self._baselines[service_id] = base
+
+        rel_vec = compute_causal_relative_features(
+            cpu_norm=eff_cpu,
+            mem_norm=eff_mem,
+            p95_ms=eff_p95,
+            p50_ms=eff_p50,
+            base_cpu=base["cpu"],
+            base_mem=base["mem"],
+            base_p95=base["p95"],
+            base_p50=base["p50"],
+            decimals=4,
+        )
+
+        # Slowly adapt causal baseline ONLY when observation is clearly healthy & nominal
+        if (
+            uptime_sec >= 90.0
+            and eff_cpu <= NOMINAL_HEALTHY_BOUNDS[0]
+            and eff_mem <= NOMINAL_HEALTHY_BOUNDS[1]
+            and rel_vec[2] <= 0.35
+        ):
+            a = self.baseline_ema_alpha
+            base["cpu"] = max(0.02, (1.0 - a) * base["cpu"] + a * max(0.02, eff_cpu))
+            base["mem"] = max(0.02, (1.0 - a) * base["mem"] + a * max(0.02, eff_mem))
+            base["p95"] = max(5.0, (1.0 - a) * base["p95"] + a * eff_p95)
+            base["p50"] = max(1.0, (1.0 - a) * base["p50"] + a * eff_p50)
+
+        cutoff = ts - self.window_sec
+        window[:] = [s for s in window if s["ts"] >= cutoff]
+        window.append({"ts": ts, "vec": rel_vec, "uptime_sec": float(uptime_sec)})
+        if len(window) > self.max_samples:
+            del window[0 : len(window) - self.max_samples]
+
+        rolling_mean = np.mean([s["vec"] for s in window], axis=0)
+        return [round(float(v), 4) for v in rolling_mean]
+
+    def get_baseline(self, service_id: str) -> Optional[Dict[str, float]]:
+        b = self._baselines.get(service_id)
+        return dict(b) if b else None
 
 
 def normalize_error_rate(
