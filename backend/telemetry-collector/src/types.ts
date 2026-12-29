@@ -5,6 +5,11 @@ export interface TelemetryDiagnostics {
   memoryFailures: number;
 }
 
+export interface LatencyHistogramBucket {
+  leMs: number;
+  count: number;
+}
+
 export interface PrometheusMetrics {
   cpuUsageMillicores: number;
   memoryUsageMB: number;
@@ -16,6 +21,8 @@ export interface PrometheusMetrics {
   failedRequests?: number;
   totalRequests?: number;
   requestErrorRate?: number;
+  latencyHistogramBuckets?: LatencyHistogramBucket[];
+  apdexTotalCount?: number;
   cpuLimitMillicores?: number;
   memoryLimitMB?: number;
   diagnostics?: TelemetryDiagnostics;
@@ -48,6 +55,11 @@ export interface K8sClusterState {
   hpaTriggerEvents: number;
   podSpinUpLagSec: number;
   uptimeSeconds: number;
+  restartCount?: number;
+  orchestrator?: 'kubernetes' | 'docker' | 'unknown';
+  hpaConfigured?: boolean;
+  hpaMinReplicas?: number;
+  hpaMaxReplicas?: number;
   cpuLimitMillicores?: number;
   memoryLimitMB?: number;
 }

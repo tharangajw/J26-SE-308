@@ -1,4 +1,4 @@
-import { PrometheusMetrics } from './types.js';
+import { LatencyHistogramBucket, PrometheusMetrics } from './types.js';
 import { DockerCollector } from './docker.js';
 
 interface LatencySample {
@@ -84,6 +84,65 @@ export class PrometheusCollector {
       }
     } catch {
       // ignore query failure and allow next candidate or fallback
+    }
+    return null;
+  }
+
+  /**
+   * Queries Prometheus cumulative latency histogram buckets (`http_request_duration_seconds_bucket`)
+   * over a 5-minute increase window so downstream Apdex can compute exact bucket CDFs
+   * for any per-service SLO threshold T.
+   */
+  private async queryHistogramBuckets(
+    serviceId: string
+  ): Promise<{ buckets: LatencyHistogramBucket[]; totalCount: number } | null> {
+    const queries = [
+      `sum(increase(http_request_duration_seconds_bucket{service=~".*${serviceId}.*"}[5m])) by (le)`,
+      `sum(increase(http_request_duration_seconds_bucket{job=~".*${serviceId}.*"}[5m])) by (le)`,
+    ];
+    for (const promQl of queries) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 500);
+        const queryUrl = `${this.endpoint}/api/v1/query?query=${encodeURIComponent(promQl)}`;
+        const response = await fetch(queryUrl, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (!response.ok) continue;
+
+        const data = await response.json();
+        const results = Array.isArray(data?.data?.result) ? data.data.result : [];
+        if (data?.status !== 'success' || results.length === 0) continue;
+
+        const buckets: LatencyHistogramBucket[] = [];
+        let totalCount = 0;
+        for (const item of results) {
+          const leRaw = item?.metric?.le;
+          const cnt = parseFloat(item?.value?.[1]);
+          if (!Number.isFinite(cnt) || cnt < 0) continue;
+          if (leRaw === '+Inf' || leRaw === 'Inf') {
+            totalCount = Math.max(totalCount, cnt);
+          } else {
+            const leSec = parseFloat(String(leRaw));
+            if (Number.isFinite(leSec) && leSec > 0) {
+              buckets.push({
+                leMs: parseFloat((leSec * 1000.0).toFixed(3)),
+                count: parseFloat(cnt.toFixed(4)),
+              });
+            }
+          }
+        }
+        if (buckets.length > 0) {
+          buckets.sort((a, b) => a.leMs - b.leMs);
+          if (totalCount <= 0) {
+            totalCount = buckets[buckets.length - 1].count;
+          }
+          if (totalCount > 0) {
+            return { buckets, totalCount: parseFloat(totalCount.toFixed(4)) };
+          }
+        }
+      } catch {
+        // try next candidate
+      }
     }
     return null;
   }
@@ -266,6 +325,7 @@ export class PrometheusCollector {
       packetDropsVal,
       netRecvErrorsVal,
       memFailuresVal,
+      histogramData,
     ] = await Promise.all([
       this.queryFirstAvailableMetric([
         `sum(rate(container_cpu_usage_seconds_total{container=~".*${serviceId}.*"}[5m])) * 1000`,
@@ -346,6 +406,7 @@ export class PrometheusCollector {
       this.queryFirstAvailableMetric([
         `sum(increase(container_memory_failures_total{container=~".*${serviceId}.*"}[5m]))`,
       ]),
+      this.queryHistogramBuckets(serviceId),
     ]);
 
     const diagnostics = {
@@ -421,6 +482,12 @@ export class PrometheusCollector {
         failedRequests: parseFloat(failedReq.toFixed(4)),
         totalRequests: parseFloat(totalReq.toFixed(4)),
         requestErrorRate: parseFloat(reqErrRate.toFixed(4)),
+        ...(histogramData
+          ? {
+              latencyHistogramBuckets: histogramData.buckets,
+              apdexTotalCount: histogramData.totalCount,
+            }
+          : {}),
         ...(validCpuLimit ? { cpuLimitMillicores: validCpuLimit } : {}),
         ...(validMemLimit ? { memoryLimitMB: validMemLimit } : {}),
         diagnostics,

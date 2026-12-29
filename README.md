@@ -73,10 +73,10 @@ flowchart LR
 
 | M | Tier |
 |---|---|
-| 0 – 25 | 🔴 Initial |
-| 26 – 50 | 🟠 Developing |
-| 51 – 75 | 🔵 Mature |
-| 76 – 100 | 🟢 Optimized |
+| 0 – 49.9 | 🔴 Level 1: Initial / Foundational |
+| 50 – 69.9 | 🟠 Level 2: Developing |
+| 70 – 84.9 | 🔵 Level 3: Mature / Resilient & Tuned |
+| 85 – 100 | 🟢 Level 4: Optimized |
 
 > Engine-level tiers for C and R may also be expressed as Level 1–5.
 
@@ -146,7 +146,7 @@ Open the frontend at `http://localhost:5173`. For local frontend development wit
 | Live P-Score & S-Score | Re-evaluate on a 1-minute backend scheduler and refresh the dashboard every minute |
 | Fan-out topology | Refresh every 15 minutes or when a container deployment changes |
 | Historical drift | Add a record on deployment changes and once per day |
-| Maturity tier | Use the trailing 60-minute average of minute-level P-Score history |
+| Maturity tier | Use the trailing 60-minute average of minute-level Operational Performance (OP = P + S) history |
 | Elasticity signals | Update when a replica-count change is observed during telemetry collection |
 | Isolation Forest retraining | Bootstrap after 20 real samples, then retrain weekly when new samples are available |
 

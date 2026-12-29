@@ -36,17 +36,19 @@ export interface PScoreEvaluationResult {
 }
 
 // All signals are PENALTY-style 0..1 values: 0 = ideal, 1 = worst (same convention as P-Score signals).
+// Aligned 1:1 with the Python live engine (pscore_engine.py) 20% Scalability Assessment Rubric:
+// Scaling Responsiveness 7% (35%), Resource Elasticity 6% (30%), Scaling Stability 7% (35%).
 export interface ScalabilitySignals {
   serviceId: string;
-  elasticityScore: number;   // runtime: HPA reaction speed, replica spin-up lag, thrashing (0 good, 1 bad)
-  statefulnessScore: number; // static: shared DB tables, in-memory session state (0 good, 1 bad)
-  loadCapacityScore: number; // runtime: shortfall vs target peak RPS / saturation point (0 good, 1 bad)
+  scalingResponsivenessScore: number; // 7/20 (35%): pod spin-up lag, HPA reaction stall, no-HPA gap (0 good, 1 bad)
+  resourceElasticityScore: number;    // 6/20 (30%): replica-to-traffic proportionality, headroom, static gap (0 good, 1 bad)
+  scalingStabilityScore: number;      // 7/20 (35%): replica flapping/thrashing, HPA event churn (0 good, 1 bad)
 }
 
 export interface ScalabilityWeights {
-  elasticityWeight: number;
-  statefulnessWeight: number;
-  loadCapacityWeight: number;
+  scalingResponsivenessWeight: number;
+  resourceElasticityWeight: number;
+  scalingStabilityWeight: number;
 }
 
 export interface SEvaluationResult {
@@ -56,9 +58,9 @@ export interface SEvaluationResult {
   maturityTier: MaturityTier;
   gateApplied: boolean;
   componentPenalties: {
-    elasticityPenaltyPts: number;
-    statefulnessPenaltyPts: number;
-    loadCapacityPenaltyPts: number;
+    scalingResponsivenessPenaltyPts: number;
+    resourceElasticityPenaltyPts: number;
+    scalingStabilityPenaltyPts: number;
   };
   evaluationLatencyMs: number;
 }

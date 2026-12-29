@@ -1570,5 +1570,332 @@ def test_causal_rolling_model_promotion_and_live_streaming_inference():
         assert svc_eval["signals"]["anomalyScore"] > 0.3
 
 
+def test_docker_static_single_container_does_not_inflate_sscore_or_count_restarts_as_hpa():
+    # 1. Static single-container Docker service (no HPA, idle CPU/RAM, 5 crash restarts)
+    docker_single = PScoreAndRecommendationEngine.compute_scalability_score(
+        pod_spin_up_lag_sec=0.0,
+        observed_rps=25.0,
+        baseline_rps=25.0,
+        pod_replica_count=1,
+        baseline_replicas=1,
+        hpa_trigger_events=5,  # even if stale caller passed restarts, must clamp to 0
+        replica_history=[1, 1, 1],
+        cpu_millicores=150.0,
+        memory_mb=120.0,
+        hpa_configured=False,
+        orchestrator="docker",
+        container_restart_count=5,
+    )
+    assert docker_single["sScore"] == 58.8
+    assert docker_single["sScore"] < 70.0
+    assert docker_single["hpaConfigured"] is False
+    assert docker_single["orchestrator"] == "docker"
+    assert docker_single["autoscalingCapability"] == "STATIC_SINGLE_CONTAINER"
+    assert docker_single["containerRestartCount"] == 5
+    assert docker_single["signals"]["hpaTriggerEvents"] == 0
+    assert docker_single["signals"]["scalingResponsivenessLevel"] == "NO_HPA"
+    assert docker_single["signals"]["resourceElasticityLevel"] == "STATIC_SINGLE_CONTAINER"
+    assert docker_single["signals"]["scalingStabilityLevel"] == "UNVERIFIED_STATIC"
+
+    # 2. Static multi-replica Docker service scores higher than single-container but still < 100
+    docker_multi = PScoreAndRecommendationEngine.compute_scalability_score(
+        pod_spin_up_lag_sec=0.0,
+        observed_rps=50.0,
+        baseline_rps=50.0,
+        pod_replica_count=2,
+        baseline_replicas=2,
+        hpa_trigger_events=0,
+        replica_history=[2, 2],
+        cpu_millicores=300.0,
+        memory_mb=180.0,
+        orchestrator="docker",
+    )
+    assert docker_multi["sScore"] == 72.0
+    assert docker_single["sScore"] < docker_multi["sScore"] < 100.0
+    assert docker_multi["autoscalingCapability"] == "STATIC_MULTI_REPLICA"
+
+    # 3. Kubernetes service with real HPA configured and healthy scaling still reaches 100.0
+    k8s_hpa = PScoreAndRecommendationEngine.compute_scalability_score(
+        pod_spin_up_lag_sec=10.0,
+        observed_rps=100.0,
+        baseline_rps=100.0,
+        pod_replica_count=2,
+        baseline_replicas=2,
+        hpa_trigger_events=1,
+        replica_history=[2, 2],
+        cpu_millicores=350.0,
+        memory_mb=200.0,
+        hpa_configured=True,
+        orchestrator="kubernetes",
+    )
+    assert k8s_hpa["sScore"] == 100.0
+    assert k8s_hpa["autoscalingCapability"] == "HPA_ENABLED"
+
+    # 4. End-to-end cluster evaluation in Docker mode: no S-Score=100 inflation, restarts separated,
+    #    actionable HPA recommendations triggered, and no bogus "Stop Thrashing" warning.
+    with tempfile.TemporaryDirectory() as temp_dir:
+        engine = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+        )
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["book-service-1"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {
+                    "snapshots": [
+                        {
+                            "serviceId": "book-service-1",
+                            "prometheus": {
+                                "cpuUsageMillicores": 120.0,
+                                "memoryUsageMB": 110.0,
+                                "avgResponseTimeMs": 12.0,
+                                "p95LatencyMs": 18.0,
+                                "p99LatencyMs": 24.0,
+                                "rps": 20.0,
+                                "failedRequests": 0.0,
+                                "totalRequests": 200.0,
+                            },
+                            "loki": {"errorCount": 0, "totalCount": 50},
+                            "k8s": {
+                                "podReplicaCount": 1,
+                                "hpaTriggerEvents": 0,
+                                "restartCount": 4,
+                                "orchestrator": "docker",
+                                "hpaConfigured": False,
+                                "podSpinUpLagSec": 0.0,
+                                "uptimeSeconds": 600.0,
+                            },
+                            "sources": {"prometheus": True, "loki": True, "jaeger": False, "kubernetes": False},
+                        }
+                    ]
+                }
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "book-service-1", "driftScore": 0.0, "hasTelemetry": True}
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "book-service-1", "attenuatedFanOutScore": 0.0, "hasTelemetry": True}
+                    ],
+                }
+            return {}
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            eval_res = engine.evaluate_cluster_pscore(requested_services=["book-service-1"])
+
+        svc = eval_res["serviceEvaluations"][0]
+        assert svc["sScore"] == 58.8
+        assert eval_res["overallSScore"] == 58.8
+        assert svc["rawMetrics"]["hpaTriggerEvents"] == 0
+        assert svc["rawMetrics"]["containerRestartCount"] == 4
+        assert svc["signals"]["orchestrator"] == "docker"
+        assert svc["signals"]["hpaConfigured"] is False
+        assert svc["signals"]["autoscalingCapability"] == "STATIC_SINGLE_CONTAINER"
+
+        rec_rules = {r["ruleId"] for r in eval_res["recommendations"]}
+        assert "REC-SCALE-RESP-06" in rec_rules
+        assert "REC-SCALE-ELAS-07" in rec_rules
+        assert "REC-SCALE-STAB-08" not in rec_rules
+
+
+def test_weighted_cluster_averaging_prevents_masking_critical_service_failure():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        engine = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=os.path.join(temp_dir, "pscore-history.json"),
+            sync_to_collector=False,
+        )
+
+        # 1 crashing high-RPS gateway service + 3 idle healthy helper services
+        snapshots = [
+            {
+                "serviceId": "api-gateway",
+                "prometheus": {
+                    "cpuUsageMillicores": 920.0,
+                    "memoryUsageMB": 460.0,
+                    "avgResponseTimeMs": 280.0,
+                    "p95LatencyMs": 450.0,
+                    "p99LatencyMs": 700.0,
+                    "rps": 250.0,
+                    "failedRequests": 60.0,
+                    "totalRequests": 250.0,
+                },
+                "loki": {"errorCount": 50, "totalCount": 250},
+                "k8s": {"podReplicaCount": 1, "hpaTriggerEvents": 0, "podSpinUpLagSec": 5.0, "uptimeSeconds": 600.0, "hpaConfigured": True, "orchestrator": "kubernetes"},
+                "sources": {"prometheus": True, "loki": True, "jaeger": False, "kubernetes": True},
+            },
+        ]
+        for helper in ("helper-a", "helper-b", "helper-c"):
+            snapshots.append(
+                {
+                    "serviceId": helper,
+                    "prometheus": {
+                        "cpuUsageMillicores": 60.0,
+                        "memoryUsageMB": 40.0,
+                        "avgResponseTimeMs": 8.0,
+                        "p95LatencyMs": 12.0,
+                        "p99LatencyMs": 15.0,
+                        "rps": 2.0,
+                        "failedRequests": 0.0,
+                        "totalRequests": 100.0,
+                    },
+                    "loki": {"errorCount": 0, "totalCount": 50},
+                    "k8s": {"podReplicaCount": 2, "hpaTriggerEvents": 0, "podSpinUpLagSec": 5.0, "uptimeSeconds": 600.0, "hpaConfigured": True, "orchestrator": "kubernetes"},
+                    "sources": {"prometheus": True, "loki": True, "jaeger": False, "kubernetes": True},
+                }
+            )
+
+        def fake_fetch(path: str, timeout: float = 1.5):
+            if path == "/api/telemetry/discovered-services":
+                return {"applicationServices": ["api-gateway", "helper-a", "helper-b", "helper-c"]}
+            if path.startswith("/api/telemetry/snapshot"):
+                return {"snapshots": snapshots}
+            if path.startswith("/api/telemetry/phase3"):
+                return {
+                    "historicalDriftAnalysis": [
+                        {"serviceId": "api-gateway", "driftScore": 0.95, "hasTelemetry": True},
+                        {"serviceId": "helper-a", "driftScore": 0.0, "hasTelemetry": True},
+                        {"serviceId": "helper-b", "driftScore": 0.0, "hasTelemetry": True},
+                        {"serviceId": "helper-c", "driftScore": 0.0, "hasTelemetry": True},
+                    ],
+                    "fanOutTopologyAnalysis": [
+                        {"serviceId": "api-gateway", "attenuatedFanOutScore": 0.2, "isApiGateway": True, "directFanOutCount": 3, "maxDependencyDepth": 2, "hasTelemetry": True},
+                        {"serviceId": "helper-a", "attenuatedFanOutScore": 0.0, "hasTelemetry": True},
+                        {"serviceId": "helper-b", "attenuatedFanOutScore": 0.0, "hasTelemetry": True},
+                        {"serviceId": "helper-c", "attenuatedFanOutScore": 0.0, "hasTelemetry": True},
+                    ],
+                }
+            return {}
+
+        with patch.object(engine, "_fetch_json", side_effect=fake_fetch):
+            res = engine.evaluate_cluster_pscore(requested_services=["api-gateway", "helper-a", "helper-b", "helper-c"])
+
+        agg = res["clusterAggregation"]
+        assert agg["method"] == "traffic_and_criticality_weighted"
+        assert agg["worstPServiceId"] == "api-gateway"
+        assert agg["serviceWeights"]["api-gateway"] > agg["serviceWeights"]["helper-a"] * 3.0
+        # Weighted score MUST be much lower than naive unweighted mean and drop below Level 3 (< 70)
+        assert res["overallPScore"] < agg["unweightedPScore"] - 10.0
+        assert res["overallPScore"] < 70.0
+
+
+def test_apdex_uses_per_service_slo_histogram_buckets_and_http_error_rate():
+    # 1. Prometheus histogram buckets + per-service SLO=200ms (T=100ms, 4T=400ms), NOT hardcoded T=50ms
+    buckets = [
+        {"leMs": 50.0, "count": 40.0},
+        {"leMs": 100.0, "count": 80.0},   # 80% satisfied at T=100ms
+        {"leMs": 400.0, "count": 96.0},   # 16% tolerating (100ms..400ms)
+        {"leMs": 1000.0, "count": 100.0}, # 4% frustrated (>400ms)
+    ]
+    res_clean = PScoreAndRecommendationEngine.compute_apdex_and_tail(
+        avg_lat_ms=85.0,
+        p95_lat_ms=350.0,
+        p99_lat_ms=600.0,
+        error_count=999,  # Raw Loki error count MUST be ignored
+        latency_slo_ms=200.0,
+        error_rate=0.0,
+        histogram_buckets=buckets,
+        apdex_total_count=100.0,
+    )
+    assert res_clean["apdexMethod"] == "prometheus_histogram_buckets"
+    assert res_clean["apdexThresholdMs"] == 100.0
+    assert res_clean["frustrationThresholdMs"] == 400.0
+    assert res_clean["apdexScore"] == 0.88  # (80 + 0.5 * 16) / 100 = 0.88
+
+    # 2. HTTP request error rate (10%) counts failed requests as frustrated per Apdex v1.1
+    res_err = PScoreAndRecommendationEngine.compute_apdex_and_tail(
+        avg_lat_ms=85.0,
+        p95_lat_ms=350.0,
+        p99_lat_ms=600.0,
+        latency_slo_ms=200.0,
+        error_rate=0.10,
+        histogram_buckets=buckets,
+        apdex_total_count=100.0,
+    )
+    assert res_err["apdexScore"] == round(0.88 * 0.90, 3)
+
+
+def test_maturity_score_uses_op_score_and_baselines_persist_across_restarts():
+    # 1. Trailing-hour maturityScore averages overallOpScore (P+S), not just overallPScore
+    history = [
+        {"timestampMs": 3_800_000, "overallPScore": 100.0, "overallSScore": 60.0, "overallOpScore": 77.1},
+        {"timestampMs": 4_100_000, "overallPScore": 90.0, "overallSScore": 50.0, "overallOpScore": 67.1},
+    ]
+    mat = PScoreAndRecommendationEngine._maturity_score_from_history(history, now_ms=4_200_000)
+    assert mat == 72.1  # (77.1 + 67.1) / 2, NOT (100 + 90)/2 = 95.0
+
+    # 2. Baselines persist to disk and reload on restart
+    with tempfile.TemporaryDirectory() as temp_dir:
+        hist_path = os.path.join(temp_dir, "pscore-history.json")
+        eng1 = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=hist_path,
+            sync_to_collector=False,
+        )
+        eng1.throughput_baselines["order-service"] = 142.5
+        eng1.scalability_rps_baselines["order-service"] = 140.0
+        eng1.replica_baselines["order-service"] = 3
+        eng1._persist_baselines_state()
+
+        eng2 = PScoreAndRecommendationEngine(
+            detector=AnomalyDetectionService(storage_path=os.path.join(temp_dir, "training.json")),
+            history_path=hist_path,
+            sync_to_collector=False,
+        )
+        assert eng2.throughput_baselines["order-service"] == 142.5
+        assert eng2.scalability_rps_baselines["order-service"] == 140.0
+        assert eng2.replica_baselines["order-service"] == 3
+
+
+def test_multi_pillar_excludes_offline_engines_without_hardcoded_fallbacks_and_loadtest_is_post_only():
+    import server
+
+    # 1. /loadtest/trigger must ONLY accept POST (never GET)
+    loadtest_methods = set()
+    for route in server.app.routes:
+        if getattr(route, "path", None) == "/loadtest/trigger":
+            loadtest_methods.update(getattr(route, "methods", set()))
+    assert "POST" in loadtest_methods
+    assert "GET" not in loadtest_methods
+
+    # 2. Offline R/O/C pillars return score=None and are renormalized out of composite (no 80/85/88 fabrication!)
+    mock_eval = {
+        "overallPScore": 72.0,
+        "overallSScore": 58.8,
+        "overallOpScore": 64.5,
+        "recommendations": [],
+        "serviceEvaluations": [
+            {
+                "serviceId": "order-service-1",
+                "hasTelemetry": True,
+                "pScore": 72.0,
+                "sScore": 58.8,
+                "opScore": 64.5,
+                "signals": {},
+            }
+        ],
+    }
+
+    with (
+        patch.object(server.pscore_engine, "evaluate_cluster_pscore", return_value=mock_eval),
+        patch.object(server, "_fetch_first_json_from_urls", return_value=(None, None)),
+    ):
+        res = server.get_multi_pillar_maturity(service_id="order-service-1")
+
+    assert res["isPartialComposite"] is True
+    assert res["livePillarsCount"] == 1
+    assert set(res["offlinePillars"]) == {"rScore", "oScore", "cScore"}
+    assert res["pillarScores"]["rScore"]["score"] is None
+    assert res["pillarScores"]["oScore"]["score"] is None
+    assert res["pillarScores"]["cScore"]["score"] is None
+    assert res["pillarScores"]["pScore"]["weight"] == 1.0
+    assert res["compositeMaturity"] == 64.5
+    # Unified tier cutoff: 64.5 is Level 2 Developing (50..69.9), NOT Mature (>=70)
+    assert res["maturityTier"] == "Level 2: Developing"
+
+
 if __name__ == "__main__":
     test_anomaly_detection()

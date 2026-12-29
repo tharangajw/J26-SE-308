@@ -1249,11 +1249,10 @@ def discover_live_cluster_services() -> List[str]:
     return sorted({entry["service_id"] for entry in catalog})
 
 
-# Feature A: UI-Triggered Live Load Test Injector
+# Feature A: UI-Triggered Live Load Test Injector (strictly POST-only to prevent GET state mutation)
 # Injects synthetic cluster load profiles (spike, startup warmup, or nominal baseline)
 # directly into live telemetry states to trigger real-time anomaly detection and scoring.
 @app.post("/loadtest/trigger")
-@app.get("/loadtest/trigger")
 def trigger_load_test(
     mode: str = Query("spike", description="Profile: spike, startup, nominal, or sequential"),
     services: Optional[str] = Query(None, description="Comma-separated target services"),
@@ -1383,7 +1382,7 @@ def get_multi_pillar_maturity(
         op_score = float(cluster_eval.get("overallOpScore", 0.0))
 
     # 2. Probe Observability Engine (Docker service first, then host/localhost fallbacks)
-    o_score = 85.0
+    o_score: Optional[float] = None
     o_live = False
     o_data, o_url = _fetch_first_json_from_urls(
         [
@@ -1402,7 +1401,7 @@ def get_multi_pillar_maturity(
             o_live = True
 
     # 3. Probe Resilience API (reads metrics.score from /api/resilience/score)
-    r_score = 80.0
+    r_score: Optional[float] = None
     r_live = False
     r_data, r_url = _fetch_first_json_from_urls(
         [
@@ -1422,7 +1421,7 @@ def get_multi_pillar_maturity(
             r_live = True
 
     # 4. Probe C-Score Engine (/api/cicd/overview) and convert risk C-Score (0..100) to maturity (100 - risk)
-    c_score = 88.0
+    c_score: Optional[float] = None
     c_live = False
     c_raw_risk: Optional[float] = None
     c_data, c_url = _fetch_first_json_from_urls(
@@ -1456,18 +1455,38 @@ def get_multi_pillar_maturity(
                 c_score = round(max(0.0, min(100.0, 100.0 - c_raw_risk)), 1)
                 c_live = True
 
-    # 5. Weighted Aggregate Formula: OP (P 15% + S 20% = 35%) + R (25%) + O (25%) + C (15%)
-    composite = round(op_score * 0.35 + r_score * 0.25 + o_score * 0.25 + c_score * 0.15, 1)
-
-    tier_label = (
-        "Optimized (Level 4)"
-        if composite >= 85.0
-        else "Mature (Level 3)"
-        if composite >= 65.0
-        else "Developing (Level 2)"
-        if composite >= 40.0
-        else "Initial (Level 1)"
+    # 5. Live-Only Renormalized Weighted Aggregate: NEVER fabricate hardcoded 85/80/88 for offline pillars
+    nominal_weights = {"pScore": 0.35, "rScore": 0.25, "oScore": 0.25, "cScore": 0.15}
+    live_entries = {
+        "pScore": op_score if op_live else None,
+        "rScore": r_score if r_live else None,
+        "oScore": o_score if o_live else None,
+        "cScore": c_score if c_live else None,
+    }
+    offline_pillars = [k for k, v in live_entries.items() if v is None]
+    live_weight_sum = sum(
+        nominal_weights[k] for k, v in live_entries.items() if v is not None
     )
+
+    effective_weights = {
+        k: (round(nominal_weights[k] / live_weight_sum, 4) if (v is not None and live_weight_sum > 0.0) else 0.0)
+        for k, v in live_entries.items()
+    }
+    if live_weight_sum > 0.0:
+        composite: Optional[float] = round(
+            sum(
+                float(v) * (nominal_weights[k] / live_weight_sum)
+                for k, v in live_entries.items()
+                if v is not None
+            ),
+            1,
+        )
+        tier_obj = PScoreAndRecommendationEngine.map_score_to_tier(composite)
+        tier_label = tier_obj["shortLabel"]
+    else:
+        composite = None
+        tier_obj = None
+        tier_label = "Unavailable (All Pillars Offline)"
 
     signals = (target_eval or {}).get("signals", {})
     return {
@@ -1476,40 +1495,54 @@ def get_multi_pillar_maturity(
         "serviceId": service_id,
         "compositeMaturity": composite,
         "maturityTier": tier_label,
+        "maturityTierDetail": tier_obj,
+        "livePillarsCount": 4 - len(offline_pillars),
+        "totalPillarsCount": 4,
+        "offlinePillars": offline_pillars,
+        "isPartialComposite": len(offline_pillars) > 0,
+        "weightNormalization": "renormalized_over_live_pillars",
         "pillarScores": {
             "pScore": {
-                "score": op_score,
-                "performanceScore": p_score,
-                "scalabilityScore": s_score,
-                "opScore": op_score,
-                "weight": 0.35,
-                "weightedContribution": round(op_score * 0.35, 1),
+                "score": op_score if op_live else None,
+                "performanceScore": p_score if op_live else None,
+                "scalabilityScore": s_score if op_live else None,
+                "opScore": op_score if op_live else None,
+                "nominalWeight": nominal_weights["pScore"],
+                "weight": effective_weights["pScore"],
+                "weightedContribution": round(op_score * effective_weights["pScore"], 1) if op_live else 0.0,
                 "isLive": op_live,
+                "status": "LIVE" if op_live else "OFFLINE",
                 "source": "Python FastAPI Operational Performance Engine (P 15% + S 20% = 35%)"
                 if op_live
-                else "No Active Service Telemetry",
+                else "No Active Service Telemetry (Excluded from Composite)",
             },
             "rScore": {
                 "score": r_score,
-                "weight": 0.25,
-                "weightedContribution": round(r_score * 0.25, 1),
+                "nominalWeight": nominal_weights["rScore"],
+                "weight": effective_weights["rScore"],
+                "weightedContribution": round(r_score * effective_weights["rScore"], 1) if (r_live and r_score is not None) else 0.0,
                 "isLive": r_live,
-                "source": f"Node.js Resilience & Chaos Engine ({r_url})" if r_live else "Historical Baseline (Fallback)",
+                "status": "LIVE" if r_live else "OFFLINE",
+                "source": f"Node.js Resilience & Chaos Engine ({r_url})" if r_live else "Engine Offline (Excluded from Composite)",
             },
             "oScore": {
                 "score": o_score,
-                "weight": 0.25,
-                "weightedContribution": round(o_score * 0.25, 1),
+                "nominalWeight": nominal_weights["oScore"],
+                "weight": effective_weights["oScore"],
+                "weightedContribution": round(o_score * effective_weights["oScore"], 1) if (o_live and o_score is not None) else 0.0,
                 "isLive": o_live,
-                "source": f"FastAPI Observability Engine ({o_url})" if o_live else "Historical Baseline (Fallback)",
+                "status": "LIVE" if o_live else "OFFLINE",
+                "source": f"FastAPI Observability Engine ({o_url})" if o_live else "Engine Offline (Excluded from Composite)",
             },
             "cScore": {
                 "score": c_score,
                 "rawRiskScore": c_raw_risk,
-                "weight": 0.15,
-                "weightedContribution": round(c_score * 0.15, 1),
+                "nominalWeight": nominal_weights["cScore"],
+                "weight": effective_weights["cScore"],
+                "weightedContribution": round(c_score * effective_weights["cScore"], 1) if (c_live and c_score is not None) else 0.0,
                 "isLive": c_live,
-                "source": f"FastAPI C-Score CI/CD Engine ({c_url})" if c_live else "Historical Baseline (Fallback)",
+                "status": "LIVE" if c_live else "OFFLINE",
+                "source": f"FastAPI C-Score CI/CD Engine ({c_url})" if c_live else "Engine Offline (Excluded from Composite)",
             },
         },
         "pScoreBreakdown": {

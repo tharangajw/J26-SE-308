@@ -26,6 +26,9 @@ export interface ContainerLifecycleState {
   hpaTriggerEvents: number;
   podSpinUpLagSec: number;
   uptimeSeconds: number;
+  restartCount: number;
+  orchestrator: 'docker';
+  hpaConfigured: false;
   cpuLimitMillicores?: number;
   memoryLimitMB?: number;
 }
@@ -527,7 +530,11 @@ export class DockerCollector {
 
               resolve({
                 podReplicaCount: replicaCount,
-                hpaTriggerEvents: Math.max(0, restartCount),
+                // Docker Compose has no Kubernetes HPA; container crash restarts are kept separate in restartCount.
+                hpaTriggerEvents: 0,
+                restartCount: Math.max(0, restartCount),
+                orchestrator: 'docker',
+                hpaConfigured: false,
                 podSpinUpLagSec,
                 uptimeSeconds,
                 ...(cpuLimitMillicores ? { cpuLimitMillicores } : {}),

@@ -41,7 +41,7 @@ export class TelemetryCollectorEngine {
       prometheus: fallback(prometheus, 'prometheus', { cpuUsageMillicores: 0, memoryUsageMB: 0, diskIoBytesPerSec: 0, avgResponseTimeMs: 0, p95LatencyMs: 0, p99LatencyMs: 0, rps: 0 }) as RawTelemetrySnapshot['prometheus'],
       loki: fallback(loki, 'loki', { errorCount: 0, totalCount: 0, entries: [] }) as RawTelemetrySnapshot['loki'],
       jaeger: fallback(jaeger, 'jaeger', []) as RawTelemetrySnapshot['jaeger'],
-      k8s: fallback(k8s, 'k8s', { podReplicaCount: 0, hpaTriggerEvents: 0, podSpinUpLagSec: 0, uptimeSeconds: 0 }) as RawTelemetrySnapshot['k8s'],
+      k8s: fallback(k8s, 'k8s', { podReplicaCount: 0, hpaTriggerEvents: 0, restartCount: 0, orchestrator: 'unknown', hpaConfigured: false, podSpinUpLagSec: 0, uptimeSeconds: 0 }) as RawTelemetrySnapshot['k8s'],
       sources: {
         prometheus: prometheus.status === 'fulfilled',
         loki: loki.status === 'fulfilled',
