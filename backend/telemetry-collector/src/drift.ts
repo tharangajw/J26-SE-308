@@ -1,3 +1,8 @@
+/**
+ * Historical Latency Drift Analyzer (Performance P-Score Sub-Component 1 · 4% OP).
+ * Compares live P95 latency against persisted deployment baselines (MongoDB -> SQLite -> JSON),
+ * tracks CI/CD webhook & Docker deploy events, and forecasts SLA breaches via linear regression.
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -61,6 +66,8 @@ export interface FullDeploymentHistoryResponse {
   records: FullDeploymentHistoryItem[];
 }
 
+// Classifies persisted drift records into DEPLOYMENT, ROLLUP, or SNAPSHOT
+// and infers their origin (github-webhook, docker, daily-rollup, or legacy-snapshot).
 function classifyDeploymentRecord(record: {
   version: string;
   commitSha?: string;
@@ -103,6 +110,7 @@ export interface DriftForecastResult {
   trendDirection: 'DEGRADING_RAPIDLY' | 'DEGRADING_STEADY' | 'STABLE' | 'IMPROVING';
   predictedDeployments: PredictedDeploymentRecord[];
   estimatedDeploymentsToSLABreach: number | null;
+  slaThresholdMs: number;
   predictedNextDriftScore: number;
   proactiveWarning: string;
 }
@@ -124,9 +132,10 @@ export interface DriftAnalysisResult {
 function resolveDataDirectory(): string {
   const candidates = [
     process.env.PERFORMANCE_DATA_DIR,
-    '/app/anomaly-detection/data',
-    path.resolve(process.cwd(), 'backend', 'performance', 'anomaly-detection', 'data'),
-    path.resolve(process.cwd(), '..', 'performance', 'anomaly-detection', 'data'),
+    '/app/performance-engine/data',
+    '/app/engine/data',
+    path.resolve(process.cwd(), 'backend', 'performance', 'engine', 'data'),
+    path.resolve(process.cwd(), '..', 'performance', 'engine', 'data'),
     path.resolve(process.cwd(), 'data'),
   ].filter(Boolean) as string[];
 
@@ -140,12 +149,56 @@ function resolveDataDirectory(): string {
   return fallback;
 }
 
+function loadNormalizationSloConfig(): {
+  defaultLatencySloMs: number;
+  sloBaselineMultiplier: number;
+  serviceSloOverrides: Record<string, number>;
+} {
+  const defaults = {
+    defaultLatencySloMs: Number(process.env.DEFAULT_LATENCY_SLO_MS) || 200.0,
+    sloBaselineMultiplier: Number(process.env.SLO_BASELINE_MULTIPLIER) || 4.0,
+    serviceSloOverrides: {} as Record<string, number>,
+  };
+  const candidates = [
+    process.env.NORMALIZATION_SCHEMA_PATH,
+    '/app/performance-engine/config/normalization_schema.json',
+    '/app/engine/config/normalization_schema.json',
+    path.resolve(process.cwd(), 'backend', 'performance', 'engine', 'config', 'normalization_schema.json'),
+    path.resolve(process.cwd(), '..', 'performance', 'engine', 'config', 'normalization_schema.json'),
+  ].filter(Boolean) as string[];
+
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+      const d = parsed?.defaults || {};
+      if (typeof d.latencySloMs === 'number' && d.latencySloMs > 0) {
+        defaults.defaultLatencySloMs = d.latencySloMs;
+      }
+      if (typeof d.sloBaselineMultiplier === 'number' && d.sloBaselineMultiplier > 0) {
+        defaults.sloBaselineMultiplier = d.sloBaselineMultiplier;
+      }
+      const servicesObj = parsed?.services || {};
+      for (const [k, v] of Object.entries<any>(servicesObj)) {
+        if (v && typeof v.latencySloMs === 'number' && v.latencySloMs > 0) {
+          defaults.serviceSloOverrides[k.toLowerCase()] = v.latencySloMs;
+        }
+      }
+      break;
+    } catch {
+      // Ignore unreadable schema file and try next candidate
+    }
+  }
+  return defaults;
+}
+
 export class HistoricalDriftAnalyzer {
   private baselineHistory: Map<string, HistoricalDeploymentRecord[]> = new Map();
   private dataDir: string;
   private storageFilePath: string;
   private sqliteDb: any = null;
   private readonly dockerCollector: DockerCollector;
+  private readonly sloConfig = loadNormalizationSloConfig();
   private static readonly DAILY_ROLLUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
   private static readonly MAX_HISTORY_PER_SERVICE = 20;
 
@@ -435,7 +488,7 @@ export class HistoricalDriftAnalyzer {
     liveP95LatencyMs: number,
     history: HistoricalDeploymentRecord[],
     forecastSteps: number = 3,
-    slaThresholdMs: number = 50.0
+    slaThresholdMs: number = this.sloConfig.defaultLatencySloMs
   ): DriftForecastResult {
     const points: number[] = [
       ...history.map((h) => h.p95LatencyMs),
@@ -449,6 +502,7 @@ export class HistoricalDriftAnalyzer {
         trendDirection: 'STABLE',
         predictedDeployments: [],
         estimatedDeploymentsToSLABreach: null,
+        slaThresholdMs: parseFloat(slaThresholdMs.toFixed(2)),
         predictedNextDriftScore: 0,
         proactiveWarning: 'Collecting ongoing telemetry snapshots to compute OLS drift trajectory.',
       };
@@ -531,9 +585,33 @@ export class HistoricalDriftAnalyzer {
       trendDirection,
       predictedDeployments,
       estimatedDeploymentsToSLABreach,
+      slaThresholdMs: parseFloat(slaThresholdMs.toFixed(2)),
       predictedNextDriftScore,
       proactiveWarning,
     };
+  }
+
+  private resolveServiceSloThresholdMs(
+    serviceId: string,
+    historicalBaselineMs: number,
+    explicitSloMs?: number
+  ): number {
+    if (typeof explicitSloMs === 'number' && Number.isFinite(explicitSloMs) && explicitSloMs > 0) {
+      return parseFloat(explicitSloMs.toFixed(2));
+    }
+    const clean = serviceId.trim().toLowerCase();
+    const base = clean.replace(/-\d+$/, '');
+    const override =
+      this.sloConfig.serviceSloOverrides[clean] ?? this.sloConfig.serviceSloOverrides[base];
+    if (typeof override === 'number' && override > 0) {
+      return parseFloat(override.toFixed(2));
+    }
+    if (historicalBaselineMs > 0) {
+      return parseFloat(
+        Math.max(50.0, historicalBaselineMs * this.sloConfig.sloBaselineMultiplier).toFixed(2)
+      );
+    }
+    return this.sloConfig.defaultLatencySloMs;
   }
 
   /**
@@ -543,7 +621,8 @@ export class HistoricalDriftAnalyzer {
   public async analyzeDrift(
     serviceId: string,
     liveP95LatencyMs: number,
-    matchedContainer?: DockerContainerInfo | null
+    matchedContainer?: DockerContainerInfo | null,
+    explicitSloMs?: number
   ): Promise<DriftAnalysisResult> {
     const sId = serviceId.trim().toLowerCase();
 
@@ -695,7 +774,18 @@ export class HistoricalDriftAnalyzer {
       recommendation = `Slight latency increase (+${(driftScore * 100).toFixed(1)}% above baseline). Within acceptable variance threshold.`;
     }
 
-    const forecast = this.forecastFutureDrift(historicalBaselineMs, effectiveLiveMs, history, 3, 50.0);
+    const serviceSloThresholdMs = this.resolveServiceSloThresholdMs(
+      sId,
+      historicalBaselineMs,
+      explicitSloMs
+    );
+    const forecast = this.forecastFutureDrift(
+      historicalBaselineMs,
+      effectiveLiveMs,
+      history,
+      3,
+      serviceSloThresholdMs
+    );
 
     return {
       serviceId,

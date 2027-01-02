@@ -45,9 +45,9 @@ function runScalabilityAndPScoreTests() {
   // 1. All signals 0 -> 100, gateApplied = false
   const sZero = sEngine.calculateSScore({
     serviceId: 'auth-svc',
-    elasticityScore: 0,
-    statefulnessScore: 0,
-    loadCapacityScore: 0,
+    scalingResponsivenessScore: 0,
+    resourceElasticityScore: 0,
+    scalingStabilityScore: 0,
   });
   assert.equal(sZero.sScore, 100);
   assert.equal(sZero.gateApplied, false);
@@ -68,9 +68,9 @@ function runScalabilityAndPScoreTests() {
   // 2. All signals 1 -> 0, gateApplied = true
   const sOne = sEngine.calculateSScore({
     serviceId: 'auth-svc',
-    elasticityScore: 1,
-    statefulnessScore: 1,
-    loadCapacityScore: 1,
+    scalingResponsivenessScore: 1,
+    resourceElasticityScore: 1,
+    scalingStabilityScore: 1,
   });
   assert.equal(sOne.sScore, 0);
   assert.equal(sOne.gateApplied, true);
@@ -91,14 +91,14 @@ function runScalabilityAndPScoreTests() {
   // 3. One signal 1.0, others 0 -> capped at 50 with gateApplied = true
   const sGated = sEngine.calculateSScore({
     serviceId: 'orders-svc',
-    elasticityScore: 0,
-    statefulnessScore: 1.0, // weight 0.30 -> raw score would be 70 without gate
-    loadCapacityScore: 0,
+    scalingResponsivenessScore: 0,
+    resourceElasticityScore: 1.0, // weight 0.30 -> raw score would be 70 without gate
+    scalingStabilityScore: 0,
   });
   assert.equal(sGated.sScore, 50);
   assert.equal(sGated.gateApplied, true);
   assert.equal(sGated.maturityTier, 'Developing');
-  assert.equal(sGated.componentPenalties.statefulnessPenaltyPts, 30);
+  assert.equal(sGated.componentPenalties.resourceElasticityPenaltyPts, 30);
 
   const pGated = pEngine.calculatePScore({
     serviceId: 'orders-svc',
@@ -113,30 +113,32 @@ function runScalabilityAndPScoreTests() {
   // Boundary check: 0.79 should NOT trigger gate, 0.80 SHOULD trigger gate
   const sBelowGate = sEngine.calculateSScore({
     serviceId: 'orders-svc',
-    elasticityScore: 0,
-    statefulnessScore: 0.79,
-    loadCapacityScore: 0,
+    scalingResponsivenessScore: 0,
+    resourceElasticityScore: 0.79,
+    scalingStabilityScore: 0,
   });
   assert.equal(sBelowGate.gateApplied, false);
   assert.equal(sBelowGate.sScore, 76.3);
+  assert.equal(sBelowGate.maturityTier, 'Mature');
 
   const sAtGate = sEngine.calculateSScore({
     serviceId: 'orders-svc',
-    elasticityScore: 0,
-    statefulnessScore: 0.8,
-    loadCapacityScore: 0,
+    scalingResponsivenessScore: 0,
+    resourceElasticityScore: 0.8,
+    scalingStabilityScore: 0,
   });
   assert.equal(sAtGate.gateApplied, true);
   assert.equal(sAtGate.sScore, 50);
+  assert.equal(sAtGate.maturityTier, 'Developing');
 
   // 4. NaN / Infinity signals are treated as 1.0 (worst case)
   const sNaN = sEngine.calculateSScore({
     serviceId: 'billing-svc',
-    elasticityScore: Number.NaN,
-    statefulnessScore: 0,
-    loadCapacityScore: 0,
+    scalingResponsivenessScore: Number.NaN,
+    resourceElasticityScore: 0,
+    scalingStabilityScore: 0,
   });
-  assert.equal(sNaN.componentPenalties.elasticityPenaltyPts, 35);
+  assert.equal(sNaN.componentPenalties.scalingResponsivenessPenaltyPts, 35);
   assert.equal(sNaN.gateApplied, true);
   assert.equal(sNaN.sScore, 50);
 
@@ -154,15 +156,15 @@ function runScalabilityAndPScoreTests() {
 
   // 5. Invalid weights throw (all zero, negative, NaN)
   assert.throws(
-    () => new ScalabilityEngineService({ elasticityWeight: 0, statefulnessWeight: 0, loadCapacityWeight: 0 }),
+    () => new ScalabilityEngineService({ scalingResponsivenessWeight: 0, resourceElasticityWeight: 0, scalingStabilityWeight: 0 }),
     /Invalid scalability weights/
   );
   assert.throws(
-    () => new ScalabilityEngineService({ elasticityWeight: -1, statefulnessWeight: 1, loadCapacityWeight: 1 }),
+    () => new ScalabilityEngineService({ scalingResponsivenessWeight: -1, resourceElasticityWeight: 1, scalingStabilityWeight: 1 }),
     /Invalid scalability weights/
   );
   assert.throws(
-    () => new ScalabilityEngineService({ elasticityWeight: Number.NaN, statefulnessWeight: 1, loadCapacityWeight: 1 }),
+    () => new ScalabilityEngineService({ scalingResponsivenessWeight: Number.NaN, resourceElasticityWeight: 1, scalingStabilityWeight: 1 }),
     /Invalid scalability weights/
   );
   assert.throws(
@@ -176,26 +178,26 @@ function runScalabilityAndPScoreTests() {
 
   // 6. Weights {2, 2, 1} normalize to 0.4 / 0.4 / 0.2 & caller's object is unchanged
   const customSWeights: ScalabilityWeights = {
-    elasticityWeight: 2,
-    statefulnessWeight: 2,
-    loadCapacityWeight: 1,
+    scalingResponsivenessWeight: 2,
+    resourceElasticityWeight: 2,
+    scalingStabilityWeight: 1,
   };
   const customSEngine = new ScalabilityEngineService(customSWeights);
   assert.deepEqual(customSWeights, {
-    elasticityWeight: 2,
-    statefulnessWeight: 2,
-    loadCapacityWeight: 1,
+    scalingResponsivenessWeight: 2,
+    resourceElasticityWeight: 2,
+    scalingStabilityWeight: 1,
   });
   const normSRes = customSEngine.calculateSScore({
     serviceId: 'norm-svc',
-    elasticityScore: 0.5,
-    statefulnessScore: 0.5,
-    loadCapacityScore: 0.5,
+    scalingResponsivenessScore: 0.5,
+    resourceElasticityScore: 0.5,
+    scalingStabilityScore: 0.5,
   });
   assert.deepEqual(normSRes.componentPenalties, {
-    elasticityPenaltyPts: 20,
-    statefulnessPenaltyPts: 20,
-    loadCapacityPenaltyPts: 10,
+    scalingResponsivenessPenaltyPts: 20,
+    resourceElasticityPenaltyPts: 20,
+    scalingStabilityPenaltyPts: 10,
   });
   assert.equal(normSRes.sScore, 50);
 
@@ -225,11 +227,11 @@ function runScalabilityAndPScoreTests() {
   });
   assert.equal(normPRes.pScore, 50);
 
-  // Ensure default constants match expected 15% Performance (4/3/3/2/3) & 20% Scalability (7/6/7) splits
+  // Ensure default constants match canonical 15% Performance (4/3/3/2/3) & 20% Scalability (7/6/7) splits
   assert.deepEqual(DEFAULT_SCALABILITY_WEIGHTS, {
-    elasticityWeight: 0.35,
-    statefulnessWeight: 0.30,
-    loadCapacityWeight: 0.35,
+    scalingResponsivenessWeight: 0.35,
+    resourceElasticityWeight: 0.30,
+    scalingStabilityWeight: 0.35,
   });
   assert.deepEqual(DEFAULT_PERFORMANCE_WEIGHTS, {
     latencyDriftWeight: 0.2667,
@@ -260,15 +262,15 @@ function runScalabilityAndPScoreTests() {
   // 8. Determinism check
   const det1 = sEngine.calculateSScore({
     serviceId: 'det-svc',
-    elasticityScore: 0.2,
-    statefulnessScore: 0.3,
-    loadCapacityScore: 0.4,
+    scalingResponsivenessScore: 0.2,
+    resourceElasticityScore: 0.3,
+    scalingStabilityScore: 0.4,
   });
   const det2 = sEngine.calculateSScore({
     serviceId: 'det-svc',
-    elasticityScore: 0.2,
-    statefulnessScore: 0.3,
-    loadCapacityScore: 0.4,
+    scalingResponsivenessScore: 0.2,
+    resourceElasticityScore: 0.3,
+    scalingStabilityScore: 0.4,
   });
   assert.equal(det1.sScore, det2.sScore);
   assert.deepEqual(det1.componentPenalties, det2.componentPenalties);

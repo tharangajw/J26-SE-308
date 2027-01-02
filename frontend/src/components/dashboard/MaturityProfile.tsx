@@ -1,9 +1,30 @@
 import React from 'react';
 import { Card, CardHeader, CardTitle, CardContent } from '../ui/Card';
 import { mockAssessmentData } from '../../data/mockData';
+import { useTelemetry } from '../../context/TelemetryContext';
+import {
+  useLivePerformance,
+  type LivePerformanceState,
+} from '../../hooks/useLivePerformance';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, Tooltip } from 'recharts';
 
-export const MaturityProfile: React.FC = () => {
+interface MaturityProfileProps {
+  performance?: LivePerformanceState;
+}
+
+export const MaturityProfile: React.FC<MaturityProfileProps> = ({ performance }) => {
+  const { oScore, telemetry } = useTelemetry();
+  const fallbackPerf = useLivePerformance(!performance);
+  const perf = performance ?? fallbackPerf;
+
+  const perfScore =
+    perf.hasLiveData && perf.opScore !== null
+      ? perf.opScore
+      : mockAssessmentData.dimensions.performance.score;
+  const obsScore = telemetry
+    ? Number(oScore.toFixed(1))
+    : mockAssessmentData.dimensions.observability.score;
+
   const data = [
     {
       subject: 'CI/CD',
@@ -12,7 +33,7 @@ export const MaturityProfile: React.FC = () => {
     },
     {
       subject: 'Performance',
-      A: mockAssessmentData.dimensions.performance.score,
+      A: perfScore,
       fullMark: 100,
     },
     {
@@ -22,7 +43,7 @@ export const MaturityProfile: React.FC = () => {
     },
     {
       subject: 'Observability',
-      A: mockAssessmentData.dimensions.observability.score,
+      A: obsScore,
       fullMark: 100,
     },
   ];
@@ -30,7 +51,14 @@ export const MaturityProfile: React.FC = () => {
   return (
     <Card className="h-full flex flex-col">
       <CardHeader>
-        <CardTitle className="text-sm uppercase tracking-wider text-text-secondary">Maturity Profile</CardTitle>
+        <div className="flex items-center justify-between">
+          <CardTitle className="text-sm uppercase tracking-wider text-text-secondary">Maturity Profile</CardTitle>
+          {perf.hasLiveData && (
+            <span className="font-mono text-[10px] text-brand-perf">
+              Perf: {perfScore.toFixed(1)}
+            </span>
+          )}
+        </div>
       </CardHeader>
       <CardContent className="flex-1 min-h-[300px]">
         <ResponsiveContainer width="100%" height="100%">

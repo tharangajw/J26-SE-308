@@ -8,23 +8,34 @@ import {
   Layers,
   Cpu,
   Sparkles,
-  ArrowRight,
   Terminal,
   FileCode,
-  ShieldAlert,
   Zap
 } from 'lucide-react';
 
+/**
+ * Prescriptive remediation modal displaying ready-to-apply code/YAML patches
+ * (DB indexing, Redis caching, container/HPA tuning) and optional what-if P-Score simulation.
+ */
 export interface RemediationRecommendation {
   id?: string;
   ruleId: string;
   serviceId: string;
-  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE' | 'THROUGHPUT_OPTIMIZATION' | 'RESOURCE_EFFICIENCY';
+  category:
+    | 'DATABASE_INDEXING'
+    | 'REDIS_CACHING'
+    | 'CONTAINER_BASE_IMAGE'
+    | 'THROUGHPUT_OPTIMIZATION'
+    | 'RESOURCE_EFFICIENCY'
+    | 'SCALING_RESPONSIVENESS'
+    | 'RESOURCE_ELASTICITY'
+    | 'SCALING_STABILITY';
   title: string;
   impact: 'HIGH' | 'MEDIUM' | 'LOW';
   effort: 'HIGH' | 'MEDIUM' | 'LOW';
   description: string;
   expectedPScoreImprovement: string;
+  expectedSScoreImprovement?: string;
   projectedServiceDeltaPts?: number;
   triggerEvidence: string;
 }
@@ -262,6 +273,11 @@ CMD ["server.js"]`;
                 {recommendation.category === 'CONTAINER_BASE_IMAGE' && <Cpu className="h-3.5 w-3.5 text-amber-400" />}
                 {recommendation.category === 'THROUGHPUT_OPTIMIZATION' && <Zap className="h-3.5 w-3.5 text-emerald-400" />}
                 {recommendation.category === 'RESOURCE_EFFICIENCY' && <Cpu className="h-3.5 w-3.5 text-violet-400" />}
+                {(recommendation.category === 'SCALING_RESPONSIVENESS' ||
+                  recommendation.category === 'RESOURCE_ELASTICITY' ||
+                  recommendation.category === 'SCALING_STABILITY') && (
+                  <Zap className="h-3.5 w-3.5 text-sky-400" />
+                )}
                 {recommendation.category}
               </div>
             </div>

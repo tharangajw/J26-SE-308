@@ -32,14 +32,14 @@ services:
 
   performance-engine:
     build:
-      context: ./performance/anomaly-detection
+      context: ./performance/engine
       dockerfile: Dockerfile
     image: pscore-performance-engine:latest
     container_name: pscore-performance-engine
     ports:
       - "8000:8000"
     volumes:
-      - ./performance/anomaly-detection:/app
+      - ./performance/engine:/app
       - /var/run/docker.sock:/var/run/docker.sock:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"

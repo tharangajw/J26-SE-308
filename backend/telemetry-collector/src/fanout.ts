@@ -1,3 +1,8 @@
+/**
+ * Call-Tree Fan-Out Topology Engine (Performance P-Score Sub-Component 2 · 3% OP).
+ * Discovers live microservice dependency DAGs (Jaeger traces -> Docker live env/deps -> Prometheus),
+ * detects sequential N+1 waterfalls vs parallel calls, and applies 0.3x API Gateway attenuation.
+ */
 import { DockerCollector, DockerContainerInfo } from './docker.js';
 import { JaegerCollector } from './jaeger.js';
 import { telemetryMongo } from './mongodb.js';
@@ -279,6 +284,10 @@ export class FanOutEngine {
     };
   }
 
+  /**
+   * Computes raw and attenuated fan-out penalties (0.0 ideal -> 1.0 critical), critical-path latency,
+   * and amplification multiplier from the discovered call-tree DAG, then persists to MongoDB.
+   */
   private computeMetricsFromTopology(
     requestedServiceId: string,
     callTreeTopology: DAGNode[],

@@ -25,7 +25,9 @@ import {
   Sliders,
   Cpu,
   Activity,
-  Zap
+  Zap,
+  Maximize2,
+  ShieldCheck
 } from 'lucide-react';
 import { PageContainer } from '../components/layout/PageContainer';
 import { TelemetryService } from '../services/telemetry';
@@ -88,7 +90,12 @@ interface ServiceEvaluation {
   serviceId: string;
   hasTelemetry: boolean;
   pScore: number;
+  sScore?: number;
+  opScore?: number;
+  gateApplied?: boolean;
+  scalabilityGateApplied?: boolean;
   maturityTier: MaturityTierInfo;
+  scalabilityTier?: MaturityTierInfo;
   apdexAndTail?: ApdexAndTailInfo;
   signals: {
     driftScore: number;
@@ -119,6 +126,12 @@ interface ServiceEvaluation {
     isAnomaly: boolean;
     prefiltered: boolean;
     featureAttributions?: FeatureAttributionsInfo;
+    scalingResponsivenessScore?: number;
+    scalingResponsivenessLevel?: string;
+    resourceElasticityScore?: number;
+    resourceElasticityLevel?: string;
+    scalingStabilityScore?: number;
+    scalingStabilityLevel?: string;
   };
   penalties: {
     driftPenaltyPts: number;
@@ -135,6 +148,16 @@ interface ServiceEvaluation {
     p95LatencyMs: number;
     p99LatencyMs?: number;
     rps: number;
+    httpErrorRate?: number;
+    uptimeSeconds?: number;
+    podReplicaCount?: number;
+    hpaTriggerEvents?: number;
+    podSpinUpLagSec?: number;
+  };
+  normalizationProfile?: {
+    cpuLimitMillicores?: number;
+    memoryLimitMB?: number;
+    latencySloMs?: number;
   };
 }
 
@@ -142,12 +165,21 @@ interface RecommendationItem {
   id?: string;
   ruleId: string;
   serviceId: string;
-  category: 'DATABASE_INDEXING' | 'REDIS_CACHING' | 'CONTAINER_BASE_IMAGE' | 'THROUGHPUT_OPTIMIZATION' | 'RESOURCE_EFFICIENCY';
+  category:
+    | 'DATABASE_INDEXING'
+    | 'REDIS_CACHING'
+    | 'CONTAINER_BASE_IMAGE'
+    | 'THROUGHPUT_OPTIMIZATION'
+    | 'RESOURCE_EFFICIENCY'
+    | 'SCALING_RESPONSIVENESS'
+    | 'RESOURCE_ELASTICITY'
+    | 'SCALING_STABILITY';
   title: string;
   impact: 'HIGH' | 'MEDIUM' | 'LOW';
   effort: 'HIGH' | 'MEDIUM' | 'LOW';
   description: string;
   expectedPScoreImprovement: string;
+  expectedSScoreImprovement?: string;
   projectedServiceDeltaPts?: number;
   projectedClusterDeltaPts?: number;
   triggerEvidence: string;
@@ -185,11 +217,16 @@ interface PScoreHistoryPoint {
   timestamp?: number;
   timeSlot?: string;
   overallPScore: number;
+  overallSScore?: number;
+  overallOpScore?: number;
   driftHealthScore: number;
   fanOutHealthScore: number;
   throughputHealthScore?: number;
   resourceHealthScore?: number;
   anomalyHealthScore: number;
+  scalingResponsivenessHealthScore?: number;
+  resourceElasticityHealthScore?: number;
+  scalingStabilityHealthScore?: number;
   apdexScore?: number;
   tierLevel?: number;
 }
@@ -206,15 +243,33 @@ interface PythonPScoreResponse {
   engine: string;
   evaluatedAt: number;
   evaluationLatencyMs: number;
+  scoreUpdateIntervalSec?: number;
   overallPScore: number;
+  overallSScore?: number;
+  overallOpScore?: number;
   maturityScore?: number;
   maturityTier: MaturityTierInfo;
+  scalabilityMaturityTier?: MaturityTierInfo;
+  opRubricRollup?: {
+    overallOpScore: number;
+    performancePts: number;
+    performanceMaxPts: number;
+    scalabilityPts: number;
+    scalabilityMaxPts: number;
+    totalOpPts: number;
+    maxOpPts: number;
+  };
   weights: {
     drift: number;
     fanout: number;
     throughput?: number;
     resource?: number;
     anomaly: number;
+  };
+  scalabilityWeights?: {
+    scalingResponsiveness: number;
+    resourceElasticity: number;
+    scalingStability: number;
   };
   ahpValidation?: AHPValidationInfo;
   clusterSubScores: {
@@ -231,12 +286,42 @@ interface PythonPScoreResponse {
     avgApdexScore?: number;
     avgTailLatencyRatio?: number;
   };
+  clusterScalabilitySubScores?: {
+    scalingResponsivenessHealthScore: number;
+    resourceElasticityHealthScore: number;
+    scalingStabilityHealthScore: number;
+    avgResponsivenessPenalty: number;
+    avgElasticityPenalty: number;
+    avgStabilityPenalty: number;
+  };
   pScoreHistory?: PScoreHistoryPoint[];
+  clusterAggregation?: {
+    method?: string;
+    activeServiceCount?: number;
+    unweightedPScore?: number;
+    unweightedSScore?: number;
+    pCriticalCeilingApplied?: boolean;
+    sCriticalCeilingApplied?: boolean;
+    serviceWeights?: Record<string, number>;
+  };
   serviceEvaluations: ServiceEvaluation[];
   recommendations: RecommendationItem[];
 }
 
-interface WeightPreset {
+interface PairwiseJudgments5x5 {
+  a12: number;
+  a13: number;
+  a14: number;
+  a15: number;
+  a23: number;
+  a24: number;
+  a25: number;
+  a34: number;
+  a35: number;
+  a45: number;
+}
+
+interface WeightPreset extends PairwiseJudgments5x5 {
   id: string;
   label: string;
   drift: number;
@@ -244,19 +329,31 @@ interface WeightPreset {
   throughput: number;
   resource: number;
   anomaly: number;
-  a12: number;
-  a13: number;
-  a23: number;
   description: string;
 }
 
 type PerfTab = 'services' | 'recommendations' | 'advanced';
 
+const SAATY_PAIR_LABELS: { key: keyof PairwiseJudgments5x5; label: string }[] = [
+  { key: 'a12', label: 'a₁₂ (Drift vs. Fan-Out)' },
+  { key: 'a13', label: 'a₁₃ (Drift vs. Throughput)' },
+  { key: 'a14', label: 'a₁₄ (Drift vs. Resource)' },
+  { key: 'a15', label: 'a₁₅ (Drift vs. ML Anomaly)' },
+  { key: 'a23', label: 'a₂₃ (Fan-Out vs. Throughput)' },
+  { key: 'a24', label: 'a₂₄ (Fan-Out vs. Resource)' },
+  { key: 'a25', label: 'a₂₅ (Fan-Out vs. ML Anomaly)' },
+  { key: 'a34', label: 'a₃₄ (Throughput vs. Resource)' },
+  { key: 'a35', label: 'a₃₅ (Throughput vs. ML Anomaly)' },
+  { key: 'a45', label: 'a₄₅ (Resource vs. ML Anomaly)' }
+];
+
 const SAATY_SCALE_OPTIONS: { value: number; label: string }[] = [
   { value: 0.2, label: '1/5 (0.20) — Strongly Inferior' },
   { value: 0.3333, label: '1/3 (0.33) — Moderately Inferior' },
   { value: 0.5, label: '1/2 (0.50) — Slightly Inferior' },
+  { value: 0.6667, label: '2/3 (0.67) — Marginally Inferior' },
   { value: 1, label: '1 (1.00) — Equal Importance' },
+  { value: 1.5, label: '3/2 (1.50) — Marginally Preferred' },
   { value: 2, label: '2 (2.00) — Slightly Preferred' },
   { value: 3, label: '3 (3.00) — Moderately Preferred' },
   { value: 5, label: '5 (5.00) — Strongly Preferred' },
@@ -273,9 +370,16 @@ const WEIGHT_PRESETS: WeightPreset[] = [
     throughput: 3 / 15,
     resource: 2 / 15,
     anomaly: 3 / 15,
-    a12: 1,
-    a13: 1,
+    a12: 1.5,
+    a13: 1.5,
+    a14: 2,
+    a15: 1.5,
     a23: 1,
+    a24: 1.5,
+    a25: 1,
+    a34: 1.5,
+    a35: 1,
+    a45: 0.6667,
     description: 'Default 5-component OP rubric (Drift 4%, Fan-Out 3%, Throughput 3%, Resource 2%, ML Anomaly 3% = 15% Performance).'
   },
   {
@@ -288,7 +392,14 @@ const WEIGHT_PRESETS: WeightPreset[] = [
     anomaly: 0.20,
     a12: 2,
     a13: 2,
-    a23: 1,
+    a14: 3,
+    a15: 2,
+    a23: 0.6667,
+    a24: 1.5,
+    a25: 0.6667,
+    a34: 2,
+    a35: 1,
+    a45: 0.5,
     description: 'Prioritizes P95 latency drift and throughput retention for strict SLA-bound payment & checkout pipelines.'
   },
   {
@@ -299,9 +410,16 @@ const WEIGHT_PRESETS: WeightPreset[] = [
     throughput: 0.30,
     resource: 0.20,
     anomaly: 0.15,
-    a12: 1,
-    a13: 0.5,
+    a12: 1.5,
+    a13: 0.6667,
+    a14: 1,
+    a15: 1.5,
     a23: 0.5,
+    a24: 0.6667,
+    a25: 1,
+    a34: 1.5,
+    a35: 2,
+    a45: 1.5,
     description: 'Prioritizes request processing capacity (RPS) and per-request CPU/memory efficiency for high-volume workloads.'
   }
 ];
@@ -348,11 +466,15 @@ function buildScenarioData(
   if (activeScenario === 'NOMINAL') {
     return {
       engine: 'Simulated Scenario: Nominal Optimal Flow (Level 4)',
-      evaluatedAt: Date.now() / 1000,
+      evaluatedAt: Date.now(),
       evaluationLatencyMs: 11.8,
       overallPScore: 91.5,
+      overallSScore: 94.0,
+      overallOpScore: 92.9,
       maturityTier: classifyScoreToTier(91.5),
-      weights: liveData?.weights || { drift: 0.4, fanout: 0.4, anomaly: 0.2 },
+      scalabilityMaturityTier: classifyScoreToTier(94.0),
+      weights: liveData?.weights || { drift: 4 / 15, fanout: 3 / 15, throughput: 3 / 15, resource: 2 / 15, anomaly: 3 / 15 },
+      scalabilityWeights: liveData?.scalabilityWeights || { scalingResponsiveness: 0.35, resourceElasticity: 0.3, scalingStability: 0.35 },
       ahpValidation: liveData?.ahpValidation,
       clusterSubScores: {
         driftHealthScore: 95.0,
@@ -368,6 +490,14 @@ function buildScenarioData(
         avgApdexScore: 0.995,
         avgTailLatencyRatio: 1.15
       },
+      clusterScalabilitySubScores: {
+        scalingResponsivenessHealthScore: 96.0,
+        resourceElasticityHealthScore: 92.0,
+        scalingStabilityHealthScore: 94.0,
+        avgResponsivenessPenalty: 0.04,
+        avgElasticityPenalty: 0.08,
+        avgStabilityPenalty: 0.06
+      },
       pScoreHistory: liveData?.pScoreHistory,
       recommendations: (liveData?.recommendations || []).slice(0, 2),
       serviceEvaluations: [
@@ -375,6 +505,7 @@ function buildScenarioData(
           serviceId: 'order-service-1',
           hasTelemetry: true,
           pScore: 91.8,
+          sScore: 94.0,
           maturityTier: { level: 4, tier: 'Level 4: Optimized', shortLabel: 'Level 4', summary: 'Sub-millisecond drift' },
           apdexAndTail: { apdexScore: 0.995, apdexRating: 'EXCELLENT', tailLatencyRatio: 1.15, apdexThresholdMs: 50 },
           signals: {
@@ -402,6 +533,7 @@ function buildScenarioData(
           serviceId: 'payment-service-1',
           hasTelemetry: true,
           pScore: 93.0,
+          sScore: 95.0,
           maturityTier: { level: 4, tier: 'Level 4: Optimized', shortLabel: 'Level 4', summary: 'Optimal' },
           apdexAndTail: { apdexScore: 0.998, apdexRating: 'EXCELLENT', tailLatencyRatio: 1.12, apdexThresholdMs: 50 },
           signals: {
@@ -429,6 +561,7 @@ function buildScenarioData(
           serviceId: 'gateway-1',
           hasTelemetry: true,
           pScore: 89.8,
+          sScore: 93.0,
           maturityTier: { level: 4, tier: 'Level 4: Optimized', shortLabel: 'Level 4', summary: 'Optimal' },
           apdexAndTail: { apdexScore: 0.992, apdexRating: 'EXCELLENT', tailLatencyRatio: 1.18, apdexThresholdMs: 50 },
           signals: {
@@ -459,11 +592,15 @@ function buildScenarioData(
   if (activeScenario === 'SEQUENTIAL_N_PLUS_1') {
     return {
       engine: 'Simulated Scenario: Sequential N+1 DB Bottleneck (Level 2)',
-      evaluatedAt: Date.now() / 1000,
+      evaluatedAt: Date.now(),
       evaluationLatencyMs: 48.6,
       overallPScore: 63.8,
+      overallSScore: 68.5,
+      overallOpScore: 66.5,
       maturityTier: classifyScoreToTier(63.8),
-      weights: liveData?.weights || { drift: 0.4, fanout: 0.4, anomaly: 0.2 },
+      scalabilityMaturityTier: classifyScoreToTier(68.5),
+      weights: liveData?.weights || { drift: 4 / 15, fanout: 3 / 15, throughput: 3 / 15, resource: 2 / 15, anomaly: 3 / 15 },
+      scalabilityWeights: liveData?.scalabilityWeights || { scalingResponsiveness: 0.35, resourceElasticity: 0.3, scalingStability: 0.35 },
       ahpValidation: liveData?.ahpValidation,
       clusterSubScores: {
         driftHealthScore: 62.0,
@@ -479,6 +616,14 @@ function buildScenarioData(
         avgApdexScore: 0.81,
         avgTailLatencyRatio: 2.38
       },
+      clusterScalabilitySubScores: {
+        scalingResponsivenessHealthScore: 72.0,
+        resourceElasticityHealthScore: 64.0,
+        scalingStabilityHealthScore: 69.0,
+        avgResponsivenessPenalty: 0.28,
+        avgElasticityPenalty: 0.36,
+        avgStabilityPenalty: 0.31
+      },
       pScoreHistory: liveData?.pScoreHistory,
       recommendations: liveData?.recommendations || [],
       serviceEvaluations: [
@@ -486,6 +631,7 @@ function buildScenarioData(
           serviceId: 'order-service-1',
           hasTelemetry: true,
           pScore: 61.5,
+          sScore: 66.0,
           maturityTier: { level: 2, tier: 'Level 2: Managed', shortLabel: 'Level 2: Managed', summary: 'Sequential Bottleneck' },
           apdexAndTail: { apdexScore: 0.785, apdexRating: 'FAIR', tailLatencyRatio: 2.42, apdexThresholdMs: 50 },
           signals: {
@@ -513,6 +659,7 @@ function buildScenarioData(
           serviceId: 'payment-service-1',
           hasTelemetry: true,
           pScore: 78.0,
+          sScore: 71.0,
           maturityTier: { level: 3, tier: 'Level 3: Resilient', shortLabel: 'Level 3', summary: 'Stable' },
           apdexAndTail: { apdexScore: 0.94, apdexRating: 'EXCELLENT', tailLatencyRatio: 1.35, apdexThresholdMs: 50 },
           signals: {
@@ -543,11 +690,15 @@ function buildScenarioData(
   if (activeScenario === 'POD_WARMUP') {
     return {
       engine: 'Simulated Scenario: Pod Cold Start with 90s Grace Filter',
-      evaluatedAt: Date.now() / 1000,
+      evaluatedAt: Date.now(),
       evaluationLatencyMs: 18.0,
       overallPScore: 78.4,
+      overallSScore: 74.0,
+      overallOpScore: 75.9,
       maturityTier: classifyScoreToTier(78.4),
-      weights: liveData?.weights || { drift: 0.4, fanout: 0.4, anomaly: 0.2 },
+      scalabilityMaturityTier: classifyScoreToTier(74.0),
+      weights: liveData?.weights || { drift: 4 / 15, fanout: 3 / 15, throughput: 3 / 15, resource: 2 / 15, anomaly: 3 / 15 },
+      scalabilityWeights: liveData?.scalabilityWeights || { scalingResponsiveness: 0.35, resourceElasticity: 0.3, scalingStability: 0.35 },
       ahpValidation: liveData?.ahpValidation,
       clusterSubScores: {
         driftHealthScore: 85.0,
@@ -563,6 +714,14 @@ function buildScenarioData(
         avgApdexScore: 0.96,
         avgTailLatencyRatio: 1.35
       },
+      clusterScalabilitySubScores: {
+        scalingResponsivenessHealthScore: 70.0,
+        resourceElasticityHealthScore: 76.0,
+        scalingStabilityHealthScore: 76.0,
+        avgResponsivenessPenalty: 0.30,
+        avgElasticityPenalty: 0.24,
+        avgStabilityPenalty: 0.24
+      },
       pScoreHistory: liveData?.pScoreHistory,
       recommendations: liveData?.recommendations || [],
       serviceEvaluations: [
@@ -570,6 +729,7 @@ function buildScenarioData(
           serviceId: 'order-service-1',
           hasTelemetry: true,
           pScore: 78.4,
+          sScore: 74.0,
           maturityTier: { level: 3, tier: 'Level 3: Resilient', shortLabel: 'Level 3: Resilient', summary: 'Warmup Suppressed' },
           apdexAndTail: { apdexScore: 0.96, apdexRating: 'EXCELLENT', tailLatencyRatio: 1.35, apdexThresholdMs: 50 },
           signals: {
@@ -600,11 +760,15 @@ function buildScenarioData(
   if (activeScenario === 'TRAFFIC_SPIKE') {
     return {
       engine: 'Simulated Scenario: 200 VU Traffic Spike Burst (Level 1)',
-      evaluatedAt: Date.now() / 1000,
+      evaluatedAt: Date.now(),
       evaluationLatencyMs: 22.4,
       overallPScore: 38.2,
+      overallSScore: 36.5,
+      overallOpScore: 37.2,
       maturityTier: classifyScoreToTier(38.2),
-      weights: liveData?.weights || { drift: 0.4, fanout: 0.4, anomaly: 0.2 },
+      scalabilityMaturityTier: classifyScoreToTier(36.5),
+      weights: liveData?.weights || { drift: 4 / 15, fanout: 3 / 15, throughput: 3 / 15, resource: 2 / 15, anomaly: 3 / 15 },
+      scalabilityWeights: liveData?.scalabilityWeights || { scalingResponsiveness: 0.35, resourceElasticity: 0.3, scalingStability: 0.35 },
       ahpValidation: liveData?.ahpValidation,
       clusterSubScores: {
         driftHealthScore: 35.0,
@@ -620,6 +784,14 @@ function buildScenarioData(
         avgApdexScore: 0.54,
         avgTailLatencyRatio: 3.25
       },
+      clusterScalabilitySubScores: {
+        scalingResponsivenessHealthScore: 32.0,
+        resourceElasticityHealthScore: 35.0,
+        scalingStabilityHealthScore: 42.0,
+        avgResponsivenessPenalty: 0.68,
+        avgElasticityPenalty: 0.65,
+        avgStabilityPenalty: 0.58
+      },
       pScoreHistory: liveData?.pScoreHistory,
       recommendations: liveData?.recommendations || [],
       serviceEvaluations: [
@@ -627,6 +799,9 @@ function buildScenarioData(
           serviceId: 'order-service-1',
           hasTelemetry: true,
           pScore: 34.8,
+          sScore: 34.0,
+          gateApplied: true,
+          scalabilityGateApplied: true,
           maturityTier: { level: 1, tier: 'Level 1: Reactive', shortLabel: 'Level 1', summary: 'Spike Anomaly Detected' },
           apdexAndTail: { apdexScore: 0.485, apdexRating: 'POOR', tailLatencyRatio: 3.45, apdexThresholdMs: 50 },
           signals: {
@@ -654,6 +829,7 @@ function buildScenarioData(
           serviceId: 'payment-service-1',
           hasTelemetry: true,
           pScore: 41.5,
+          sScore: 39.0,
           maturityTier: { level: 2, tier: 'Level 2: Managed', shortLabel: 'Level 2', summary: 'High Latency' },
           apdexAndTail: { apdexScore: 0.595, apdexRating: 'POOR', tailLatencyRatio: 3.05, apdexThresholdMs: 50 },
           signals: {
@@ -693,10 +869,17 @@ export const PerformanceDimensionPage: React.FC = () => {
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>('BALANCED');
   const [useCustomPairwise, setUseCustomPairwise] = useState<boolean>(false);
-  const [pairwiseJudgments, setPairwiseJudgments] = useState<{ a12: number; a13: number; a23: number }>({
-    a12: 1,
-    a13: 2,
-    a23: 2
+  const [pairwiseJudgments, setPairwiseJudgments] = useState<PairwiseJudgments5x5>({
+    a12: WEIGHT_PRESETS[0].a12,
+    a13: WEIGHT_PRESETS[0].a13,
+    a14: WEIGHT_PRESETS[0].a14,
+    a15: WEIGHT_PRESETS[0].a15,
+    a23: WEIGHT_PRESETS[0].a23,
+    a24: WEIGHT_PRESETS[0].a24,
+    a25: WEIGHT_PRESETS[0].a25,
+    a34: WEIGHT_PRESETS[0].a34,
+    a35: WEIGHT_PRESETS[0].a35,
+    a45: WEIGHT_PRESETS[0].a45
   });
   const [simulatedRecIds, setSimulatedRecIds] = useState<string[]>([]);
   const [capturedBaseline, setCapturedBaseline] = useState<BaselineSnapshot | null>(null);
@@ -716,7 +899,7 @@ export const PerformanceDimensionPage: React.FC = () => {
     [selectedPresetId]
   );
 
-  const fetchCompositePScore = useCallback(async () => {
+  const fetchCompositePScore = useCallback(async (forceRefresh = false) => {
     setIsRefreshing(true);
     try {
       const collected = TelemetryService.getCollectedServices();
@@ -729,7 +912,13 @@ export const PerformanceDimensionPage: React.FC = () => {
         qs += `&services=${encodeURIComponent(collected.join(','))}`;
       }
       if (useCustomPairwise) {
-        qs += `&a12=${pairwiseJudgments.a12}&a13=${pairwiseJudgments.a13}&a23=${pairwiseJudgments.a23}`;
+        const pairParams = SAATY_PAIR_LABELS.map(
+          ({ key }) => `${key}=${pairwiseJudgments[key]}`
+        ).join('&');
+        qs += `&${pairParams}`;
+      }
+      if (forceRefresh) {
+        qs += '&force=true';
       }
       const urls = [`/api/anomaly/pscore/evaluate${qs}`];
       let payload: PythonPScoreResponse | null = null;
@@ -764,8 +953,8 @@ export const PerformanceDimensionPage: React.FC = () => {
   }, [activePreset, useCustomPairwise, pairwiseJudgments]);
 
   useEffect(() => {
-    fetchCompositePScore();
-    const interval = setInterval(fetchCompositePScore, 60_000);
+    fetchCompositePScore(false);
+    const interval = setInterval(() => fetchCompositePScore(false), 60_000);
     return () => clearInterval(interval);
   }, [fetchCompositePScore]);
 
@@ -823,38 +1012,115 @@ export const PerformanceDimensionPage: React.FC = () => {
 
   const simulationSummary = useMemo(() => {
     const baseScore = activeData?.overallPScore ?? 0;
+    const baseSScore = activeData?.overallSScore ?? 0;
     const allRecs = activeData?.recommendations || [];
     const activeSimulatedRecs = allRecs.filter((r) =>
       simulatedRecIds.includes(r.id || `${r.serviceId}-${r.ruleId}`)
     );
 
+    const isScalabilityRec = (r: RecommendationItem) =>
+      r.category.startsWith('SCALING_') || r.category === 'RESOURCE_ELASTICITY';
+
     const serviceDeltaMap: Record<string, number> = {};
+    const serviceScaleDeltaMap: Record<string, number> = {};
+    const simulatedCategoriesByService: Record<string, Set<string>> = {};
+
     for (const r of activeSimulatedRecs) {
       const delta = r.projectedServiceDeltaPts ?? 4.0;
-      serviceDeltaMap[r.serviceId] = (serviceDeltaMap[r.serviceId] || 0) + delta;
+      if (!simulatedCategoriesByService[r.serviceId]) {
+        simulatedCategoriesByService[r.serviceId] = new Set();
+      }
+      simulatedCategoriesByService[r.serviceId].add(r.category);
+      if (isScalabilityRec(r)) {
+        serviceScaleDeltaMap[r.serviceId] = (serviceScaleDeltaMap[r.serviceId] || 0) + delta;
+      } else {
+        serviceDeltaMap[r.serviceId] = (serviceDeltaMap[r.serviceId] || 0) + delta;
+      }
     }
 
-    const evals = activeData?.serviceEvaluations || [];
-    let totalProjectedScore = 0;
-    for (const ev of evals) {
-      const gain = serviceDeltaMap[ev.serviceId] || 0;
-      const proj = Math.min(100, ev.pScore + gain);
-      totalProjectedScore += proj;
+    const evals = (activeData?.serviceEvaluations || []).filter((e) => e.hasTelemetry);
+    const backendWeights = activeData?.clusterAggregation?.serviceWeights;
+    const rawWeights = evals.map((ev) => {
+      const w = backendWeights?.[ev.serviceId];
+      return typeof w === 'number' && w > 0 ? w : 1 / Math.max(1, evals.length);
+    });
+    const weightSum = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
+    const normWeights = rawWeights.map((w) => w / weightSum);
+
+    const CRITICAL_GATE_THRESHOLD = 0.8;
+    const CRITICAL_GATE_CAP = 50.0;
+
+    let weightedProjectedP = 0;
+    let weightedProjectedS = 0;
+    let hasCriticalPFailure = false;
+    let hasCriticalSFailure = false;
+
+    evals.forEach((ev, idx) => {
+      const cats = simulatedCategoriesByService[ev.serviceId] || new Set<string>();
+      const pGain = serviceDeltaMap[ev.serviceId] || 0;
+      const sGain = serviceScaleDeltaMap[ev.serviceId] || 0;
+
+      // Mirror backend Critical Component Gate (>= 0.80 -> cap 50.0) unless the blocking component's fix is simulated
+      const unaddressedPCritical =
+        (ev.signals.driftScore >= CRITICAL_GATE_THRESHOLD && !cats.has('DATABASE_INDEXING')) ||
+        (ev.signals.fanOutScore >= CRITICAL_GATE_THRESHOLD && !cats.has('REDIS_CACHING')) ||
+        ((ev.signals.throughputScore ?? 0) >= CRITICAL_GATE_THRESHOLD && !cats.has('THROUGHPUT_OPTIMIZATION')) ||
+        ((ev.signals.resourceScore ?? 0) >= CRITICAL_GATE_THRESHOLD && !cats.has('RESOURCE_EFFICIENCY')) ||
+        (ev.signals.anomalyScore >= CRITICAL_GATE_THRESHOLD && !cats.has('CONTAINER_BASE_IMAGE'));
+
+      const unaddressedSCritical =
+        ((ev.signals.scalingResponsivenessScore ?? 0) >= CRITICAL_GATE_THRESHOLD && !cats.has('SCALING_RESPONSIVENESS')) ||
+        ((ev.signals.resourceElasticityScore ?? 0) >= CRITICAL_GATE_THRESHOLD && !cats.has('RESOURCE_ELASTICITY')) ||
+        ((ev.signals.scalingStabilityScore ?? 0) >= CRITICAL_GATE_THRESHOLD && !cats.has('SCALING_STABILITY'));
+
+      let projP = Math.min(100, ev.pScore + pGain);
+      if (unaddressedPCritical || (ev.gateApplied && pGain === 0)) {
+        projP = Math.min(projP, CRITICAL_GATE_CAP);
+      }
+
+      let projS = Math.min(100, (ev.sScore ?? baseSScore) + sGain);
+      if (unaddressedSCritical || (ev.scalabilityGateApplied && sGain === 0)) {
+        projS = Math.min(projS, CRITICAL_GATE_CAP);
+      }
+
+      const w = normWeights[idx];
+      if (evals.length > 1 && w >= 0.25) {
+        if (projP < 50.0 || unaddressedPCritical) hasCriticalPFailure = true;
+        if (projS < 50.0 || unaddressedSCritical) hasCriticalSFailure = true;
+      }
+
+      weightedProjectedP += projP * w;
+      weightedProjectedS += projS * w;
+    });
+
+    // Mirror backend cluster critical-service degradation ceiling (cap at 69.9 if a >=25%-weight service stays < 50)
+    if (hasCriticalPFailure && weightedProjectedP >= 70.0) {
+      weightedProjectedP = 69.9;
+    }
+    if (hasCriticalSFailure && weightedProjectedS >= 70.0) {
+      weightedProjectedS = 69.9;
     }
 
     const projectedOverallScore =
-      evals.length > 0 ? Math.min(100, totalProjectedScore / evals.length) : baseScore;
-    const totalClusterGain = Math.max(0, projectedOverallScore - baseScore);
+      evals.length > 0 ? Math.min(100, Math.round(weightedProjectedP * 10) / 10) : baseScore;
+    const projectedOverallSScore =
+      evals.length > 0 ? Math.min(100, Math.round(weightedProjectedS * 10) / 10) : baseSScore;
+    const totalClusterGain = Math.max(0, Math.round((projectedOverallScore - baseScore) * 10) / 10);
+    const totalClusterSGain = Math.max(0, Math.round((projectedOverallSScore - baseSScore) * 10) / 10);
     const projectedTier = classifyScoreToTier(projectedOverallScore);
 
     return {
       isSimulating: activeSimulatedRecs.length > 0,
       simulatedCount: activeSimulatedRecs.length,
       baseScore,
+      baseSScore,
       projectedOverallScore,
+      projectedOverallSScore,
       totalClusterGain,
+      totalClusterSGain,
       projectedTier,
-      serviceDeltaMap
+      serviceDeltaMap,
+      serviceScaleDeltaMap
     };
   }, [activeData, simulatedRecIds]);
 
@@ -907,7 +1173,7 @@ export const PerformanceDimensionPage: React.FC = () => {
   const ciValue =
     activeData?.ahpValidation?.consistencyIndex ?? activeData?.ahpValidation?.consistencyIndexCI ?? 0;
   const riValue =
-    activeData?.ahpValidation?.randomIndex ?? activeData?.ahpValidation?.randomIndexRI ?? 0.58;
+    activeData?.ahpValidation?.randomIndex ?? activeData?.ahpValidation?.randomIndexRI ?? 1.12;
   const isAhpConsistent = activeData?.ahpValidation?.isConsistent ?? crValue < 0.1;
 
   const getTierBadgeColor = (level?: number) => {
@@ -955,6 +1221,24 @@ export const PerformanceDimensionPage: React.FC = () => {
             <Cpu className="h-3 w-3" /> RESOURCE EFF
           </span>
         );
+      case 'SCALING_RESPONSIVENESS':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/12 border border-sky-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-sky-300">
+            <Zap className="h-3 w-3" /> SCALING RESP
+          </span>
+        );
+      case 'RESOURCE_ELASTICITY':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/12 border border-cyan-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-cyan-300">
+            <Maximize2 className="h-3 w-3" /> ELASTICITY
+          </span>
+        );
+      case 'SCALING_STABILITY':
+        return (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/12 border border-indigo-500/30 px-3 py-1 font-mono text-[10px] font-semibold text-indigo-300">
+            <ShieldCheck className="h-3 w-3" /> SCALING STAB
+          </span>
+        );
     }
   };
 
@@ -978,7 +1262,7 @@ export const PerformanceDimensionPage: React.FC = () => {
             trimmed
           );
           setSelectedServiceFilter(trimmed);
-          fetchCompositePScore();
+          fetchCompositePScore(true);
         }}
       />
 
@@ -989,12 +1273,12 @@ export const PerformanceDimensionPage: React.FC = () => {
         {/* Top Eyebrow & Pill Action Bar */}
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="perf-eyebrow">Performance &amp; Scalability · P-Score Engine</span>
+            <span className="perf-eyebrow">Performance &amp; Scalability · P-Score &amp; S-Score Engine</span>
             <EditorialNodesDoodle />
             {!errorMsg && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Live Telemetry
+                Live Telemetry · 15s Scrape / 1m Score
               </span>
             )}
           </div>
@@ -1002,7 +1286,7 @@ export const PerformanceDimensionPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={fetchCompositePScore}
+              onClick={() => fetchCompositePScore(true)}
               disabled={isRefreshing}
               className="perf-pill-secondary px-4 py-2 text-xs"
             >
@@ -1141,24 +1425,45 @@ export const PerformanceDimensionPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Right Elevated Composite P-Score Card */}
+          {/* Right Elevated Composite P-Score & S-Score Card */}
           <div className="lg:col-span-5">
             <div className="perf-card p-6 sm:p-7 space-y-6">
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <span className="perf-eyebrow">Composite Index</span>
-                  <div className="flex items-baseline gap-1.5 mt-2">
-                    <span className="text-5xl font-bold font-mono tracking-tight text-[#FB923C]">
-                      {isLoading || !activeData ? '--' : activeData.overallPScore.toFixed(1)}
-                    </span>
-                    <span className="text-sm font-mono text-zinc-500">/100</span>
-                  </div>
-                  {activeData?.maturityScore != null && (
-                    <div className="mt-1.5 font-mono text-[11px] text-zinc-400">
-                      1h Maturity Mean:{' '}
-                      <strong className="text-zinc-200">{activeData.maturityScore.toFixed(1)}</strong>
+                  <span className="perf-eyebrow">Operational Performance (35% OP)</span>
+                  <div className="flex flex-wrap items-baseline gap-4 mt-2">
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-[11px] font-mono uppercase text-zinc-400">P</span>
+                      <span className="text-4xl font-bold font-mono tracking-tight text-[#FB923C]">
+                        {isLoading || !activeData ? '--' : activeData.overallPScore.toFixed(1)}
+                      </span>
+                      <span className="text-xs font-mono text-zinc-500">/100</span>
                     </div>
-                  )}
+                    <div className="h-6 w-px bg-white/[0.1]" />
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-[11px] font-mono uppercase text-zinc-400">S</span>
+                      <span className="text-4xl font-bold font-mono tracking-tight text-sky-400">
+                        {isLoading || !activeData || activeData.overallSScore == null
+                          ? '--'
+                          : activeData.overallSScore.toFixed(1)}
+                      </span>
+                      <span className="text-xs font-mono text-zinc-500">/100</span>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-zinc-400">
+                    {activeData?.overallOpScore != null && (
+                      <span>
+                        Combined OP:{' '}
+                        <strong className="text-emerald-400">{activeData.overallOpScore.toFixed(1)}/100</strong>
+                      </span>
+                    )}
+                    {activeData?.maturityScore != null && (
+                      <span>
+                        1h Mean:{' '}
+                        <strong className="text-zinc-200">{activeData.maturityScore.toFixed(1)}</strong>
+                      </span>
+                    )}
+                  </div>
                   {simulationSummary.isSimulating && (
                     <span className="mt-2 inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3 py-0.5 font-mono text-xs font-semibold text-emerald-300">
                       → {simulationSummary.projectedOverallScore.toFixed(1)} (+{simulationSummary.totalClusterGain.toFixed(1)})
@@ -1168,7 +1473,7 @@ export const PerformanceDimensionPage: React.FC = () => {
                 <div className="flex flex-col items-end gap-2">
                   <EditorialSparkle className="h-5 w-5" />
                   <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-3 py-1 font-mono text-[10px] text-zinc-400">
-                    5-Pillar · 15% OP
+                    P 15% · S 20%
                   </span>
                 </div>
               </div>
@@ -1209,7 +1514,7 @@ export const PerformanceDimensionPage: React.FC = () => {
         <PerformanceScenarioInjector
           activeScenario={activeScenario}
           onSelectScenario={setActiveScenario}
-          onRefreshLive={fetchCompositePScore}
+          onRefreshLive={() => fetchCompositePScore(true)}
         />
       )}
 
@@ -1219,12 +1524,12 @@ export const PerformanceDimensionPage: React.FC = () => {
           <div className="flex items-center gap-3">
             <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
             <span>
-              {errorMsg} Ensure <strong>pscore-anomaly-detection</strong> (:8000) is running.
+              {errorMsg} Ensure <strong>pscore-performance-engine</strong> (:8000) is running.
             </span>
           </div>
           <button
             type="button"
-            onClick={fetchCompositePScore}
+            onClick={() => fetchCompositePScore(true)}
             className="rounded-full border border-rose-500/40 bg-rose-500/15 px-4 py-1.5 text-rose-200 hover:bg-rose-500/25 font-mono text-xs transition-colors"
           >
             Retry
@@ -1427,6 +1732,142 @@ export const PerformanceDimensionPage: React.FC = () => {
         </div>
       </section>
 
+      {/* Open Canvas Band: 3 Scalability Sub-Engine Health Cards (20% OP Rubric · S-Score) */}
+      <section className="space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1.5">
+            <span className="perf-eyebrow text-sky-400">3 Scalability Sub-Components (20% OP Rubric · S-Score)</span>
+            <h2 className="text-2xl sm:text-3xl font-medium tracking-[-0.02em] text-zinc-100">
+              Three pillars of{' '}
+              <EditorialHighlight accent="blue" underline="wave">
+                scalability
+              </EditorialHighlight>
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="text-sm text-zinc-400 max-w-md leading-relaxed">
+              Scaling Responsiveness (7%), Resource Elasticity (6%), and Scaling Stability (7%) combine into the live S-Score ({activeData?.overallSScore != null ? `${activeData.overallSScore.toFixed(1)}/100` : '--'}).
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {/* S1: Scaling Responsiveness */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-sky-500/25 bg-sky-500/10 text-sky-400">
+                <Zap className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.scalabilityWeights?.scalingResponsiveness ?? 0.35) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Scaling Responsiveness</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">HPA reaction speed, pod spin-up lag (15s–90s) &amp; stall detection (7% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-sky-400">
+                  {activeData?.clusterScalabilitySubScores?.scalingResponsivenessHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterScalabilitySubScores?.avgResponsivenessPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-sky-400 transition-all duration-500"
+                  style={{ width: `${activeData?.clusterScalabilitySubScores?.scalingResponsivenessHealthScore ?? 100}%` }}
+                />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </div>
+          </div>
+
+          {/* S2: Resource Elasticity */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-cyan-500/25 bg-cyan-500/10 text-cyan-400">
+                <Maximize2 className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.scalabilityWeights?.resourceElasticity ?? 0.30) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Resource Elasticity</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Replica proportionality vs traffic growth &amp; headroom efficiency (6% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-cyan-400">
+                  {activeData?.clusterScalabilitySubScores?.resourceElasticityHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterScalabilitySubScores?.avgElasticityPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-cyan-400 transition-all duration-500"
+                  style={{ width: `${activeData?.clusterScalabilitySubScores?.resourceElasticityHealthScore ?? 100}%` }}
+                />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </div>
+          </div>
+
+          {/* S3: Scaling Stability */}
+          <div className="perf-card perf-card-lift p-5 flex flex-col justify-between gap-5">
+            <div className="flex items-start justify-between">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-indigo-500/25 bg-indigo-500/10 text-indigo-400">
+                <ShieldCheck className="h-4 w-4" />
+              </div>
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {Math.round((activeData?.scalabilityWeights?.scalingStability ?? 0.35) * 100)}% Wt
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-serif-editorial text-lg font-semibold text-zinc-100">Scaling Stability</h3>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">Pod thrashing/flapping oscillations &amp; HPA trigger churn resistance (7% OP).</p>
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between">
+                <span className="font-mono text-xl font-bold text-indigo-400">
+                  {activeData?.clusterScalabilitySubScores?.scalingStabilityHealthScore ?? 100}
+                  <span className="text-[11px] font-normal text-zinc-500">/100</span>
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  P {(activeData?.clusterScalabilitySubScores?.avgStabilityPenalty ?? 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-indigo-400 transition-all duration-500"
+                  style={{ width: `${activeData?.clusterScalabilitySubScores?.scalingStabilityHealthScore ?? 100}%` }}
+                />
+              </div>
+              <div className="pt-2 border-t border-white/[0.07] flex justify-end">
+                <Link to="/dimensions/performance/calculation" className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-400 hover:text-[#F5C451] transition-colors">
+                  Formula <ArrowUpRight className="h-3 w-3" />
+                </Link>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Workspace Band: Microservices, Optimizations & Advanced */}
       <section className="space-y-7">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
@@ -1547,10 +1988,27 @@ export const PerformanceDimensionPage: React.FC = () => {
                       </div>
 
                       <div className="text-right">
-                        <div className="font-mono text-2xl font-bold text-[#FB923C]">
-                          {svc.pScore.toFixed(1)}
-                          <span className="text-xs font-normal text-zinc-500">/100</span>
+                        <div className="flex items-baseline justify-end gap-3 font-mono">
+                          <div>
+                            <span className="text-[10px] text-zinc-500 mr-1">P</span>
+                            <span className="text-2xl font-bold text-[#FB923C]">
+                              {svc.pScore.toFixed(1)}
+                            </span>
+                          </div>
+                          {svc.sScore != null && (
+                            <div>
+                              <span className="text-[10px] text-zinc-500 mr-1">S</span>
+                              <span className="text-2xl font-bold text-sky-400">
+                                {svc.sScore.toFixed(1)}
+                              </span>
+                            </div>
+                          )}
                         </div>
+                        {svc.opScore != null && (
+                          <div className="font-mono text-[10px] text-emerald-400 mt-0.5">
+                            OP {svc.opScore.toFixed(1)}/100
+                          </div>
+                        )}
                         {simDelta > 0 && (
                           <span className="font-mono text-xs font-semibold text-emerald-400">
                             → {projectedSvcScore.toFixed(1)}
@@ -1590,6 +2048,9 @@ export const PerformanceDimensionPage: React.FC = () => {
                         <span>Apdex <strong className="text-emerald-400">{svc.apdexAndTail?.apdexScore?.toFixed(2) ?? '0.99'}</strong></span>
                         <span>CPU {svc.rawMetrics.cpuUsageMillicores}m</span>
                         <span>RAM {svc.rawMetrics.memoryUsageMB}MB</span>
+                        {svc.rawMetrics.podReplicaCount != null && (
+                          <span>Replicas <strong className="text-sky-300">{svc.rawMetrics.podReplicaCount}</strong></span>
+                        )}
                       </div>
                       {driver && (
                         <span className="text-[11px] text-zinc-500 truncate max-w-[220px]" title={driver}>
@@ -1683,9 +2144,10 @@ export const PerformanceDimensionPage: React.FC = () => {
             {simulationSummary.isSimulating && (
               <div className="rounded-[20px] border border-emerald-500/35 bg-emerald-500/[0.08] px-5 py-4 flex flex-wrap items-center justify-between gap-4 font-mono text-xs">
                 <span className="text-emerald-300 font-semibold">
-                  Projected P-Score ({simulationSummary.simulatedCount} fixes):{' '}
-                  {simulationSummary.baseScore.toFixed(1)} → {simulationSummary.projectedOverallScore.toFixed(1)} (+
-                  {simulationSummary.totalClusterGain.toFixed(1)} pts)
+                  Projected ({simulationSummary.simulatedCount} fixes): P {simulationSummary.baseScore.toFixed(1)} → {simulationSummary.projectedOverallScore.toFixed(1)} (+{simulationSummary.totalClusterGain.toFixed(1)})
+                  {simulationSummary.totalClusterSGain > 0 && (
+                    <> · S {simulationSummary.baseSScore.toFixed(1)} → {simulationSummary.projectedOverallSScore.toFixed(1)} (+{simulationSummary.totalClusterSGain.toFixed(1)})</>
+                  )}
                 </span>
                 <span
                   className={`rounded-full border px-3 py-1 font-semibold ${getTierBadgeColor(
@@ -1817,7 +2279,18 @@ export const PerformanceDimensionPage: React.FC = () => {
                     onClick={() => {
                       setSelectedPresetId(preset.id);
                       setUseCustomPairwise(false);
-                      setPairwiseJudgments({ a12: preset.a12, a13: preset.a13, a23: preset.a23 });
+                      setPairwiseJudgments({
+                        a12: preset.a12,
+                        a13: preset.a13,
+                        a14: preset.a14,
+                        a15: preset.a15,
+                        a23: preset.a23,
+                        a24: preset.a24,
+                        a25: preset.a25,
+                        a34: preset.a34,
+                        a35: preset.a35,
+                        a45: preset.a45
+                      });
                     }}
                     className={`rounded-2xl border p-4 text-left transition-all ${
                       !useCustomPairwise && selectedPresetId === preset.id
@@ -1845,54 +2318,30 @@ export const PerformanceDimensionPage: React.FC = () => {
               </div>
 
               {useCustomPairwise && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-2xl border border-sky-500/25 bg-sky-500/[0.05] p-5 text-xs">
-                  <div>
-                    <label className="block font-mono text-[11px] text-zinc-400 mb-2">
-                      a₁₂ (Drift vs. Fan-Out)
-                    </label>
-                    <select
-                      value={pairwiseJudgments.a12}
-                      onChange={(e) =>
-                        setPairwiseJudgments((p) => ({ ...p, a12: parseFloat(e.target.value) }))
-                      }
-                      className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-3 py-2 font-mono text-xs text-zinc-100"
-                    >
-                      {SAATY_SCALE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                      ))}
-                    </select>
+                <div className="space-y-3 rounded-2xl border border-sky-500/25 bg-sky-500/[0.05] p-5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-sky-300">
+                    <span>5×5 Upper-Triangular Pairwise Judgments (10 Pairs · RI = 1.12)</span>
+                    <span className="text-zinc-400">Lower triangle auto-filled via reciprocity a_ji = 1/a_ij</span>
                   </div>
-                  <div>
-                    <label className="block font-mono text-[11px] text-zinc-400 mb-2">
-                      a₁₃ (Drift vs. Throughput)
-                    </label>
-                    <select
-                      value={pairwiseJudgments.a13}
-                      onChange={(e) =>
-                        setPairwiseJudgments((p) => ({ ...p, a13: parseFloat(e.target.value) }))
-                      }
-                      className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-3 py-2 font-mono text-xs text-zinc-100"
-                    >
-                      {SAATY_SCALE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block font-mono text-[11px] text-zinc-400 mb-2">
-                      a₂₃ (Fan-Out vs. Throughput)
-                    </label>
-                    <select
-                      value={pairwiseJudgments.a23}
-                      onChange={(e) =>
-                        setPairwiseJudgments((p) => ({ ...p, a23: parseFloat(e.target.value) }))
-                      }
-                      className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-3 py-2 font-mono text-xs text-zinc-100"
-                    >
-                      {SAATY_SCALE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                      ))}
-                    </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                    {SAATY_PAIR_LABELS.map(({ key, label }) => (
+                      <div key={key}>
+                        <label className="block font-mono text-[11px] text-zinc-400 mb-1.5">
+                          {label}
+                        </label>
+                        <select
+                          value={pairwiseJudgments[key]}
+                          onChange={(e) =>
+                            setPairwiseJudgments((p) => ({ ...p, [key]: parseFloat(e.target.value) }))
+                          }
+                          className="w-full rounded-xl border border-white/[0.12] bg-[#0B0F17] px-2.5 py-2 font-mono text-[11px] text-zinc-100"
+                        >
+                          {SAATY_SCALE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -1972,12 +2421,13 @@ export const PerformanceDimensionPage: React.FC = () => {
                       const derivedTierLevel =
                         pt.tierLevel ??
                         (pt.overallPScore >= 85 ? 4 : pt.overallPScore >= 70 ? 3 : pt.overallPScore >= 50 ? 2 : 1);
+                      const sScoreSuffix = pt.overallSScore != null ? ` | S-Score: ${pt.overallSScore.toFixed(1)}` : '';
                       const timeSuffix = pt.timeSlot ? ` @ ${pt.timeSlot}` : '';
                       return (
                         <div
                           key={`${pt.timestampMs ?? pt.timestamp ?? idx}-${idx}`}
                           className="flex-1 flex flex-col items-center"
-                          title={`P-Score: ${pt.overallPScore.toFixed(1)} (Tier L${derivedTierLevel})${timeSuffix}`}
+                          title={`P-Score: ${pt.overallPScore.toFixed(1)}${sScoreSuffix} (Tier L${derivedTierLevel})${timeSuffix}`}
                         >
                           <div
                             className={`w-full rounded-t-md ${barColor}`}
@@ -1991,12 +2441,21 @@ export const PerformanceDimensionPage: React.FC = () => {
               )}
             </div>
 
-            {/* SRE Error Budget Burn Rate */}
+            {/* SRE Error Budget Burn Rate (Estimated Proxy) */}
             <ErrorBudgetBurnWidget
               sloTargetPct={99.9}
               avgLatencyMs={avgLatency}
-              latencyThresholdMs={150.0}
-              driftPenalty={activeData?.clusterSubScores?.avgDriftPenalty ?? 0.05}
+              latencyThresholdMs={
+                activeEvals.length > 0
+                  ? activeEvals.reduce((sum, s) => sum + (s.normalizationProfile?.latencySloMs ?? 200), 0) / activeEvals.length
+                  : 200.0
+              }
+              driftPenalty={activeData?.clusterSubScores?.avgDriftPenalty ?? 0}
+              httpErrorRatePct={
+                activeEvals.length > 0
+                  ? (activeEvals.reduce((sum, s) => sum + (s.rawMetrics?.httpErrorRate ?? 0), 0) / activeEvals.length) * 100
+                  : 0
+              }
               activeServicesCount={activeEvals.length}
             />
 
@@ -2020,11 +2479,21 @@ export const PerformanceDimensionPage: React.FC = () => {
         onClose={() => setSelectedPatchRec(null)}
         recommendation={selectedPatchRec}
       />
-      <TraceWaterfallModal
-        isOpen={Boolean(selectedTraceService)}
-        onClose={() => setSelectedTraceService(null)}
-        serviceId={selectedTraceService || 'order-service-1'}
-      />
+      {(() => {
+        const traceTarget = (activeData?.serviceEvaluations || []).find(
+          (s) => s.serviceId === selectedTraceService
+        );
+        return (
+          <TraceWaterfallModal
+            isOpen={Boolean(selectedTraceService)}
+            onClose={() => setSelectedTraceService(null)}
+            serviceId={selectedTraceService || ''}
+            totalDurationMs={traceTarget?.rawMetrics?.p95LatencyMs}
+            isApiGateway={traceTarget?.signals?.isApiGateway}
+            executionPattern={traceTarget?.signals?.executionPattern}
+          />
+        );
+      })()}
     </PageContainer>
   );
 };

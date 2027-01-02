@@ -1,27 +1,57 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   X,
   GitBranch,
-  Clock,
-  AlertTriangle,
-  CheckCircle2,
-  Server,
-  Layers,
-  ArrowRight,
-  ExternalLink,
   Zap,
-  Flame
+  Flame,
+  RefreshCw,
+  AlertTriangle,
+  CheckCircle2
 } from 'lucide-react';
 
+/**
+ * Interactive distributed-trace waterfall modal backed by live Telemetry Collector
+ * (/api/telemetry/phase3 fanOutTopologyAnalysis: Jaeger traces -> Docker live DAG -> Prometheus).
+ */
 export interface TraceSpanItem {
   id: string;
   serviceId: string;
   operationName: string;
+  depth: number;
   durationMs: number;
   offsetMs: number;
   isBottleneck?: boolean;
   status: 'OK' | 'ERROR' | 'DEGRADED';
   componentType: 'GATEWAY' | 'SERVICE' | 'DATABASE' | 'CACHE';
+}
+
+interface RawDAGNode {
+  id: string;
+  serviceId: string;
+  role: string;
+  parentServiceId: string | null;
+  childrenServiceIds: string[];
+  depth: number;
+  spanDurationMs: number;
+  isApiGateway: boolean;
+}
+
+interface RawFanOutResult {
+  serviceId: string;
+  hasTelemetry?: boolean;
+  telemetrySource?: 'JAEGER_TRACE' | 'DOCKER_LIVE_TOPOLOGY' | 'PROMETHEUS_LIVE' | 'NONE';
+  traceId?: string;
+  isApiGateway: boolean;
+  directFanOutCount: number;
+  maxDependencyDepth: number;
+  executionPattern?: 'SINGLE' | 'PARALLEL_CONCURRENT' | 'HYBRID_WATERFALL' | 'SEQUENTIAL_N_PLUS_1';
+  sequentialRatio?: number;
+  attenuationFactor: number;
+  rootSpanLatencyMs?: number;
+  criticalPathLatencyMs: number;
+  amplificationMultiplier: number;
+  callTreeTopology: RawDAGNode[];
+  summary?: string;
 }
 
 interface TraceWaterfallModalProps {
@@ -33,68 +63,230 @@ interface TraceWaterfallModalProps {
   executionPattern?: string;
 }
 
+function inferComponentType(node: RawDAGNode): TraceSpanItem['componentType'] {
+  const text = `${node.role} ${node.serviceId}`.toLowerCase();
+  if (node.isApiGateway || text.includes('gateway') || text.includes('ingress')) return 'GATEWAY';
+  if (
+    text.includes('database') ||
+    text.includes('persistence') ||
+    text.includes('mongo') ||
+    text.includes('postgres') ||
+    text.includes('mysql') ||
+    text.includes('sql')
+  ) {
+    return 'DATABASE';
+  }
+  if (text.includes('cache') || text.includes('redis') || text.includes('memcached')) return 'CACHE';
+  return 'SERVICE';
+}
+
+function formatExecutionMode(pattern?: string): string {
+  switch (pattern) {
+    case 'SEQUENTIAL_N_PLUS_1':
+      return 'Sequential N+1 (Blocking)';
+    case 'HYBRID_WATERFALL':
+      return 'Hybrid Waterfall';
+    case 'PARALLEL_CONCURRENT':
+      return 'Parallel Concurrent';
+    default:
+      return 'Single-Hop Execution';
+  }
+}
+
+function formatSourceLabel(source?: RawFanOutResult['telemetrySource'], traceId?: string): string {
+  if (source === 'JAEGER_TRACE') {
+    return `Jaeger Live Distributed Trace${traceId ? ` (Trace ID: ${traceId.slice(0, 12)})` : ''}`;
+  }
+  if (source === 'DOCKER_LIVE_TOPOLOGY') {
+    return 'Docker Engine Live Container Dependency DAG + Measured Latency';
+  }
+  if (source === 'PROMETHEUS_LIVE') {
+    return 'Prometheus Live Response Latency (:9090)';
+  }
+  return 'No Active Trace Telemetry';
+}
+
 export const TraceWaterfallModal: React.FC<TraceWaterfallModalProps> = ({
   isOpen,
   onClose,
   serviceId,
-  totalDurationMs = 42.5,
+  totalDurationMs,
   isApiGateway = false,
-  executionPattern = 'SEQUENTIAL_N_PLUS_1'
+  executionPattern
 }) => {
+  const [topology, setTopology] = useState<RawFanOutResult | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !serviceId) return;
+    let cancelled = false;
+
+    async function loadLiveTopology() {
+      setIsLoading(true);
+      setErrorMsg(null);
+      try {
+        const qs = `?services=${encodeURIComponent(serviceId)}`;
+        let res: Response;
+        try {
+          res = await fetch(`/api/telemetry/phase3${qs}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        } catch {
+          res = await fetch(`http://localhost:8787/api/telemetry/phase3${qs}`);
+        }
+
+        if (!res.ok) {
+          throw new Error(`Telemetry Collector returned HTTP ${res.status}`);
+        }
+
+        const json = await res.json();
+        const list: RawFanOutResult[] = Array.isArray(json?.fanOutTopologyAnalysis)
+          ? json.fanOutTopologyAnalysis
+          : [];
+        const matched =
+          list.find((item) => item.serviceId === serviceId) || list[0] || null;
+
+        if (!cancelled) {
+          setTopology(matched);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setTopology(null);
+          setErrorMsg(
+            err?.message || 'Unable to fetch live trace topology from Telemetry Collector (:8787).'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    }
+
+    loadLiveTopology();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, serviceId]);
+
+  const effectiveIsGateway = topology?.isApiGateway ?? isApiGateway;
+  const effectivePattern = topology?.executionPattern ?? executionPattern ?? 'SINGLE';
+  const effectiveSeqRatio =
+    typeof topology?.sequentialRatio === 'number'
+      ? topology.sequentialRatio
+      : effectivePattern === 'SEQUENTIAL_N_PLUS_1'
+      ? 0.85
+      : effectivePattern === 'HYBRID_WATERFALL'
+      ? 0.5
+      : 0.15;
+
+  const { spans, timelineTotalMs, criticalSpan } = useMemo(() => {
+    const rawNodes = topology?.callTreeTopology || [];
+    if (!topology?.hasTelemetry || rawNodes.length === 0) {
+      return { spans: [] as TraceSpanItem[], timelineTotalMs: 0, criticalSpan: null as TraceSpanItem | null };
+    }
+
+    const sorted = [...rawNodes].sort((a, b) => a.depth - b.depth || b.spanDurationMs - a.spanDurationMs);
+    const depthStartOffset = new Map<number, number>();
+    const depthCursor = new Map<number, number>();
+    depthStartOffset.set(1, 0);
+
+    const byDepth = new Map<number, RawDAGNode[]>();
+    for (const node of sorted) {
+      const group = byDepth.get(node.depth) || [];
+      group.push(node);
+      byDepth.set(node.depth, group);
+    }
+
+    const depths = Array.from(byDepth.keys()).sort((a, b) => a - b);
+    for (let i = 1; i < depths.length; i++) {
+      const prevDepth = depths[i - 1];
+      const currDepth = depths[i];
+      const prevNodes = byDepth.get(prevDepth) || [];
+      const prevStart = depthStartOffset.get(prevDepth) || 0;
+      const prevMaxDur = prevNodes.reduce((m, n) => Math.max(m, n.spanDurationMs || 0), 0);
+      depthStartOffset.set(currDepth, prevStart + Math.max(0.5, prevMaxDur * 0.12));
+    }
+
+    // Identify bottleneck: slowest downstream hop if present, otherwise slowest node
+    const downstreamNodes = sorted.filter((n) => n.depth > 1);
+    const bottleneckPool = downstreamNodes.length > 0 ? downstreamNodes : sorted;
+    const slowestNode = bottleneckPool.reduce(
+      (maxNode, n) => (n.spanDurationMs > maxNode.spanDurationMs ? n : maxNode),
+      bottleneckPool[0]
+    );
+
+    const built: TraceSpanItem[] = [];
+    for (const node of sorted) {
+      const dur = Math.max(0.5, Number(node.spanDurationMs || 0));
+      const baseOffset = depthStartOffset.get(node.depth) || 0;
+      const existingCursor = depthCursor.get(node.depth);
+      const offsetMs =
+        node.depth === 1
+          ? 0
+          : existingCursor === undefined
+          ? baseOffset
+          : existingCursor;
+
+      // Advance sibling cursor according to observed sequentialRatio (0 = parallel, 1 = sequential)
+      if (node.depth > 1) {
+        const nextOffset = offsetMs + dur * effectiveSeqRatio;
+        depthCursor.set(node.depth, nextOffset);
+      }
+
+      const compType = inferComponentType(node);
+      const isBottleneck = Boolean(slowestNode && node.id === slowestNode.id && dur > 0);
+      built.push({
+        id: node.id,
+        serviceId: node.serviceId,
+        operationName: `${node.role} (Depth ${node.depth})`,
+        depth: node.depth,
+        durationMs: parseFloat(dur.toFixed(2)),
+        offsetMs: parseFloat(offsetMs.toFixed(2)),
+        isBottleneck,
+        status: isBottleneck && dur >= 50 ? 'DEGRADED' : 'OK',
+        componentType: compType
+      });
+    }
+
+    const maxSpanEnd = built.reduce((m, s) => Math.max(m, s.offsetMs + s.durationMs), 0);
+    const totalMs = Math.max(
+      1,
+      Number(topology.criticalPathLatencyMs || 0),
+      Number(totalDurationMs || 0),
+      maxSpanEnd
+    );
+
+    const crit = built.find((s) => s.isBottleneck) || built[built.length - 1] || null;
+    return {
+      spans: built,
+      timelineTotalMs: parseFloat(totalMs.toFixed(2)),
+      criticalSpan: crit
+    };
+  }, [topology, totalDurationMs, effectiveSeqRatio]);
+
   if (!isOpen) return null;
 
-  // Generate realistic spans tailored to this service
-  const spans: TraceSpanItem[] = [
-    {
-      id: 'span-root-01',
-      serviceId: isApiGateway ? serviceId : 'gateway-1',
-      operationName: 'GET /api/v1/orders/ORD-9821',
-      durationMs: totalDurationMs,
-      offsetMs: 0,
-      status: 'OK',
-      componentType: 'GATEWAY'
-    },
-    {
-      id: 'span-svc-02',
-      serviceId: isApiGateway ? 'order-service-1' : serviceId,
-      operationName: 'order.controller.getOrderDetails',
-      durationMs: totalDurationMs * 0.88,
-      offsetMs: totalDurationMs * 0.08,
-      status: 'OK',
-      componentType: 'SERVICE'
-    },
-    {
-      id: 'span-dep-03',
-      serviceId: 'payment-service-1',
-      operationName: 'payment.service.verifyAccount',
-      durationMs: totalDurationMs * 0.22,
-      offsetMs: totalDurationMs * 0.12,
-      status: 'OK',
-      componentType: 'SERVICE'
-    },
-    {
-      id: 'span-dep-04',
-      serviceId: 'book-service-1',
-      operationName: 'book.service.checkStock',
-      durationMs: totalDurationMs * 0.25,
-      offsetMs: executionPattern === 'SEQUENTIAL_N_PLUS_1' ? totalDurationMs * 0.35 : totalDurationMs * 0.15,
-      status: 'OK',
-      componentType: 'SERVICE'
-    },
-    {
-      id: 'span-db-05',
-      serviceId: `${serviceId}-mongo-1`,
-      operationName: 'db.orders.find({ _id: "ORD-9821" })',
-      durationMs: totalDurationMs * 0.52,
-      offsetMs: executionPattern === 'SEQUENTIAL_N_PLUS_1' ? totalDurationMs * 0.42 : totalDurationMs * 0.38,
-      isBottleneck: true,
-      status: 'DEGRADED',
-      componentType: 'DATABASE'
-    }
-  ];
+  const bottleneckPct =
+    criticalSpan && timelineTotalMs > 0
+      ? Math.min(100, Math.round((criticalSpan.durationMs / timelineTotalMs) * 100))
+      : 0;
 
-  const criticalSpan = spans.find((s) => s.isBottleneck) || spans[spans.length - 1];
-  const bottleneckPct = Math.round((criticalSpan.durationMs / totalDurationMs) * 100);
+  const remediationText = (() => {
+    if (!criticalSpan) {
+      return 'Ensure Jaeger OTLP tracing or Docker container metrics are active to inspect live call-tree spans.';
+    }
+    if (criticalSpan.componentType === 'DATABASE') {
+      return `Add compound indexes on queried fields and introduce Redis read-through caching in front of ${criticalSpan.serviceId} to cut downstream persistence latency.`;
+    }
+    if (effectivePattern === 'SEQUENTIAL_N_PLUS_1') {
+      return `Parallelize independent downstream calls using Promise.all() / async fan-out to remove serial blocking on ${criticalSpan.serviceId}.`;
+    }
+    if (spans.length <= 1) {
+      return `Service ${serviceId} operates as a single-hop node with no downstream call-tree amplification detected.`;
+    }
+    return `Profile slow handlers on ${criticalSpan.serviceId} and apply HTTP keep-alive connection pooling or response caching to trim critical-path latency.`;
+  })();
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#05070B]/80 p-4 sm:p-6 backdrop-blur-md animate-in fade-in duration-200">
@@ -106,21 +298,21 @@ export const TraceWaterfallModal: React.FC<TraceWaterfallModalProps> = ({
               <GitBranch className="h-5 w-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[10px] font-mono uppercase font-bold tracking-wider text-sky-400">
-                  Jaeger Distributed Trace Timeline
+                  Live Call-Tree &amp; Trace Timeline
                 </span>
                 <span className="rounded bg-surface px-2 py-0.5 font-mono text-[10px] font-bold text-text-primary border border-border">
                   {serviceId}
                 </span>
-                {isApiGateway && (
+                {effectiveIsGateway && (
                   <span className="rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 font-mono text-[10px] text-sky-400">
                     Gateway (0.3x Attenuation)
                   </span>
                 )}
               </div>
               <h3 className="text-base font-bold text-text-primary mt-0.5">
-                Critical Path Latency &amp; Sequential Execution Waterfall
+                Critical Path Latency &amp; Dependency Execution Waterfall
               </h3>
             </div>
           </div>
@@ -136,115 +328,164 @@ export const TraceWaterfallModal: React.FC<TraceWaterfallModalProps> = ({
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {/* Critical Path Callout Banner */}
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <Flame className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <div className="text-xs font-bold font-mono uppercase text-rose-400 flex items-center gap-1.5">
-                  Critical Bottleneck Identified: {criticalSpan.serviceId} ({bottleneckPct}% of total duration)
-                </div>
-                <p className="text-xs text-text-secondary leading-relaxed">
-                  Span <code className="font-mono text-text-primary">{criticalSpan.operationName}</code> consumes{' '}
-                  <strong className="text-rose-400 font-mono">{criticalSpan.durationMs.toFixed(1)} ms</strong> of the{' '}
-                  <strong className="text-text-primary font-mono">{totalDurationMs.toFixed(1)} ms</strong> end-to-end request.
-                </p>
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-rose-500/30 bg-surface px-3 py-1.5 font-mono text-xs text-right shrink-0">
-              <div className="text-[10px] uppercase text-text-muted">Execution Mode</div>
-              <div className="font-bold text-rose-400">
-                {executionPattern === 'SEQUENTIAL_N_PLUS_1' ? 'Sequential N+1 (Blocking)' : 'Parallel Concurrent'}
-              </div>
-            </div>
-          </div>
-
-          {/* Waterfall Timing Chart */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between text-xs font-mono text-text-muted border-b border-border/60 pb-2">
-              <span>Service / Operation Span</span>
-              <div className="flex items-center gap-6">
-                <span>0 ms</span>
-                <span>{(totalDurationMs * 0.5).toFixed(0)} ms</span>
-                <span>{totalDurationMs.toFixed(0)} ms</span>
-              </div>
-            </div>
-
-            <div className="space-y-2.5">
-              {spans.map((span, idx) => {
-                const widthPct = Math.max(8, (span.durationMs / totalDurationMs) * 100);
-                const offsetPct = Math.min(92, (span.offsetMs / totalDurationMs) * 100);
-
-                const getBarColor = () => {
-                  if (span.isBottleneck) return 'bg-rose-500 border border-rose-400 shadow-sm shadow-rose-500/30';
-                  if (span.componentType === 'GATEWAY') return 'bg-sky-400/80 border border-sky-300';
-                  if (span.componentType === 'DATABASE') return 'bg-amber-400/80 border border-amber-300';
-                  return 'bg-brand-perf/80 border border-brand-perf/60';
-                };
-
-                return (
-                  <div
-                    key={span.id}
-                    className="rounded-lg border border-border/70 bg-surface-secondary/20 p-3 space-y-2 hover:bg-surface-secondary/40 transition-colors"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-bold text-text-primary">
-                          {idx + 1}. {span.serviceId}
-                        </span>
-                        <span className="font-mono text-[11px] text-text-muted truncate max-w-[280px]">
-                          {span.operationName}
-                        </span>
-                        {span.isBottleneck && (
-                          <span className="rounded bg-rose-500/20 border border-rose-500/40 px-1.5 py-0.2 font-mono text-[10px] font-bold text-rose-400">
-                            Bottleneck
-                          </span>
-                        )}
-                      </div>
-
-                      <span className="font-mono font-bold text-text-primary">
-                        {span.durationMs.toFixed(1)} ms{' '}
-                        <span className="text-[10px] text-text-muted">
-                          ({Math.round((span.durationMs / totalDurationMs) * 100)}%)
-                        </span>
-                      </span>
-                    </div>
-
-                    {/* Timeline Bar */}
-                    <div className="relative h-3 w-full rounded-full bg-surface-secondary/60 overflow-hidden">
-                      <div
-                        className={`absolute h-full rounded-full transition-all duration-500 ${getBarColor()}`}
-                        style={{
-                          left: `${offsetPct}%`,
-                          width: `${widthPct}%`
-                        }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Architectural Recommendation Callout */}
-          <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-4 flex items-center justify-between gap-4">
-            <div className="space-y-0.5">
-              <div className="text-xs font-bold font-mono uppercase text-sky-400 flex items-center gap-1.5">
-                <Zap className="h-4 w-4" /> Recommended Remediation
-              </div>
-              <p className="text-xs text-text-secondary leading-relaxed">
-                Parallelize independent downstream queries with <code className="font-mono text-text-primary">Promise.all()</code> and apply Redis caching on{' '}
-                <code className="font-mono text-text-primary">{criticalSpan.serviceId}</code> to collapse the critical path latency by ~60%.
+          {isLoading ? (
+            <div className="flex flex-col items-center justify-center py-16 space-y-3 text-center">
+              <RefreshCw className="h-7 w-7 animate-spin text-sky-400" />
+              <p className="text-sm font-medium text-zinc-200">
+                Fetching live call-tree spans for {serviceId}...
+              </p>
+              <p className="text-xs text-zinc-400 font-mono">
+                Querying Jaeger (:16686) and Docker Engine live topology via Telemetry Collector (:8787)
               </p>
             </div>
-          </div>
+          ) : errorMsg || spans.length === 0 ? (
+            <div className="rounded-2xl border border-amber-500/30 bg-amber-500/[0.06] p-8 text-center space-y-3">
+              <AlertTriangle className="h-8 w-8 text-amber-400 mx-auto" />
+              <h4 className="text-sm font-bold text-zinc-100">
+                No Live Trace or Dependency Topology Available for &ldquo;{serviceId}&rdquo;
+              </h4>
+              <p className="text-xs text-zinc-400 max-w-lg mx-auto leading-relaxed">
+                {errorMsg ||
+                  topology?.summary ||
+                  'No active Jaeger distributed traces or running Docker container dependencies were detected for this service.'}
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Critical Path Callout Banner */}
+              {criticalSpan && (
+                <div
+                  className={`rounded-xl border p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 ${
+                    effectivePattern === 'SEQUENTIAL_N_PLUS_1' || criticalSpan.durationMs >= 50
+                      ? 'border-rose-500/40 bg-rose-500/10'
+                      : 'border-emerald-500/35 bg-emerald-500/10'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    {effectivePattern === 'SEQUENTIAL_N_PLUS_1' || criticalSpan.durationMs >= 50 ? (
+                      <Flame className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
+                    )}
+                    <div className="space-y-0.5">
+                      <div
+                        className={`text-xs font-bold font-mono uppercase flex items-center gap-1.5 ${
+                          effectivePattern === 'SEQUENTIAL_N_PLUS_1' || criticalSpan.durationMs >= 50
+                            ? 'text-rose-400'
+                            : 'text-emerald-400'
+                        }`}
+                      >
+                        Slowest Span: {criticalSpan.serviceId} ({bottleneckPct}% of critical path)
+                      </div>
+                      <p className="text-xs text-text-secondary leading-relaxed">
+                        Node <code className="font-mono text-text-primary">{criticalSpan.operationName}</code> measured{' '}
+                        <strong className="font-mono text-text-primary">{criticalSpan.durationMs.toFixed(1)} ms</strong> across a{' '}
+                        <strong className="font-mono text-text-primary">{timelineTotalMs.toFixed(1)} ms</strong> critical path
+                        ({topology?.directFanOutCount ?? 0} direct calls · depth {topology?.maxDependencyDepth ?? 1}).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-white/[0.1] bg-surface px-3 py-1.5 font-mono text-xs text-right shrink-0">
+                    <div className="text-[10px] uppercase text-text-muted">Execution Mode</div>
+                    <div
+                      className={`font-bold ${
+                        effectivePattern === 'SEQUENTIAL_N_PLUS_1' ? 'text-rose-400' : 'text-sky-300'
+                      }`}
+                    >
+                      {formatExecutionMode(effectivePattern)}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Waterfall Timing Chart */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-xs font-mono text-text-muted border-b border-border/60 pb-2">
+                  <span>Discovered Service / Hop Span ({spans.length})</span>
+                  <div className="flex items-center gap-6">
+                    <span>0 ms</span>
+                    <span>{(timelineTotalMs * 0.5).toFixed(1)} ms</span>
+                    <span>{timelineTotalMs.toFixed(1)} ms</span>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  {spans.map((span, idx) => {
+                    const widthPct = Math.min(100, Math.max(4, (span.durationMs / timelineTotalMs) * 100));
+                    const offsetPct = Math.min(96 - widthPct, Math.max(0, (span.offsetMs / timelineTotalMs) * 100));
+
+                    const getBarColor = () => {
+                      if (span.isBottleneck && spans.length > 1) {
+                        return 'bg-rose-500 border border-rose-400 shadow-sm shadow-rose-500/30';
+                      }
+                      if (span.componentType === 'GATEWAY') return 'bg-sky-400/80 border border-sky-300';
+                      if (span.componentType === 'DATABASE') return 'bg-amber-400/80 border border-amber-300';
+                      if (span.componentType === 'CACHE') return 'bg-emerald-400/80 border border-emerald-300';
+                      return 'bg-brand-perf/80 border border-brand-perf/60';
+                    };
+
+                    return (
+                      <div
+                        key={`${span.id}-${idx}`}
+                        className="rounded-lg border border-border/70 bg-surface-secondary/20 p-3 space-y-2 hover:bg-surface-secondary/40 transition-colors"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-text-primary">
+                              {idx + 1}. {span.serviceId}
+                            </span>
+                            <span className="font-mono text-[11px] text-text-muted truncate max-w-[280px]">
+                              {span.operationName}
+                            </span>
+                            {span.isBottleneck && spans.length > 1 && (
+                              <span className="rounded bg-rose-500/20 border border-rose-500/40 px-1.5 py-0.2 font-mono text-[10px] font-bold text-rose-400">
+                                Slowest Hop
+                              </span>
+                            )}
+                          </div>
+
+                          <span className="font-mono font-bold text-text-primary">
+                            {span.durationMs.toFixed(1)} ms{' '}
+                            <span className="text-[10px] text-text-muted">
+                              ({Math.min(100, Math.round((span.durationMs / timelineTotalMs) * 100))}%)
+                            </span>
+                          </span>
+                        </div>
+
+                        {/* Timeline Bar */}
+                        <div className="relative h-3 w-full rounded-full bg-surface-secondary/60 overflow-hidden">
+                          <div
+                            className={`absolute h-full rounded-full transition-all duration-500 ${getBarColor()}`}
+                            style={{
+                              left: `${offsetPct}%`,
+                              width: `${widthPct}%`
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Architectural Recommendation Callout */}
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-4 flex items-center justify-between gap-4">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-bold font-mono uppercase text-sky-400 flex items-center gap-1.5">
+                    <Zap className="h-4 w-4" /> Remediation Insight
+                  </div>
+                  <p className="text-xs text-text-secondary leading-relaxed">{remediationText}</p>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Modal Footer */}
         <div className="flex items-center justify-between border-t border-white/[0.08] bg-[#141A27]/70 px-7 py-5">
           <span className="text-xs font-mono text-text-muted">
-            Trace Source: OpenTelemetry OTLP Exporter → Jaeger Engine (:16686)
+            Source: {formatSourceLabel(topology?.telemetrySource, topology?.traceId)}
           </span>
           <button
             type="button"

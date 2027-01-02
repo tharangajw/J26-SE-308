@@ -184,7 +184,7 @@ services:
 
   performance-engine:
     build:
-      context: ./backend/performance/anomaly-detection
+      context: ./backend/performance/engine
       dockerfile: Dockerfile
     image: pscore-performance-engine:latest
     container_name: pscore-performance-engine
@@ -193,10 +193,15 @@ services:
       - "18002:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Persist P-Score history, learned baselines, training samples, and retrained Isolation Forest artifacts
+      - performance-engine-data:/app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
       COLLECTOR_URL: http://telemetry-collector:8787
+      OBSERVABILITY_ENGINE_URL: http://observability-engine:8010
+      RESILIENCE_API_URL: http://resilience-api:3010
+      CSCORE_ENGINE_URL: ${CSCORE_ENGINE_URL:-http://host.docker.internal:8003}
     depends_on:
       - telemetry-collector
     networks:
@@ -214,6 +219,8 @@ services:
       - "8787:8787"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Persist local SQLite/JSON drift and fan-out baselines across container restarts
+      - telemetry-collector-data:/app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -221,7 +228,9 @@ services:
       PROMETHEUS_URL: http://prometheus:9090
       JAEGER_URL: http://jaeger:16686
       LOKI_URL: http://loki:3100
-      KUBERNETES_URL: http://host.docker.internal:8001
+      KUBERNETES_URL: ${KUBERNETES_URL:-http://host.docker.internal:8001}
+      KUBERNETES_NAMESPACE: ${KUBERNETES_NAMESPACE:-default}
+      KUBERNETES_BEARER_TOKEN: ${KUBERNETES_BEARER_TOKEN:-}
       MONGODB_URI: mongodb://pscore-mongo:27017/pscore_telemetry
     depends_on:
       - mongodb
@@ -250,3 +259,5 @@ networks:
 volumes:
   resilience-data:
   mongo-data:
+  performance-engine-data:
+  telemetry-collector-data:

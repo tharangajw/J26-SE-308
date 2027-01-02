@@ -1,0 +1,239 @@
+{
+  "dataset": "DeathStarBench SocialNetwork Empirical Interference Dataset (5s Grid)",
+  "generatedAt": "2027-01-02T06:53:45Z",
+  "splitStrategy": "GroupShuffleSplit 70% Train / 30% Test by experiment_id (Zero Data Leakage)",
+  "promotedModel": "canonical_4d_calibrated",
+  "trainCalibrationReference": {
+    "refCpuNorm": 0.2597,
+    "refMemoryNorm": 0.2209,
+    "refP95LatencyMs": 200.22,
+    "refP50LatencyMs": 96.95,
+    "derivedLatencySloMs": 1601.73
+  },
+  "normalizationArchitecture": {
+    "schema_version": "1.0",
+    "features": [
+      "cpu_utilization",
+      "memory_utilization",
+      "p95_latency_ratio",
+      "request_error_rate"
+    ],
+    "datasetColumnAliases": {
+      "cpu_utilization": "cpu_norm",
+      "memory_utilization": "memory_norm",
+      "p95_latency_ratio": "latency_norm",
+      "request_error_rate": "error_rate"
+    },
+    "normalization": {
+      "cpu": "usage_over_limit",
+      "memory": "usage_over_limit",
+      "latency": "p95_over_slo",
+      "error": "failed_over_total"
+    },
+    "formulas": {
+      "cpu_utilization": "clip(CPU_usage / CPU_limit, 0, 1)",
+      "memory_utilization": "clip(RAM_usage / RAM_limit, 0, 1)",
+      "p95_latency_ratio": "clip(P95_latency / Latency_SLO, 0, 1)",
+      "request_error_rate": "clip(FailedRequests / TotalRequests, 0, 1)"
+    },
+    "validation": {
+      "min_ratio": 0.0,
+      "max_ratio": 1.0,
+      "nominal_healthy_bounds": [
+        0.35,
+        0.35,
+        0.35,
+        0.02
+      ]
+    },
+    "diagnosticsSeparated": [
+      "oomEvents",
+      "networkPacketDrops",
+      "networkReceiveErrors",
+      "memoryFailures",
+      "lokiErrorLogs"
+    ],
+    "defaults": {
+      "cpuLimitMillicores": 1000.0,
+      "memoryLimitMB": 512.0,
+      "latencySloMs": 200.0,
+      "source": "schema_v1.0"
+    },
+    "serviceProfiles": {}
+  },
+  "totalRows": 17194,
+  "totalExperiments": 174,
+  "trainExperiments": 121,
+  "testExperiments": 53,
+  "deployedModelEvaluation": {
+    "featureColumns": [
+      "cpu_norm",
+      "memory_norm",
+      "latency_norm",
+      "error_rate"
+    ],
+    "contamination": 0.08,
+    "trainNormalRows": 5492,
+    "unseenTestRows": 5460,
+    "precision": 0.8999,
+    "recall": 0.5175,
+    "f1Score": 0.6571,
+    "falsePositiveRate": 0.0604,
+    "rocAuc": 0.8385,
+    "prAuc": 0.8261,
+    "confusionMatrix": {
+      "tp": 1447,
+      "fp": 161,
+      "fn": 1349,
+      "tn": 2503
+    },
+    "falsePositiveReductionPercent": 40.15,
+    "coldStartFilterAccuracyPercent": 100.0,
+    "faultTypeBreakdown": {
+      "cpu": {
+        "precision": 0.918,
+        "recall": 0.4689,
+        "f1Score": 0.6207,
+        "rocAuc": 0.8277,
+        "tp": 951,
+        "fp": 85,
+        "fn": 1077,
+        "tn": 2382
+      },
+      "mem": {
+        "precision": 0.8769,
+        "recall": 0.8143,
+        "f1Score": 0.8444,
+        "rocAuc": 0.7263,
+        "tp": 399,
+        "fp": 56,
+        "fn": 91,
+        "tn": 58
+      },
+      "net": {
+        "precision": 0.8291,
+        "recall": 0.3489,
+        "f1Score": 0.4911,
+        "rocAuc": 0.5389,
+        "tp": 97,
+        "fp": 20,
+        "fn": 181,
+        "tn": 63
+      }
+    }
+  },
+  "canonicalRollingEvaluation": {
+    "featureColumns": [
+      "cpu_norm",
+      "memory_norm",
+      "latency_norm",
+      "error_rate"
+    ],
+    "contamination": 0.08,
+    "trainNormalRows": 5492,
+    "unseenTestRows": 5460,
+    "precision": 0.8999,
+    "recall": 0.5175,
+    "f1Score": 0.6571,
+    "falsePositiveRate": 0.0604,
+    "rocAuc": 0.8385,
+    "prAuc": 0.8261,
+    "confusionMatrix": {
+      "tp": 1447,
+      "fp": 161,
+      "fn": 1349,
+      "tn": 2503
+    },
+    "falsePositiveReductionPercent": 40.15,
+    "coldStartFilterAccuracyPercent": 100.0,
+    "faultTypeBreakdown": {
+      "cpu": {
+        "precision": 0.918,
+        "recall": 0.4689,
+        "f1Score": 0.6207,
+        "rocAuc": 0.8277,
+        "tp": 951,
+        "fp": 85,
+        "fn": 1077,
+        "tn": 2382
+      },
+      "mem": {
+        "precision": 0.8769,
+        "recall": 0.8143,
+        "f1Score": 0.8444,
+        "rocAuc": 0.7263,
+        "tp": 399,
+        "fp": 56,
+        "fn": 91,
+        "tn": 58
+      },
+      "net": {
+        "precision": 0.8291,
+        "recall": 0.3489,
+        "f1Score": 0.4911,
+        "rocAuc": 0.5389,
+        "tp": 97,
+        "fp": 20,
+        "fn": 181,
+        "tn": 63
+      }
+    }
+  },
+  "causalRollingEvaluation": {
+    "featureColumns": [
+      "cpu_rel_norm",
+      "mem_rel_norm",
+      "lat_rel_norm",
+      "tail_amp_norm"
+    ],
+    "contamination": 0.05,
+    "trainNormalRows": 5492,
+    "unseenTestRows": 5460,
+    "precision": 0.8968,
+    "recall": 0.4446,
+    "f1Score": 0.5945,
+    "falsePositiveRate": 0.0537,
+    "rocAuc": 0.8254,
+    "prAuc": 0.8156,
+    "confusionMatrix": {
+      "tp": 1243,
+      "fp": 143,
+      "fn": 1553,
+      "tn": 2521
+    },
+    "falsePositiveReductionPercent": 41.63,
+    "coldStartFilterAccuracyPercent": 100.0,
+    "faultTypeBreakdown": {
+      "cpu": {
+        "precision": 0.9131,
+        "recall": 0.3886,
+        "f1Score": 0.5452,
+        "rocAuc": 0.8176,
+        "tp": 788,
+        "fp": 75,
+        "fn": 1240,
+        "tn": 2392
+      },
+      "mem": {
+        "precision": 0.8778,
+        "recall": 0.7327,
+        "f1Score": 0.7987,
+        "rocAuc": 0.6824,
+        "tp": 359,
+        "fp": 50,
+        "fn": 131,
+        "tn": 64
+      },
+      "net": {
+        "precision": 0.8421,
+        "recall": 0.3453,
+        "f1Score": 0.4898,
+        "rocAuc": 0.5895,
+        "tp": 96,
+        "fp": 18,
+        "fn": 182,
+        "tn": 65
+      }
+    }
+  }
+}

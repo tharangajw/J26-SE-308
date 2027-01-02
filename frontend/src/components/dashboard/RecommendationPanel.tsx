@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useMemo } from 'react';
 import { Card, CardHeader, CardTitle, CardContent } from '../ui/Card';
 import { mockAssessmentData } from '../../data/mockData';
 import { ArrowUpRight, AlertCircle, Sparkles } from 'lucide-react';
+import {
+  useLivePerformance,
+  type LivePerformanceState,
+} from '../../hooks/useLivePerformance';
 
 interface LiveRecommendation {
   id: string;
@@ -15,52 +19,35 @@ interface LiveRecommendation {
   isLivePython?: boolean;
 }
 
-export const RecommendationPanel: React.FC = () => {
-  const [liveRecs, setLiveRecs] = useState<LiveRecommendation[]>([]);
+interface RecommendationPanelProps {
+  performance?: LivePerformanceState;
+}
 
-  useEffect(() => {
-    let mounted = true;
-    const fetchLiveRecs = async () => {
-      const urls = ['/api/anomaly/pscore/evaluate'];
-      for (const url of urls) {
-        try {
-          const res = await fetch(url);
-          if (res.ok) {
-            const data = await res.json();
-            if (mounted && Array.isArray(data.recommendations)) {
-              const svcScoreMap: Record<string, number> = {};
-              for (const s of data.serviceEvaluations || []) {
-                svcScoreMap[s.serviceId] = s.pScore;
-              }
-              const mapped: LiveRecommendation[] = data.recommendations
-                .slice(0, 4)
-                .map((r: any, idx: number) => ({
-                  id: r.id || `${r.serviceId}-${r.ruleId}-${idx}`,
-                  title: r.title,
-                  impact: r.impact === 'HIGH' ? 'High' : 'Medium',
-                  effort: r.effort === 'LOW' ? 'Low' : 'Medium',
-                  description: r.description,
-                  currentScore: `${(svcScoreMap[r.serviceId] ?? data.overallPScore ?? 85).toFixed(1)}`,
-                  expectedImprovement: r.expectedPScoreImprovement,
-                  evidence: r.triggerEvidence,
-                  isLivePython: true
-                }));
-              setLiveRecs(mapped);
-            }
-            break;
-          }
-        } catch {
-          // ignore
-        }
-      }
-    };
-    fetchLiveRecs();
-    const timer = setInterval(fetchLiveRecs, 60_000);
-    return () => {
-      mounted = false;
-      clearInterval(timer);
-    };
-  }, []);
+export const RecommendationPanel: React.FC<RecommendationPanelProps> = ({ performance }) => {
+  const fallbackPerf = useLivePerformance(!performance);
+  const perf = performance ?? fallbackPerf;
+
+  const liveRecs = useMemo<LiveRecommendation[]>(() => {
+    const data = perf.data;
+    if (!data || !Array.isArray(data.recommendations) || data.recommendations.length === 0) {
+      return [];
+    }
+    const svcScoreMap: Record<string, number> = {};
+    for (const s of data.serviceEvaluations || []) {
+      svcScoreMap[s.serviceId] = s.pScore;
+    }
+    return data.recommendations.slice(0, 4).map((r, idx) => ({
+      id: r.id || `${r.serviceId}-${r.ruleId}-${idx}`,
+      title: r.title,
+      impact: r.impact === 'HIGH' ? 'High' : 'Medium',
+      effort: r.effort === 'LOW' ? 'Low' : 'Medium',
+      description: r.description,
+      currentScore: `${(svcScoreMap[r.serviceId] ?? data.overallPScore ?? 85).toFixed(1)}`,
+      expectedImprovement: r.expectedSScoreImprovement || r.expectedPScoreImprovement,
+      evidence: r.triggerEvidence,
+      isLivePython: true,
+    }));
+  }, [perf.data]);
 
   const recommendations: LiveRecommendation[] =
     liveRecs.length > 0

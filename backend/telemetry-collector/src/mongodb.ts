@@ -355,7 +355,7 @@ export class TelemetryMongoDatabase {
   }
 
   /**
-   * Persists a minute-level composite P-Score history snapshot to MongoDB.
+   * Persists a minute-level composite P-Score, S-Score, and OP-Score history snapshot to MongoDB.
    */
   public async savePScoreHistoryPoint(point: any): Promise<{ success: boolean; id?: string }> {
     const isConnected = await this.connect();
@@ -364,16 +364,42 @@ export class TelemetryMongoDatabase {
     try {
       const col = this.db.collection('pscore_history');
       const timestampMs = Number(point.timestampMs) || Date.now();
-      const doc = {
+      const doc: Record<string, any> = {
         timestampMs,
         timeSlot: String(point.timeSlot || new Date(timestampMs).toISOString().slice(11, 19)),
         overallPScore: Number(point.overallPScore ?? 0),
         driftHealthScore: Number(point.driftHealthScore ?? 0),
         fanOutHealthScore: Number(point.fanOutHealthScore ?? 0),
+        throughputHealthScore: Number(point.throughputHealthScore ?? 100),
+        resourceHealthScore: Number(point.resourceHealthScore ?? 100),
         anomalyHealthScore: Number(point.anomalyHealthScore ?? 0),
         apdexScore: Number(point.apdexScore ?? 0),
         createdAt: new Date(),
       };
+      if (point.overallSScore !== undefined && point.overallSScore !== null) {
+        doc.overallSScore = Number(point.overallSScore);
+      }
+      if (point.overallOpScore !== undefined && point.overallOpScore !== null) {
+        doc.overallOpScore = Number(point.overallOpScore);
+      }
+      if (
+        point.scalingResponsivenessHealthScore !== undefined &&
+        point.scalingResponsivenessHealthScore !== null
+      ) {
+        doc.scalingResponsivenessHealthScore = Number(point.scalingResponsivenessHealthScore);
+      }
+      if (
+        point.resourceElasticityHealthScore !== undefined &&
+        point.resourceElasticityHealthScore !== null
+      ) {
+        doc.resourceElasticityHealthScore = Number(point.resourceElasticityHealthScore);
+      }
+      if (
+        point.scalingStabilityHealthScore !== undefined &&
+        point.scalingStabilityHealthScore !== null
+      ) {
+        doc.scalingStabilityHealthScore = Number(point.scalingStabilityHealthScore);
+      }
       const res = await col.insertOne(doc);
       return { success: true, id: res.insertedId.toString() };
     } catch (err: any) {

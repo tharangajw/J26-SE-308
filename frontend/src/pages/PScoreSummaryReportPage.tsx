@@ -1,25 +1,46 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import {
   Printer,
   ArrowLeft,
   FileCode,
-  CheckCircle2,
-  AlertTriangle,
   Zap,
   Shield,
-  Rocket,
+  Maximize2,
   Search,
   TrendingUp,
-  Sparkles,
-  Database
+  Sparkles
 } from 'lucide-react';
 import { ReportService } from '../services/reportService';
 import type { PScoreExecutiveReport } from '../services/reportService';
 
+/**
+ * Standalone printable Executive Summary Report (/reports/summary)
+ * backed strictly by live 5-Component P-Score (15%) + 3-Component S-Score (20%) telemetry.
+ */
+function cardBadge(status: 'GOOD' | 'WATCH' | 'CRITICAL') {
+  if (status === 'GOOD') {
+    return { cls: 'bg-emerald-100 text-emerald-800', label: 'Good' };
+  }
+  if (status === 'WATCH') {
+    return { cls: 'bg-amber-100 text-amber-800', label: 'Watch' };
+  }
+  return { cls: 'bg-rose-100 text-rose-800', label: 'Critical' };
+}
+
+function releaseGateStyle(rec: PScoreExecutiveReport['sliSloSla']['errorBudget']['releaseRecommendation']) {
+  if (rec === 'SAFE_TO_DEPLOY') {
+    return { cls: 'bg-emerald-100 border-emerald-300 text-emerald-800', label: 'SAFE TO DEPLOY' };
+  }
+  if (rec === 'PROCEED_WITH_CANARY') {
+    return { cls: 'bg-amber-100 border-amber-300 text-amber-800', label: 'CANARY ONLY' };
+  }
+  return { cls: 'bg-rose-100 border-rose-300 text-rose-800', label: 'RELEASE FREEZE' };
+}
+
 export const PScoreSummaryReportPage: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const serviceId = searchParams.get('service') || 'order-service-1';
+  const serviceId = searchParams.get('service') || '';
   const autoPrint = searchParams.get('autoPrint') === 'true';
 
   const [report, setReport] = useState<PScoreExecutiveReport | null>(null);
@@ -30,18 +51,19 @@ export const PScoreSummaryReportPage: React.FC = () => {
     async function loadData() {
       setLoading(true);
       try {
-        // Fetch live composite evaluation
         let evalData: any = null;
+        const qs = serviceId ? `?services=${encodeURIComponent(serviceId)}` : '';
         try {
-          const res = await fetch(`/api/anomaly/pscore/evaluate?services=${encodeURIComponent(serviceId)}`);
+          const res = await fetch(`/api/anomaly/pscore/evaluate${qs}`);
           if (res.ok) evalData = await res.json();
         } catch {}
 
-        const built = ReportService.buildExecutiveReport(evalData || {}, serviceId);
+        const resolvedTarget =
+          serviceId || evalData?.serviceEvaluations?.[0]?.serviceId || 'cluster-wide';
+        const built = ReportService.buildExecutiveReport(evalData || {}, resolvedTarget);
         setReport(built);
 
-        // Fetch history from MongoDB
-        const hist = await ReportService.getHistory(serviceId);
+        const hist = await ReportService.getHistory(resolvedTarget);
         setHistory(hist);
       } catch (err) {
         console.error('Failed to load summary report:', err);
@@ -63,8 +85,11 @@ export const PScoreSummaryReportPage: React.FC = () => {
   }, [loading, report, autoPrint]);
 
   const prevRun = history.length > 0 ? history[0] : null;
-  const prevScore = prevRun?.overallPScore ?? prevRun?.pScore ?? null;
-  const scoreDelta = report && prevScore !== null ? Math.round((report.overallPScore - prevScore) * 10) / 10 : +3.2;
+  const prevScore = prevRun?.overallOpScore ?? prevRun?.overallPScore ?? prevRun?.pScore ?? null;
+  const scoreDelta =
+    report && prevScore !== null
+      ? Math.round((report.overallOpScore - Number(prevScore)) * 10) / 10
+      : null;
 
   if (loading || !report) {
     return (
@@ -77,9 +102,22 @@ export const PScoreSummaryReportPage: React.FC = () => {
     );
   }
 
+  const gate = releaseGateStyle(report.sliSloSla.errorBudget.releaseRecommendation);
+  const speedBadge = cardBadge(report.cards.speed.status);
+  const relBadge = cardBadge(report.cards.reliability.status);
+  const scaleBadge = cardBadge(report.cards.scalability.status);
+  const healthBadge = cardBadge(report.cards.health.status);
+  const gaugeColor =
+    report.overallOpScore >= 85
+      ? 'bg-emerald-600'
+      : report.overallOpScore >= 70
+      ? 'bg-sky-600'
+      : report.overallOpScore >= 50
+      ? 'bg-amber-600'
+      : 'bg-rose-600';
+
   return (
     <div className="min-h-screen bg-slate-200/70 p-4 sm:p-8 font-sans antialiased text-slate-900 flex flex-col items-center">
-      {/* Print Specific CSS for Exact 1-Page A4 Sheet */}
       <style>{`
         @page {
           size: A4 portrait;
@@ -105,7 +143,7 @@ export const PScoreSummaryReportPage: React.FC = () => {
         }
       `}</style>
 
-      {/* Floating Control Bar for Web (Hidden in Print) */}
+      {/* Floating Control Bar */}
       <div className="no-print mb-4 flex w-full max-w-[794px] items-center justify-between rounded-lg bg-slate-900 px-4 py-2.5 text-white shadow-md">
         <Link
           to="/dimensions/performance"
@@ -115,7 +153,7 @@ export const PScoreSummaryReportPage: React.FC = () => {
         </Link>
         <div className="flex items-center gap-3">
           <Link
-            to={`/reports/technical?service=${encodeURIComponent(serviceId)}`}
+            to={`/reports/technical?service=${encodeURIComponent(report.serviceId)}`}
             className="inline-flex items-center gap-1.5 text-xs text-amber-300 hover:text-amber-200 font-medium underline"
           >
             <FileCode className="h-3.5 w-3.5" /> View Technical Report (4 Pages)
@@ -130,16 +168,14 @@ export const PScoreSummaryReportPage: React.FC = () => {
         </div>
       </div>
 
-      {/* ─────────────────────────────────────────────────────────────
-          A4 PAPER SHEET (794px Fixed Width, Exact 1-Page Summary)
-          ───────────────────────────────────────────────────────────── */}
+      {/* A4 PAPER SHEET */}
       <div className="page-sheet w-full max-w-[794px] bg-white p-8 rounded-lg shadow-xl border border-slate-300 flex flex-col justify-between min-h-[1050px]">
         <div className="space-y-6">
           {/* Header */}
           <div className="border-b-2 border-slate-900 pb-4 flex items-start justify-between">
             <div>
               <span className="text-[11px] font-mono font-bold tracking-widest text-emerald-700 uppercase">
-                EXECUTIVE PERFORMANCE BRIEF
+                EXECUTIVE OPERATIONAL PERFORMANCE BRIEF (35% OP)
               </span>
               <h1 className="text-2xl font-black tracking-tight text-slate-950 mt-0.5">
                 {report.serviceId}
@@ -150,197 +186,212 @@ export const PScoreSummaryReportPage: React.FC = () => {
             </div>
             <div className="text-right">
               <span className="inline-block rounded bg-slate-100 border border-slate-300 px-2 py-0.5 text-[10px] font-mono font-semibold text-slate-700">
-                AUDIENCE: LEADERSHIP / CLIENT
+                P-SCORE (15%) + S-SCORE (20%)
               </span>
-              <p className="text-[10px] font-mono text-slate-400 mt-1">1-Page Summary</p>
+              <p className="text-[10px] font-mono text-slate-400 mt-1">1-Page Executive Summary</p>
             </div>
           </div>
 
-          {/* LAYER 1: GLANCE (Score + Status + 1-Sentence Verdict) */}
+          {/* LAYER 1: GLANCE */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6">
               <div className="flex items-center gap-5">
-                {/* Score Gauge */}
-                <div className="flex flex-col items-center justify-center h-20 w-20 rounded-xl bg-emerald-600 text-white shadow-sm shrink-0">
-                  <span className="text-3xl font-black font-mono leading-none">
-                    {report.overallPScore.toFixed(0)}
+                <div className={`flex flex-col items-center justify-center h-20 w-20 rounded-xl ${gaugeColor} text-white shadow-sm shrink-0`}>
+                  <span className="text-2xl font-black font-mono leading-none">
+                    {report.overallOpScore.toFixed(1)}
                   </span>
                   <span className="text-[9px] font-mono uppercase font-bold tracking-wider mt-1 opacity-90">
-                    / 100
+                    OP / 100
                   </span>
                 </div>
 
-                {/* Verdict text */}
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-lg font-bold text-slate-900">
                       {report.verdict.levelLabel}
                     </h2>
-                    <span className="inline-flex items-center rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[11px] font-bold text-emerald-800 font-mono">
-                      <TrendingUp className="h-3 w-3 mr-0.5" />
-                      +{scoreDelta} pts
-                    </span>
+                    {scoreDelta !== null && (
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-bold font-mono ${
+                          scoreDelta >= 0
+                            ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
+                            : 'bg-rose-100 border-rose-300 text-rose-800'
+                        }`}
+                      >
+                        <TrendingUp className="h-3 w-3 mr-0.5" />
+                        {scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta} pts
+                      </span>
+                    )}
                   </div>
+                  <p className="text-xs font-mono text-slate-700">
+                    P-Score: <strong>{report.overallPScore.toFixed(1)}/100</strong> ({report.opRubricRollup.performancePts}/15%) · S-Score: <strong>{report.overallSScore.toFixed(1)}/100</strong> ({report.opRubricRollup.scalabilityPts}/20%) · Combined: <strong>{report.opRubricRollup.totalOpPts}/35%</strong>
+                  </p>
                   <p className="text-xs text-slate-600 leading-relaxed italic">
                     &ldquo;{report.verdict.oneSentenceVerdict}&rdquo;
                   </p>
                 </div>
               </div>
 
-              {/* Release Gate Pill */}
-              <div className="flex sm:flex-col items-center sm:items-end justify-between border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-200">
+              <div className="flex sm:flex-col items-center sm:items-end justify-between border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-200 shrink-0">
                 <span className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">
                   Release Gate
                 </span>
-                <span className="rounded bg-emerald-100 border border-emerald-300 px-2.5 py-1 text-xs font-bold text-emerald-800 uppercase font-mono mt-1 shadow-sm">
-                  ✅ SAFE TO DEPLOY
+                <span className={`rounded border px-2.5 py-1 text-xs font-bold uppercase font-mono mt-1 shadow-sm ${gate.cls}`}>
+                  {gate.label}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* LAYER 2: UNDERSTAND (4 Clean Plain Category Cards) */}
+          {/* LAYER 2: 4 LIVE CATEGORY CARDS */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {/* Speed Card */}
             <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-sm space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1 text-xs font-bold text-slate-800">
                   <Zap className="h-3.5 w-3.5 text-emerald-600" /> Speed
                 </span>
-                <span className="rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-800">
-                  🟢 Great
+                <span className={`rounded px-1.5 py-0.2 text-[10px] font-bold ${speedBadge.cls}`}>
+                  {speedBadge.label}
                 </span>
               </div>
               <div className="text-xl font-black font-mono text-slate-950">
                 {report.cards.speed.value}
               </div>
-              <p className="text-[11px] font-semibold text-emerald-700">
+              <p className="text-[11px] font-semibold text-slate-700">
                 {report.cards.speed.context}
               </p>
               <p className="text-[9px] text-slate-400 font-mono border-t border-slate-100 pt-1">
-                95% requests &lt; {report.cards.speed.value}
+                {report.cards.speed.techDetail}
               </p>
             </div>
 
-            {/* Reliability Card */}
             <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-sm space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1 text-xs font-bold text-slate-800">
                   <Shield className="h-3.5 w-3.5 text-emerald-600" /> Reliability
                 </span>
-                <span className="rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-800">
-                  🟢 Great
+                <span className={`rounded px-1.5 py-0.2 text-[10px] font-bold ${relBadge.cls}`}>
+                  {relBadge.label}
                 </span>
               </div>
               <div className="text-xl font-black font-mono text-slate-950">
                 {report.cards.reliability.value}
               </div>
-              <p className="text-[11px] font-semibold text-emerald-700">
+              <p className="text-[11px] font-semibold text-slate-700">
                 {report.cards.reliability.context}
               </p>
               <p className="text-[9px] text-slate-400 font-mono border-t border-slate-100 pt-1">
-                0 unhandled failures
+                {report.cards.reliability.techDetail}
               </p>
             </div>
 
-            {/* Delivery Card */}
             <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-sm space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1 text-xs font-bold text-slate-800">
-                  <Rocket className="h-3.5 w-3.5 text-emerald-600" /> Delivery
+                  <Maximize2 className="h-3.5 w-3.5 text-sky-600" /> Scalability
                 </span>
-                <span className="rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-800">
-                  🟢 High
+                <span className={`rounded px-1.5 py-0.2 text-[10px] font-bold ${scaleBadge.cls}`}>
+                  {scaleBadge.label}
                 </span>
               </div>
-              <div className="text-lg font-black font-mono text-slate-950 pt-0.5">
-                Daily
+              <div className="text-xl font-black font-mono text-slate-950">
+                {report.cards.scalability.value}
               </div>
-              <p className="text-[11px] font-semibold text-emerald-700">
-                Recovery: ~8 min ✓
+              <p className="text-[11px] font-semibold text-slate-700">
+                {report.cards.scalability.context}
               </p>
               <p className="text-[9px] text-slate-400 font-mono border-t border-slate-100 pt-1">
-                Commit to prod: 1.4h
+                {report.cards.scalability.techDetail}
               </p>
             </div>
 
-            {/* Safety Margin Card */}
             <div className="rounded-lg border border-slate-200 bg-white p-3.5 shadow-sm space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1 text-xs font-bold text-slate-800">
-                  <Search className="h-3.5 w-3.5 text-emerald-600" /> Safety
+                  <Search className="h-3.5 w-3.5 text-emerald-600" /> Budget
                 </span>
-                <span className="rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-800">
-                  🟢 Safe
+                <span className={`rounded px-1.5 py-0.2 text-[10px] font-bold ${healthBadge.cls}`}>
+                  {healthBadge.label}
                 </span>
               </div>
               <div className="text-xl font-black font-mono text-slate-950">
                 {report.cards.health.value}
               </div>
-              {/* Progress bar */}
               <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
                 <div
-                  className="h-full bg-emerald-600 rounded-full"
+                  className={`h-full rounded-full ${
+                    report.cards.health.percentLeft >= 50
+                      ? 'bg-emerald-600'
+                      : report.cards.health.percentLeft >= 20
+                      ? 'bg-amber-500'
+                      : 'bg-rose-600'
+                  }`}
                   style={{ width: `${report.cards.health.percentLeft}%` }}
                 />
               </div>
               <p className="text-[9px] text-slate-400 font-mono border-t border-slate-100 pt-1">
-                Burn rate: 0.5x (Normal)
+                {report.cards.health.context} · {report.cards.health.techDetail}
               </p>
             </div>
           </div>
 
-          {/* Mini Score Trend (Last 5 Evaluations) */}
+          {/* LIVE SCORE TREND (Real pScoreHistory snapshots only) */}
           <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-4 space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="font-bold text-slate-800 flex items-center gap-1.5">
                 <TrendingUp className="h-4 w-4 text-emerald-600" />
-                Score Trend (Last Evaluations Checkpoints)
+                Recorded Evaluation Trend ({report.recentHistory.length} Snapshot{report.recentHistory.length === 1 ? '' : 's'})
               </span>
-              <span className="text-[11px] font-mono text-emerald-700 font-semibold">
-                Consistently Stable (Tier 3)
+              <span className="text-[11px] font-mono text-slate-700 font-semibold">
+                {report.maturityTier.shortLabel}
               </span>
             </div>
-            <div className="flex items-end gap-3 h-12 pt-2">
-              {[
-                { score: 68, label: 'Run 1' },
-                { score: 70, label: 'Run 2' },
-                { score: 71, label: 'Run 3' },
-                { score: 71, label: 'Run 4' },
-                { score: Math.round(report.overallPScore), label: 'Current' },
-              ].map((point, idx) => (
-                <div key={idx} className="flex-1 flex flex-col items-center gap-1">
-                  <div
-                    className={`w-full rounded-t transition-all ${
-                      idx === 4 ? 'bg-emerald-600' : 'bg-slate-300'
-                    }`}
-                    style={{ height: `${(point.score / 100) * 40}px` }}
-                  />
-                  <span className="text-[9px] font-mono text-slate-500">
-                    {point.score}%
-                  </span>
-                </div>
-              ))}
-            </div>
+            {report.recentHistory.length === 0 ? (
+              <p className="text-xs text-slate-500 py-2">
+                Single evaluation captured. Trend bars populate automatically as 1-minute snapshots are recorded.
+              </p>
+            ) : (
+              <div className="flex items-end gap-3 h-16 pt-2">
+                {report.recentHistory.map((point, idx) => {
+                  const scoreVal = point.opScore ?? point.pScore;
+                  const isLast = idx === report.recentHistory.length - 1;
+                  return (
+                    <div key={`${point.label}-${idx}`} className="flex-1 flex flex-col items-center gap-1">
+                      <div
+                        className={`w-full rounded-t transition-all ${
+                          isLast ? 'bg-emerald-600' : 'bg-slate-300'
+                        }`}
+                        style={{ height: `${Math.max(4, (scoreVal / 100) * 40)}px` }}
+                      />
+                      <span className="text-[9px] font-mono text-slate-600">
+                        {scoreVal.toFixed(1)} · {point.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {/* LAYER 3: ACT (Top 3 Actions) */}
+          {/* LAYER 3: LIVE TOP ACTIONS */}
           <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3 shadow-sm">
             <div className="flex items-center justify-between border-b border-slate-200 pb-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                 <Sparkles className="h-4 w-4 text-amber-500" />
-                🎯 Top 3 Recommended Actions (To Reach Level 4)
+                Prioritized Remediation Actions (Live Telemetry Rules)
               </h3>
-              <span className="text-[10px] font-mono font-semibold text-emerald-700">
-                Expected Improvement: +7.5 pts
-              </span>
+              {report.estimatedTotalGainPts > 0 && (
+                <span className="text-[10px] font-mono font-semibold text-emerald-700">
+                  Projected Service Gain: +{report.estimatedTotalGainPts.toFixed(1)} pts
+                </span>
+              )}
             </div>
 
             <div className="space-y-2">
               {report.topActions.map((action, idx) => (
                 <div
-                  key={idx}
-                  className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50/60 p-2.5 text-xs"
+                  key={`${action.ruleId || idx}-${idx}`}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50/60 p-2.5 text-xs"
                 >
                   <div className="flex items-center gap-3">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white font-mono font-bold text-[10px] shrink-0">
@@ -376,10 +427,10 @@ export const PScoreSummaryReportPage: React.FC = () => {
         {/* Official Document Footer */}
         <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-[10px] text-slate-400 font-mono">
           <span>
-            See Technical Report <strong>PSR-{report.serviceId}-T</strong> for in-depth engineering audit.
+            See Technical Report <strong>{report.id}-T</strong> for full 5P + 3S engineering audit.
           </span>
           <span>
-            Page 1 of 1 · Official P-Score Audit · Confidential
+            Page 1 of 1 · Official OP-Score Audit · J26-SE-308
           </span>
         </div>
       </div>

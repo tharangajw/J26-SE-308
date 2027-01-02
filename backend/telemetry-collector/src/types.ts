@@ -1,3 +1,15 @@
+export interface TelemetryDiagnostics {
+  oomEvents: number;
+  networkPacketDrops: number;
+  networkReceiveErrors: number;
+  memoryFailures: number;
+}
+
+export interface LatencyHistogramBucket {
+  leMs: number;
+  count: number;
+}
+
 export interface PrometheusMetrics {
   cpuUsageMillicores: number;
   memoryUsageMB: number;
@@ -6,6 +18,14 @@ export interface PrometheusMetrics {
   p95LatencyMs: number;
   p99LatencyMs: number;
   rps: number;
+  failedRequests?: number;
+  totalRequests?: number;
+  requestErrorRate?: number;
+  latencyHistogramBuckets?: LatencyHistogramBucket[];
+  apdexTotalCount?: number;
+  cpuLimitMillicores?: number;
+  memoryLimitMB?: number;
+  diagnostics?: TelemetryDiagnostics;
 }
 
 export interface LokiLogEntry {
@@ -35,6 +55,13 @@ export interface K8sClusterState {
   hpaTriggerEvents: number;
   podSpinUpLagSec: number;
   uptimeSeconds: number;
+  restartCount?: number;
+  orchestrator?: 'kubernetes' | 'docker' | 'unknown';
+  hpaConfigured?: boolean;
+  hpaMinReplicas?: number;
+  hpaMaxReplicas?: number;
+  cpuLimitMillicores?: number;
+  memoryLimitMB?: number;
 }
 
 export interface RawTelemetrySnapshot {
@@ -51,13 +78,6 @@ export interface RawTelemetrySnapshot {
     kubernetes: boolean;
   };
   sourceErrors?: { source: string; message: string }[];
-}
-
-export interface MultiServiceSnapshot {
-  requestedServices: string[];
-  collectedAt: number;
-  snapshots: RawTelemetrySnapshot[];
-  errors: { serviceId: string; message: string }[];
 }
 
 export interface MultiServiceSnapshot {

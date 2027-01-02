@@ -7,18 +7,20 @@ import {
   SEvaluationResult,
 } from './types';
 
-// Rubric 20% = Independent scaling 7 + Stateless/DB-per-service 6 + Load handling 7 => 0.35 / 0.30 / 0.35
+// Canonical 20% Scalability Rubric (aligned 1:1 with pscore_engine.py):
+// Scaling Responsiveness 7% (7/20 = 0.35), Resource Elasticity 6% (6/20 = 0.30), Scaling Stability 7% (7/20 = 0.35)
 export const DEFAULT_SCALABILITY_WEIGHTS: ScalabilityWeights = {
-  elasticityWeight: 0.35,
-  statefulnessWeight: 0.30,
-  loadCapacityWeight: 0.35,
+  scalingResponsivenessWeight: 0.35,
+  resourceElasticityWeight: 0.30,
+  scalingStabilityWeight: 0.35,
 };
 
 export const PERF_SCALE_RUBRIC = { performancePts: 15, scalabilityPts: 20 } as const;
 
 /**
  * Scalability dimension (20% of overall maturity) scoring engine.
- * Evaluates elasticity, statelessness/DB isolation, and peak load capacity using 0..1 penalty signals.
+ * Evaluates Scaling Responsiveness (35%), Resource Elasticity (30%), and Scaling Stability (35%)
+ * using 0..1 penalty signals, with the critical-component gate rule (>= 0.80 -> cap 50).
  */
 export class ScalabilityEngineService {
   private readonly weights: ScalabilityWeights;
@@ -43,8 +45,16 @@ export class ScalabilityEngineService {
     const startTime = performance.now();
 
     const { score: sScore, gateApplied, penaltyPts } = evaluateGatedPenaltyScore(
-      [signals.elasticityScore, signals.statefulnessScore, signals.loadCapacityScore],
-      [this.weights.elasticityWeight, this.weights.statefulnessWeight, this.weights.loadCapacityWeight],
+      [
+        signals.scalingResponsivenessScore,
+        signals.resourceElasticityScore,
+        signals.scalingStabilityScore,
+      ],
+      [
+        this.weights.scalingResponsivenessWeight,
+        this.weights.resourceElasticityWeight,
+        this.weights.scalingStabilityWeight,
+      ],
       this.gateThreshold,
       this.gateCap
     );
@@ -56,9 +66,9 @@ export class ScalabilityEngineService {
       maturityTier: MaturityTierMapper.mapScoreToTier(sScore),
       gateApplied,
       componentPenalties: {
-        elasticityPenaltyPts: penaltyPts[0],
-        statefulnessPenaltyPts: penaltyPts[1],
-        loadCapacityPenaltyPts: penaltyPts[2],
+        scalingResponsivenessPenaltyPts: penaltyPts[0],
+        resourceElasticityPenaltyPts: penaltyPts[1],
+        scalingStabilityPenaltyPts: penaltyPts[2],
       },
       evaluationLatencyMs: parseFloat((performance.now() - startTime).toFixed(2)),
     };

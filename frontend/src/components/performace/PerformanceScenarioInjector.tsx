@@ -80,35 +80,29 @@ export const PerformanceScenarioInjector: React.FC<PerformanceScenarioInjectorPr
   const [isTriggering, setIsTriggering] = useState<boolean>(false);
   const [triggerStatus, setTriggerStatus] = useState<string | null>(null);
 
+  // Injects a synthetic telemetry profile into the FastAPI Performance Engine (:8000)
+  // so Isolation Forest detection, 90s cold-start filtering, and P-Score updates can be demonstrated live.
   const handleTriggerBackendLoad = async (mode: 'spike' | 'startup' | 'normal') => {
     setIsTriggering(true);
     setTriggerStatus(`Injecting ${mode.toUpperCase()} profile into FastAPI Engine...`);
+    const nextScenario: PerformanceScenarioId =
+      mode === 'spike' ? 'TRAFFIC_SPIKE' : mode === 'startup' ? 'POD_WARMUP' : 'LIVE';
+
     try {
-      const urls = [`/api/anomaly/loadtest/trigger?mode=${mode}`];
-      let ok = false;
-      for (const url of urls) {
-        try {
-          const res = await fetch(url, { method: 'POST' });
-          if (res.ok) {
-            ok = true;
-            break;
-          }
-        } catch {
-          // try fallback url
-        }
-      }
-      if (ok) {
-        setTriggerStatus(`${mode.toUpperCase()} profile active on :8000 — telemetry updated.`);
-        onSelectScenario(mode === 'spike' ? 'TRAFFIC_SPIKE' : mode === 'startup' ? 'POD_WARMUP' : 'LIVE');
+      const res = await fetch(`/api/anomaly/loadtest/trigger?mode=${mode}`, { method: 'POST' });
+      if (res.ok) {
+        setTriggerStatus(`${mode.toUpperCase()} profile injected on :8000 — refreshing live evaluation.`);
+        onSelectScenario('LIVE');
         if (onRefreshLive) {
           setTimeout(onRefreshLive, 300);
         }
       } else {
-        setTriggerStatus(`Local simulation active (${mode})`);
-        onSelectScenario(mode === 'spike' ? 'TRAFFIC_SPIKE' : mode === 'startup' ? 'POD_WARMUP' : 'LIVE');
+        setTriggerStatus(`Backend unavailable — local simulation active (${mode})`);
+        onSelectScenario(nextScenario);
       }
     } catch {
-      setTriggerStatus(`Simulated locally: ${mode}`);
+      setTriggerStatus(`Backend unavailable — simulated locally: ${mode}`);
+      onSelectScenario(nextScenario);
     } finally {
       setIsTriggering(false);
       setTimeout(() => setTriggerStatus(null), 4000);

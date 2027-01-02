@@ -28,6 +28,7 @@ import {
   EditorialSparkle,
   ShellBackdropArc
 } from '../components/performace/PerformanceEditorialAccents';
+import { ScoreCalculationTree } from '../components/performace/ScoreCalculationTree';
 import { TelemetryService } from '../services/telemetry';
 
 // 15% Performance rubric weights normalized to 1.0 (sum = 15%):
@@ -134,14 +135,24 @@ export const PerformanceCalculationPage: React.FC = () => {
     return { isWarmedUp, isOutlier, penalty, deductionPts };
   }, [containerUptimeSec, decisionScore]);
 
-  // Composite Performance P-Score (15% of OP)
+  // Composite Performance P-Score (15% of OP — includes critical-component gate rule >= 0.80 -> Cap 50)
   const totalDeductions =
     driftCalc.deductionPts +
     fanOutCalc.deductionPts +
     throughputCalc.deductionPts +
     resourceCalc.deductionPts +
     anomalyCalc.deductionPts;
-  const compositePScore = Math.round(Math.max(0, Math.min(100, 100.0 - totalDeductions)) * 10) / 10;
+  const maxPerfPenalty = Math.max(
+    driftCalc.penalty,
+    fanOutCalc.penalty,
+    throughputCalc.penalty,
+    resourceCalc.penalty,
+    anomalyCalc.penalty
+  );
+  const pGateApplied = maxPerfPenalty >= GATE_THRESHOLD;
+  const rawCompositePScore = Math.max(0, Math.min(100, 100.0 - totalDeductions));
+  const compositePScore =
+    Math.round((pGateApplied ? Math.min(rawCompositePScore, GATE_CAP) : rawCompositePScore) * 10) / 10;
   const performanceOpPts = Math.round(((compositePScore / 100) * 15.0) * 100) / 100;
 
   // Composite Scalability S-Score (20% of OP — matches scalability.ts + evaluateGatedPenaltyScore)
@@ -613,7 +624,9 @@ export const PerformanceCalculationPage: React.FC = () => {
               </div>
               <div className="text-right font-mono">
                 <div className="text-xs font-bold text-[#FB923C]">{performanceOpPts.toFixed(2)} / 15.0%</div>
-                <div className="text-[10px] text-rose-400 mt-0.5">-{totalDeductions.toFixed(2)} pts</div>
+                <div className="text-[10px] text-rose-400 mt-0.5">
+                  {pGateApplied ? 'Gate ≤ 50' : `-${totalDeductions.toFixed(2)} pts`}
+                </div>
               </div>
             </div>
 
@@ -683,8 +696,11 @@ export const PerformanceCalculationPage: React.FC = () => {
       </section>
       )}
 
+      {/* Interactive Score Calculation Tree (Click Branches to Expand Components) */}
+      <ScoreCalculationTree />
+
       {/* Phase 1: Master 5-Component Formula & Complete OP Assessment Structure (35%) */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-master" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] pb-5">
           <div className="space-y-1.5">
             <div className="flex items-center gap-3">
@@ -798,7 +814,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 2: Sub-Engine 1 — Latency Drift */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-drift" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -841,7 +857,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 3: Sub-Engine 2 — Call-Tree Fan-Out */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-fanout" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-[#FB923C]/15 border border-[#FB923C]/35 text-[#FB923C] flex items-center justify-center text-xs font-bold font-mono">
@@ -883,7 +899,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 4: Sub-Engine 3 — Throughput Efficiency (NEW) */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-throughput" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -927,7 +943,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 5: Sub-Engine 4 — Resource Efficiency (NEW) */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-resource" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-violet-500/15 border border-violet-500/35 text-violet-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -971,7 +987,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 6: Sub-Engine 5 — Isolation Forest ML */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-anomaly" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-[#F5C451]/15 border border-[#F5C451]/35 text-[#F5C451] flex items-center justify-center text-xs font-bold font-mono">
@@ -982,7 +998,7 @@ export const PerformanceCalculationPage: React.FC = () => {
             </h2>
           </div>
           <p className="text-sm text-zinc-400">
-            100-tree Isolation Forest (DeathStarBench pre-trained + weekly online retraining) over 5-minute rolling 4D telemetry with Cao &amp; Long 90s cold-start suppression and XAI ablation.
+            100-tree Isolation Forest (DeathStarBench pre-trained Causal Baseline-Calibrated 30s-Rolling live model + canonical 4D fallback) using centralized per-service limits/SLOs, HTTP request error rate, Cao &amp; Long 90s cold-start suppression, and XAI ablation.
           </p>
         </div>
 
@@ -994,8 +1010,8 @@ export const PerformanceCalculationPage: React.FC = () => {
               <div>Deduction = (3 ÷ 15) × 100 × P_anomaly = 20.0 × P_anomaly</div>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              • Input vector <strong className="font-mono text-zinc-200">[CPU÷1000m, RAM÷512MB, P95÷200ms, ErrorRate]</strong> is averaged over a 5-minute sliding window.
-              <br />• <strong className="text-emerald-400">90s Startup Filter:</strong> suppresses pod cold-start spikes to 0.0.
+              • Centralized <strong className="font-mono text-zinc-200">FeatureNormalizer</strong> computes <strong className="font-mono text-zinc-200">[CPU÷CPU_limit, RAM÷RAM_limit, P95÷Latency_SLO, FailedReq÷TotalReq]</strong> and causal 30s rolling relative features (keeping OOM/packet drops/Loki logs strictly separate).
+              <br />• <strong className="text-emerald-400">90s Startup Filter &amp; One-Sided Guard:</strong> suppresses pod cold-start spikes (&lt;90s) and healthy nominal lower-tail points to 0.0.
             </p>
           </div>
 
@@ -1012,7 +1028,7 @@ export const PerformanceCalculationPage: React.FC = () => {
       </div>
 
       {/* Phase 7: Scalability Dimension (S-Score · 20% OP) & Combined 35% Rollup */}
-      <div className="perf-card p-6 sm:p-8 space-y-6">
+      <div id="phase-scalability" className="perf-card p-6 sm:p-8 space-y-6 scroll-mt-24">
         <div className="border-b border-white/[0.07] pb-5 space-y-1.5">
           <div className="flex items-center gap-3">
             <span className="w-7 h-7 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300 flex items-center justify-center text-xs font-bold font-mono">
@@ -1037,9 +1053,9 @@ export const PerformanceCalculationPage: React.FC = () => {
               <div>If max(P_resp, P_elast, P_stab) ≥ 0.80  ⇒  S-Score = min(S-Score_raw, 50.0)</div>
             </div>
             <div className="space-y-2 text-xs text-zinc-400 leading-relaxed">
-              <div>• <strong className="text-sky-300 font-mono">Scaling Responsiveness (7% OP → 35%):</strong> HPA reaction speed, replica spin-up delay &amp; independent scaling.</div>
-              <div>• <strong className="text-cyan-300 font-mono">Resource Elasticity (6% OP → 30%):</strong> Statelessness, DB-per-service isolation &amp; elastic resource adaptation.</div>
-              <div>• <strong className="text-indigo-300 font-mono">Scaling Stability (7% OP → 35%):</strong> Peak load saturation headroom, surge handling &amp; zero HPA thrashing.</div>
+              <div>• <strong className="text-sky-300 font-mono">Scaling Responsiveness (7% OP → 35%):</strong> max(LagPenalty(15s→90s), ReactionStallPenalty, NoHpaPenalty [0.45 single / 0.30 multi when HPA absent]).</div>
+              <div>• <strong className="text-cyan-300 font-mono">Resource Elasticity (6% OP → 30%):</strong> max(0.65·ProportionalityGap + 0.35·HeadroomPenalty, StaticPenalty [0.50 single / 0.35 multi without HPA]).</div>
+              <div>• <strong className="text-indigo-300 font-mono">Scaling Stability (7% OP → 35%):</strong> max(FlappingPenalty, 0.65·Flapping + 0.35·Churn, UnverifiedStaticPenalty [0.30 single / 0.20 multi without HPA]).</div>
               <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-3 text-amber-200/90 mt-2">
                 <ShieldCheck className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
                 <span>
@@ -1096,13 +1112,13 @@ export const PerformanceCalculationPage: React.FC = () => {
             </h2>
           </div>
           <p className="text-sm text-zinc-400">
-            Validates the 5-component weights (4% / 3% / 3% / 2% / 3% of 15%) using log-symmetric Saaty 1–9 quantization and Random Index RI = 1.12 (for n = 5).
+            Validates both the 5-component P-Score rubric (4% / 3% / 3% / 2% / 3% of 15%, RI = 1.12) and the 3-component S-Score rubric (7% / 6% / 7% of 20%, RI = 0.58). Default rubric weights use exact continuous reciprocal ratios (<span className="font-mono">a_ij = w_i / w_j</span>) so the principal eigenvector reproduces the rubric exactly; custom expert overrides validate arbitrary Saaty 1–9 pairwise judgments against <span className="font-mono">CR &lt; 0.10</span>.
           </p>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="perf-inner-tile p-5 overflow-x-auto font-mono text-xs">
-            <div className="perf-eyebrow mb-3">5×5 Pairwise Comparison Matrix A = [a_ij]</div>
+            <div className="perf-eyebrow mb-3">5×5 Exact Rubric Ratio Matrix A = [w_i / w_j]</div>
             <table className="w-full text-right">
               <thead>
                 <tr className="text-zinc-500 border-b border-white/[0.07]">
@@ -1115,11 +1131,11 @@ export const PerformanceCalculationPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] text-zinc-200">
-                <tr><td className="text-left py-2 font-semibold text-[#60A5FA]">C1 Drift (4%)</td><td>1.00</td><td>1.00</td><td>1.00</td><td>2.00</td><td>1.00</td></tr>
-                <tr><td className="text-left py-2 font-semibold text-[#FB923C]">C2 FanOut (3%)</td><td>1.00</td><td>1.00</td><td>1.00</td><td>2.00</td><td>1.00</td></tr>
-                <tr><td className="text-left py-2 font-semibold text-emerald-400">C3 Throughput (3%)</td><td>1.00</td><td>1.00</td><td>1.00</td><td>2.00</td><td>1.00</td></tr>
-                <tr><td className="text-left py-2 font-semibold text-violet-400">C4 Resource (2%)</td><td>0.50</td><td>0.50</td><td>0.50</td><td>1.00</td><td>0.50</td></tr>
-                <tr><td className="text-left py-2 font-semibold text-[#F5C451]">C5 ML Anomaly (3%)</td><td>1.00</td><td>1.00</td><td>1.00</td><td>2.00</td><td>1.00</td></tr>
+                <tr><td className="text-left py-2 font-semibold text-[#60A5FA]">C1 Drift (4%)</td><td>1.00</td><td>1.33</td><td>1.33</td><td>2.00</td><td>1.33</td></tr>
+                <tr><td className="text-left py-2 font-semibold text-[#FB923C]">C2 FanOut (3%)</td><td>0.75</td><td>1.00</td><td>1.00</td><td>1.50</td><td>1.00</td></tr>
+                <tr><td className="text-left py-2 font-semibold text-emerald-400">C3 Throughput (3%)</td><td>0.75</td><td>1.00</td><td>1.00</td><td>1.50</td><td>1.00</td></tr>
+                <tr><td className="text-left py-2 font-semibold text-violet-400">C4 Resource (2%)</td><td>0.50</td><td>0.67</td><td>0.67</td><td>1.00</td><td>0.67</td></tr>
+                <tr><td className="text-left py-2 font-semibold text-[#F5C451]">C5 ML Anomaly (3%)</td><td>0.75</td><td>1.00</td><td>1.00</td><td>1.50</td><td>1.00</td></tr>
               </tbody>
             </table>
           </div>
@@ -1128,6 +1144,7 @@ export const PerformanceCalculationPage: React.FC = () => {
             <div className="text-xs uppercase tracking-wider text-emerald-400 font-bold mb-2">
               Eigenvalue &amp; Consistency Ratio (CR) Proof (n = 5)
             </div>
+            <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400"><span>Principal Eigenvector</span> <strong className="text-zinc-100">[26.7%, 20.0%, 20.0%, 13.3%, 20.0%]</strong></div>
             <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400"><span>Principal Eigenvalue (λ_max)</span> <strong className="text-zinc-100">5.0000</strong></div>
             <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400"><span>Consistency Index CI = (λ_max − 5) ÷ 4</span> <strong className="text-zinc-100">0.0000</strong></div>
             <div className="flex justify-between border-b border-white/[0.07] pb-2 text-zinc-400"><span>Saaty Random Index (RI, n=5)</span> <strong className="text-zinc-100">1.120</strong></div>
@@ -1136,7 +1153,7 @@ export const PerformanceCalculationPage: React.FC = () => {
               <span className="text-emerald-400">0.0000 (&lt; 0.10)</span>
             </div>
             <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3.5 text-xs font-sans text-emerald-200 mt-3 leading-relaxed">
-              ✓ <strong>Validated:</strong> Log-symmetric Saaty snapping guarantees strict reciprocity (<span className="font-mono">a_ji = 1/a_ij</span>) and verifies <strong className="font-mono">CR &lt; 0.10</strong> dynamically for both default and custom 5-component weight profiles.
+              ✓ <strong>Validated:</strong> Exact continuous ratios (<span className="font-mono">a_ji = 1/a_ij</span>) prevent integer-snapping distortion (such as 4/3 → 1.0 or 7/6 → 1.0) so default eigenvectors match the rubric weights identically, while custom Saaty 1–9 matrices dynamically compute <span className="font-mono">λ_max</span> and verify <strong className="font-mono">CR &lt; 0.10</strong>.
             </div>
           </div>
         </div>
@@ -1158,13 +1175,13 @@ export const PerformanceCalculationPage: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 font-mono text-xs">
           <div className="perf-inner-tile p-6 space-y-3">
             <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-2">
-              <Gauge className="h-4 w-4" /> Apdex Score (T = 50ms, 4T = 200ms)
+              <Gauge className="h-4 w-4" /> Apdex v1.1 Score (T = 0.5 × SLO, 4T = 2 × SLO)
             </h4>
             <div className="rounded-xl bg-[#0B0F17] p-3.5 text-zinc-100 border border-white/[0.08]">
-              Apdex = clamp(Satisfied + 0.5 × Tolerating − min(0.5, Errors × 0.05), 0, 1)
+              Apdex = clamp((Satisfied + 0.5 × Tolerating) × (1 − HTTP_ErrorRate), 0, 1)
             </div>
             <p className="text-zinc-500 font-sans text-xs">
-              Rating: ≥ 0.94 (EXCELLENT), ≥ 0.85 (GOOD), ≥ 0.70 (FAIR), &lt; 0.70 (POOR).
+              Computed from Prometheus cumulative latency histogram buckets (exact linear CDF) or calibrated Log-Normal CDF fallback; failed HTTP requests count as frustrated. Rating: ≥ 0.94 (EXCELLENT), ≥ 0.85 (GOOD), ≥ 0.70 (FAIR), &lt; 0.70 (POOR).
             </p>
           </div>
           <div className="perf-inner-tile p-6 space-y-3">

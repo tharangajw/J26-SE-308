@@ -17,6 +17,8 @@ export interface LiveContainerStats {
   cpuUsageMillicores: number;
   memoryUsageMB: number;
   diskIoBytesPerSec: number;
+  cpuLimitMillicores?: number;
+  memoryLimitMB?: number;
 }
 
 export interface ContainerLifecycleState {
@@ -24,6 +26,11 @@ export interface ContainerLifecycleState {
   hpaTriggerEvents: number;
   podSpinUpLagSec: number;
   uptimeSeconds: number;
+  restartCount: number;
+  orchestrator: 'docker';
+  hpaConfigured: false;
+  cpuLimitMillicores?: number;
+  memoryLimitMB?: number;
 }
 
 export class DockerCollector {
@@ -363,10 +370,17 @@ export class DockerCollector {
                 diskIoBytesPerSec = blkio.reduce((acc: number, item: any) => acc + (item.value || 0), 0);
               }
 
-              const resultStats = {
+              const memLimitBytes = Number(stats.memory_stats?.limit || 0);
+              const memLimitMB =
+                memLimitBytes > 0 && memLimitBytes <= 64 * 1024 * 1024 * 1024
+                  ? parseFloat((memLimitBytes / (1024 * 1024)).toFixed(2))
+                  : undefined;
+
+              const resultStats: LiveContainerStats = {
                 cpuUsageMillicores: Math.max(0, cpuUsageMillicores),
                 memoryUsageMB: Math.max(0, memoryUsageMB),
                 diskIoBytesPerSec: Math.max(0, diskIoBytesPerSec),
+                ...(memLimitMB ? { memoryLimitMB: memLimitMB } : {}),
               };
 
               this.statsCache.set(containerId, { stats: resultStats, fetchedAt: Date.now() });
@@ -497,11 +511,34 @@ export class DockerCollector {
                 }
               }
 
+              const hostConfig = info?.HostConfig || {};
+              let cpuLimitMillicores: number | undefined;
+              const nanoCpus = Number(hostConfig.NanoCpus || 0);
+              const cpuQuota = Number(hostConfig.CpuQuota || 0);
+              const cpuPeriod = Number(hostConfig.CpuPeriod || 100000);
+              if (nanoCpus > 0) {
+                cpuLimitMillicores = parseFloat((nanoCpus / 1_000_000).toFixed(2));
+              } else if (cpuQuota > 0 && cpuPeriod > 0) {
+                cpuLimitMillicores = parseFloat(((cpuQuota / cpuPeriod) * 1000).toFixed(2));
+              }
+
+              const memBytesLimit = Number(hostConfig.Memory || 0);
+              const memoryLimitMB =
+                memBytesLimit > 0
+                  ? parseFloat((memBytesLimit / (1024 * 1024)).toFixed(2))
+                  : undefined;
+
               resolve({
                 podReplicaCount: replicaCount,
-                hpaTriggerEvents: Math.max(0, restartCount),
+                // Docker Compose has no Kubernetes HPA; container crash restarts are kept separate in restartCount.
+                hpaTriggerEvents: 0,
+                restartCount: Math.max(0, restartCount),
+                orchestrator: 'docker',
+                hpaConfigured: false,
                 podSpinUpLagSec,
                 uptimeSeconds,
+                ...(cpuLimitMillicores ? { cpuLimitMillicores } : {}),
+                ...(memoryLimitMB ? { memoryLimitMB } : {}),
               });
             } catch {
               resolve(null);

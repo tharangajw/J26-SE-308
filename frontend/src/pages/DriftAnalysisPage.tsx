@@ -590,7 +590,7 @@ export const DriftAnalysisPage: React.FC = () => {
           <div className="relative z-10 flex flex-wrap items-end justify-between gap-6">
             <div className="space-y-3">
               <div className="flex items-center gap-3">
-                <span className="perf-eyebrow">Performance · Response Speed Stability (40% Wt)</span>
+                <span className="perf-eyebrow">Performance · Latency Drift (4% OP · 26.7% of P-Score)</span>
                 <EditorialNodesDoodle />
               </div>
               <h1 className="text-3xl sm:text-4xl font-medium tracking-[-0.03em] text-zinc-100">
@@ -670,7 +670,7 @@ export const DriftAnalysisPage: React.FC = () => {
 
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="perf-eyebrow">Response Speed Stability · 40% Weight</span>
+            <span className="perf-eyebrow">Latency Drift · 4% OP (26.7% of P-Score)</span>
             <EditorialNodesDoodle />
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
@@ -783,7 +783,7 @@ export const DriftAnalysisPage: React.FC = () => {
           <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
             <div className="perf-card perf-card-lift p-6 sm:p-8 space-y-4">
               <div className="flex items-center justify-between">
-                <span className="perf-eyebrow">Drift Penalty · 40% Wt</span>
+                <span className="perf-eyebrow">Drift Penalty · 4% OP (26.7% Wt)</span>
                 <div className="flex items-center gap-2">
                   <Zap className="h-4 w-4 text-[#FB923C]" />
                   <EditorialSparkle className="h-4 w-4" />
