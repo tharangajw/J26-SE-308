@@ -75,8 +75,8 @@ export const TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     
     // Fetch immediately, then refresh periodically.
     fetchData();
-    // Aligned with Prometheus scrape_interval (30s) to avoid redundant polling & observer overhead.
-    const interval = setInterval(fetchData, 30_000);
+    // Aligned with Prometheus scrape_interval (15s) to keep O-Score & telemetry fresh.
+    const interval = setInterval(fetchData, 15_000);
     return () => {
       // Stop pending updates and remove the polling timer when the provider unmounts.
       disposed = true;
