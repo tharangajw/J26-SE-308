@@ -46,6 +46,7 @@ export const AnomalyDetectionPage: React.FC = () => {
   const [evaluation, setEvaluation] = useState<ServiceAnomalyEvaluation | null>(null);
   const [predictionHistory, setPredictionHistory] = useState<ServiceAnomalyEvaluation[]>([]);
   const [testUptimeSec, setTestUptimeSec] = useState<number>(120);
+  const [isScenarioPreview, setIsScenarioPreview] = useState<boolean>(false);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -90,28 +91,10 @@ export const AnomalyDetectionPage: React.FC = () => {
     if (!serviceId) return;
     setIsRefreshing(true);
     try {
-      let evalResult = await AnomalyService.evaluateService(serviceId);
+      const evalResult = await AnomalyService.evaluateService(serviceId, uptimeOverride);
+      setIsScenarioPreview(false);
 
-      if (uptimeOverride !== undefined && uptimeOverride !== evalResult.rawMetrics.uptimeSeconds) {
-        const customPred = await AnomalyService.predict({
-          service_id: serviceId,
-          feature_vector: [
-            evalResult.normalizedFeatures.cpuNorm,
-            evalResult.normalizedFeatures.memoryNorm,
-            evalResult.normalizedFeatures.latencyNorm,
-            evalResult.normalizedFeatures.errorRate,
-          ],
-          pod_uptime_sec: uptimeOverride,
-        });
-        evalResult = {
-          ...evalResult,
-          prediction: customPred,
-          rawMetrics: {
-            ...evalResult.rawMetrics,
-            uptimeSeconds: uptimeOverride,
-          },
-        };
-      } else {
+      if (uptimeOverride === undefined) {
         setTestUptimeSec(evalResult.rawMetrics.uptimeSeconds);
       }
 
@@ -141,40 +124,68 @@ export const AnomalyDetectionPage: React.FC = () => {
 
   const injectWorkloadScenario = useCallback(
     async (
-      rawMetrics: { cpuMillicores: number; memoryMB: number; p95LatencyMs: number; errorCount: number },
+      rawMetrics: {
+        cpuMillicores: number;
+        memoryMB: number;
+        p95LatencyMs: number;
+        errorCount: number;
+        totalRequests?: number;
+        errorRate?: number;
+      },
       uptimeSec: number
     ) => {
       const targetService = selectedServiceId || discoveredServices[0];
       if (!targetService) return;
       setIsRefreshing(true);
       try {
-        const cpuNorm = parseFloat(Math.min(1.0, Math.max(0.0, rawMetrics.cpuMillicores / 1000.0)).toFixed(3));
-        const memoryNorm = parseFloat(Math.min(1.0, Math.max(0.0, rawMetrics.memoryMB / 512.0)).toFixed(3));
-        const latencyNorm = parseFloat(Math.min(1.0, Math.max(0.0, rawMetrics.p95LatencyMs / 200.0)).toFixed(3));
-        const errorRate = parseFloat(Math.min(1.0, Math.max(0.0, rawMetrics.errorCount / 10.0)).toFixed(3));
+        const profile =
+          evaluation?.serviceId === targetService && evaluation?.normalizationProfile
+            ? evaluation.normalizationProfile
+            : await AnomalyService.resolveServiceProfile(targetService);
+
+        const normalized = AnomalyService.normalizeRawWithProfile(
+          {
+            cpuMillicores: rawMetrics.cpuMillicores,
+            memoryMB: rawMetrics.memoryMB,
+            p95LatencyMs: rawMetrics.p95LatencyMs,
+            errorRate: rawMetrics.errorRate,
+            failedRequests: rawMetrics.errorCount,
+            totalRequests: rawMetrics.totalRequests ?? 100,
+          },
+          profile
+        );
 
         const prediction = await AnomalyService.predict({
           service_id: targetService,
-          feature_vector: [cpuNorm, memoryNorm, latencyNorm, errorRate],
+          feature_vector: [
+            normalized.cpuNorm,
+            normalized.memoryNorm,
+            normalized.latencyNorm,
+            normalized.errorRate,
+          ],
           pod_uptime_sec: uptimeSec,
         });
 
         const evalResult: ServiceAnomalyEvaluation = {
           serviceId: targetService,
+          hasTelemetry: true,
           prediction,
           rawMetrics: {
-            ...rawMetrics,
+            cpuMillicores: rawMetrics.cpuMillicores,
+            memoryMB: rawMetrics.memoryMB,
+            p95LatencyMs: rawMetrics.p95LatencyMs,
+            errorCount: rawMetrics.errorCount,
+            totalRequests: rawMetrics.totalRequests ?? 100,
+            lokiErrorLogs: evaluation?.rawMetrics?.lokiErrorLogs ?? 0,
             uptimeSeconds: uptimeSec,
           },
-          normalizedFeatures: {
-            cpuNorm,
-            memoryNorm,
-            latencyNorm,
-            errorRate,
-          },
+          normalizedFeatures: normalized,
+          normalizationProfile: profile,
+          diagnostics: evaluation?.diagnostics,
           evaluatedAt: new Date().toLocaleTimeString(),
         };
 
+        setIsScenarioPreview(true);
         setEvaluation(evalResult);
         setLastRefreshed(new Date());
         setPredictionHistory((prev) => [evalResult, ...prev.slice(0, 9)]);
@@ -185,7 +196,7 @@ export const AnomalyDetectionPage: React.FC = () => {
         setIsRefreshing(false);
       }
     },
-    [selectedServiceId, discoveredServices]
+    [selectedServiceId, discoveredServices, evaluation]
   );
 
   useEffect(() => {
@@ -227,18 +238,20 @@ export const AnomalyDetectionPage: React.FC = () => {
 
   const handleUptimeChange = async (val: number) => {
     setTestUptimeSec(val);
-    if (evaluation) {
+    if (isScenarioPreview && evaluation) {
       await injectWorkloadScenario(
         {
           cpuMillicores: evaluation.rawMetrics.cpuMillicores,
           memoryMB: evaluation.rawMetrics.memoryMB,
           p95LatencyMs: evaluation.rawMetrics.p95LatencyMs,
           errorCount: evaluation.rawMetrics.errorCount,
+          totalRequests: evaluation.rawMetrics.totalRequests,
+          errorRate: evaluation.normalizedFeatures.errorRate,
         },
         val
       );
     } else if (selectedServiceId) {
-      evaluateSelectedService(selectedServiceId, val);
+      await evaluateSelectedService(selectedServiceId, val);
     }
   };
 
@@ -315,20 +328,33 @@ export const AnomalyDetectionPage: React.FC = () => {
 
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="perf-eyebrow">Automated Health Alerts · 20% Weight</span>
+            <span className="perf-eyebrow">ML Anomaly Detection · 3% OP (20% of P-Score)</span>
             <EditorialNodesDoodle />
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
               Detector Online
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-3 py-1 text-[11px] font-medium text-sky-300">
-              {health?.model_source === 'deathstarbench_trained'
-                ? `AI Model Ready (${(health.trained_samples_count ?? 0).toLocaleString()} samples)`
+              {health?.model_source?.startsWith('deathstarbench') || (health?.trained_samples_count ?? 0) > 0
+                ? `${
+                    health?.causal_rolling_promoted || health?.model_source?.includes('causal_rolling')
+                      ? 'DeathStarBench Causal Rolling'
+                      : 'DeathStarBench Trained'
+                  } (${(health?.trained_samples_count ?? 0).toLocaleString()} samples)`
                 : 'AI Model Ready'}
             </span>
             {health?.benchmark_summary?.precision !== undefined && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/10 px-3 py-1 font-mono text-[11px] text-violet-300">
-                P: {(health.benchmark_summary.precision * 100).toFixed(1)}% · AUC: {(health.benchmark_summary.rocAuc ?? 0).toFixed(2)} · 90s Filter: {health.benchmark_summary.coldStartFilterAccuracyPercent ?? 100}%
+                P: {(health.benchmark_summary.precision * 100).toFixed(1)}% · AUC:{' '}
+                {(health.benchmark_summary.rocAuc ?? 0).toFixed(2)}
+                {health.benchmark_summary.falsePositiveReductionPercent !== undefined && (
+                  <>
+                    {' '}
+                    · FPR: -{health.benchmark_summary.falsePositiveReductionPercent.toFixed(2)}%
+                    {health.benchmark_summary.canonicalFalsePositiveReductionPercent !== undefined &&
+                      ` (canonical -${health.benchmark_summary.canonicalFalsePositiveReductionPercent.toFixed(2)}%)`}
+                  </>
+                )}
               </span>
             )}
           </div>
@@ -436,8 +462,20 @@ export const AnomalyDetectionPage: React.FC = () => {
               </div>
               <p className="text-xs text-zinc-400 leading-relaxed">
                 {evaluation.rawMetrics.uptimeSeconds < 90
-                  ? 'Startup spike suppressed (FPR 72.5% reduction)'
-                  : 'Evaluated past 90s warmup window'}
+                  ? `Startup spike suppressed (${health?.benchmark_summary?.coldStartFilterAccuracyPercent ?? 100}% filter accuracy${
+                      health?.benchmark_summary?.falsePositiveReductionPercent !== undefined
+                        ? ` · -${health.benchmark_summary.falsePositiveReductionPercent.toFixed(2)}% FPR`
+                        : ''
+                    })`
+                  : `Evaluated past 90s warmup window${
+                      health?.benchmark_summary?.falsePositiveReductionPercent !== undefined
+                        ? ` (Benchmark FPR: -${health.benchmark_summary.falsePositiveReductionPercent.toFixed(2)}% causal${
+                            health.benchmark_summary.canonicalFalsePositiveReductionPercent !== undefined
+                              ? ` / -${health.benchmark_summary.canonicalFalsePositiveReductionPercent.toFixed(2)}% canonical`
+                              : ''
+                          })`
+                        : ''
+                    }`}
               </p>
             </div>
 
@@ -495,7 +533,7 @@ export const AnomalyDetectionPage: React.FC = () => {
                   />
                 </div>
                 <p className="text-xs font-mono text-zinc-500">
-                  Raw: {evaluation.rawMetrics.cpuMillicores} millicores
+                  Raw: {evaluation.rawMetrics.cpuMillicores}m / {evaluation.normalizationProfile.cpuLimitMillicores}m limit
                 </p>
               </div>
 
@@ -515,7 +553,7 @@ export const AnomalyDetectionPage: React.FC = () => {
                   />
                 </div>
                 <p className="text-xs font-mono text-zinc-500">
-                  Raw: {evaluation.rawMetrics.memoryMB} MB
+                  Raw: {evaluation.rawMetrics.memoryMB} MB / {evaluation.normalizationProfile.memoryLimitMB} MB limit
                 </p>
               </div>
 
@@ -535,14 +573,14 @@ export const AnomalyDetectionPage: React.FC = () => {
                   />
                 </div>
                 <p className="text-xs font-mono text-zinc-500">
-                  Raw: {evaluation.rawMetrics.p95LatencyMs.toFixed(1)} ms
+                  Raw: {evaluation.rawMetrics.p95LatencyMs.toFixed(1)} ms / {evaluation.normalizationProfile.latencySloMs} ms SLO
                 </p>
               </div>
 
               <div className="perf-inner-tile p-5 space-y-3">
                 <div className="flex items-center justify-between text-xs">
                   <span className="flex items-center gap-2 font-medium text-zinc-200">
-                    <AlertTriangle className="h-4 w-4 text-rose-400" /> Error Rate
+                    <AlertTriangle className="h-4 w-4 text-rose-400" /> HTTP Error Rate
                   </span>
                   <span className="font-mono text-rose-400 font-bold">
                     {evaluation.normalizedFeatures.errorRate.toFixed(3)}
@@ -555,7 +593,9 @@ export const AnomalyDetectionPage: React.FC = () => {
                   />
                 </div>
                 <p className="text-xs font-mono text-zinc-500">
-                  Raw: {evaluation.rawMetrics.errorCount} errors
+                  HTTP 5xx: {(evaluation.normalizedFeatures.errorRate * 100).toFixed(2)}% ({evaluation.rawMetrics.errorCount} failed reqs)
+                  {(evaluation.rawMetrics.lokiErrorLogs ?? 0) > 0 &&
+                    ` · Loki logs (diag): ${evaluation.rawMetrics.lokiErrorLogs}`}
                 </p>
               </div>
             </div>
@@ -685,7 +725,7 @@ export const AnomalyDetectionPage: React.FC = () => {
                     disabled={isRefreshing}
                     onClick={() =>
                       injectWorkloadScenario(
-                        { cpuMillicores: 185, memoryMB: 128, p95LatencyMs: 24.5, errorCount: 0 },
+                        { cpuMillicores: 185, memoryMB: 128, p95LatencyMs: 24.5, errorCount: 0, errorRate: 0.0 },
                         testUptimeSec
                       )
                     }
@@ -699,7 +739,7 @@ export const AnomalyDetectionPage: React.FC = () => {
                     disabled={isRefreshing}
                     onClick={() =>
                       injectWorkloadScenario(
-                        { cpuMillicores: 950, memoryMB: 465, p95LatencyMs: 175.0, errorCount: 2 },
+                        { cpuMillicores: 950, memoryMB: 465, p95LatencyMs: 175.0, errorCount: 5, errorRate: 0.05 },
                         testUptimeSec
                       )
                     }
@@ -713,7 +753,7 @@ export const AnomalyDetectionPage: React.FC = () => {
                     disabled={isRefreshing}
                     onClick={() =>
                       injectWorkloadScenario(
-                        { cpuMillicores: 880, memoryMB: 410, p95LatencyMs: 195.0, errorCount: 6 },
+                        { cpuMillicores: 880, memoryMB: 410, p95LatencyMs: 195.0, errorCount: 25, errorRate: 0.25 },
                         testUptimeSec
                       )
                     }

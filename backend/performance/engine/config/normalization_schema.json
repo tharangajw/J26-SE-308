@@ -22,7 +22,9 @@
     "cpuLimitMillicores": 1000.0,
     "memoryLimitMB": 512.0,
     "latencySloMs": 200.0,
-    "sloBaselineMultiplier": 4.0
+    "sloBaselineMultiplier": 4.0,
+    "cpuBudgetMillicoresPerRps": 10.0,
+    "memoryBudgetMBPerRps": 5.0
   },
   "validation": {
     "min_ratio": 0.0,

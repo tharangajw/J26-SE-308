@@ -86,6 +86,18 @@ SLO_BASELINE_MULTIPLIER = float(
         str(_SCHEMA_DEFAULTS.get("sloBaselineMultiplier", 4.0)),
     )
 )
+DEFAULT_CPU_BUDGET_MILLICORES_PER_RPS = float(
+    os.environ.get(
+        "DEFAULT_CPU_BUDGET_MILLICORES_PER_RPS",
+        str(_SCHEMA_DEFAULTS.get("cpuBudgetMillicoresPerRps", 10.0)),
+    )
+)
+DEFAULT_MEMORY_BUDGET_MB_PER_RPS = float(
+    os.environ.get(
+        "DEFAULT_MEMORY_BUDGET_MB_PER_RPS",
+        str(_SCHEMA_DEFAULTS.get("memoryBudgetMBPerRps", 5.0)),
+    )
+)
 RATIO_MIN = float(_SCHEMA_VALIDATION.get("min_ratio", 0.0))
 RATIO_MAX = float(_SCHEMA_VALIDATION.get("max_ratio", 1.0))
 NOMINAL_HEALTHY_BOUNDS: List[float] = [
@@ -395,8 +407,11 @@ def compute_causal_relative_features(
 
       1. cpu_rel_norm  = clip((cpu_norm / base_cpu - 0.5) / 2.0, 0, 1)
       2. mem_rel_norm  = clip((mem_norm / base_mem - 0.5) / 2.0, 0, 1)
-      3. lat_rel_norm  = clip(((0.5 * p50_ratio + 0.5 * p95_ratio) - 0.8) / 2.2, 0, 1)
-      4. tail_amp_norm = clip((p95_ms / max(1.0, p50_ms) - 1.0) / 5.0, 0, 1)
+      3. lat_rel_norm  = clip(log1p(max(0, (0.5*p50_ratio + 0.5*p95_ratio) - 0.8)) / log1p(12.0), 0, 1)
+      4. tail_amp_norm = clip(log1p(max(0, p95_ms / max(1.0, p50_ms) - 1.0)) / log1p(20.0), 0, 1)
+
+    Log-compressed latency and tail ratios prevent ceiling saturation at 1.0 during severe
+    memory/network latency explosions (e.g., 1s -> 85s) while staying sensitive to 2x-6x drift.
     """
     safe_base_cpu = max(0.02, float(base_cpu or 0.02))
     safe_base_mem = max(0.02, float(base_mem or 0.02))
@@ -409,11 +424,20 @@ def compute_causal_relative_features(
     mem_ratio = max(0.0, float(mem_norm or 0.0)) / safe_base_mem
     p95_ratio = safe_p95 / safe_base_p95
     p50_ratio = safe_p50 / safe_base_p50
+    blended_lat_ratio = 0.5 * p50_ratio + 0.5 * p95_ratio
 
     cpu_rel_norm = float(np.clip((cpu_ratio - 0.5) / 2.0, 0.0, 1.0))
     mem_rel_norm = float(np.clip((mem_ratio - 0.5) / 2.0, 0.0, 1.0))
-    lat_rel_norm = float(np.clip(((0.5 * p50_ratio + 0.5 * p95_ratio) - 0.8) / 2.2, 0.0, 1.0))
-    tail_amp_norm = float(np.clip((safe_p95 / max(1.0, safe_p50) - 1.0) / 5.0, 0.0, 1.0))
+    lat_rel_norm = float(
+        np.clip(math.log1p(max(0.0, blended_lat_ratio - 0.8)) / math.log1p(12.0), 0.0, 1.0)
+    )
+    tail_amp_norm = float(
+        np.clip(
+            math.log1p(max(0.0, safe_p95 / max(1.0, safe_p50) - 1.0)) / math.log1p(20.0),
+            0.0,
+            1.0,
+        )
+    )
 
     return [
         round(cpu_rel_norm, decimals),

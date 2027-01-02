@@ -11,6 +11,8 @@ import numpy as np
 from isolation_forest import AnomalyDetectionService
 from feature_normalizer import (
     CausalRollingCalibrator,
+    DEFAULT_CPU_BUDGET_MILLICORES_PER_RPS,
+    DEFAULT_MEMORY_BUDGET_MB_PER_RPS,
     FeatureNormalizer,
     get_default_normalizer,
 )
@@ -512,21 +514,22 @@ class PScoreAndRecommendationEngine:
                 if override_val is not None:
                     val = float(np.clip(override_val, 1.0 / 9.0, 9.0))
                 else:
-                    val = _snap_to_saaty_scale(target_w[i] / max(1e-4, target_w[j]))
-                matrix[i, j] = round(val, 3)
-                matrix[j, i] = round(1.0 / val, 3)
-                judgments_out[f"a{i + 1}{j + 1}"] = round(val, 3)
+                    # Use exact continuous priority ratio w_i / w_j so the pairwise matrix's
+                    # principal eigenvector reproduces the rubric weights (e.g. 4/3/3/2/3) exactly
+                    # without integer-snapping distortion (where 4/3 -> 1.0 would flatten C1..C5).
+                    val = float(np.clip(target_w[i] / max(1e-4, target_w[j]), 1.0 / 9.0, 9.0))
+                matrix[i, j] = round(val, 4)
+                matrix[j, i] = round(1.0 / val, 4)
+                judgments_out[f"a{i + 1}{j + 1}"] = round(val, 4)
 
         eigvals, eigvecs = np.linalg.eig(matrix)
         max_idx = int(np.argmax(np.real(eigvals)))
         lambda_max = float(np.real(eigvals[max_idx]))
 
-        if has_explicit:
-            principal_vec = np.abs(np.real(eigvecs[:, max_idx]))
-            vec_sum = float(np.sum(principal_vec))
-            w = principal_vec / vec_sum if vec_sum > 0 else target_w
-        else:
-            w = target_w
+        principal_vec = np.abs(np.real(eigvecs[:, max_idx]))
+        vec_sum = float(np.sum(principal_vec))
+        eigenvector_w = principal_vec / vec_sum if vec_sum > 0 else target_w
+        w = eigenvector_w if has_explicit else target_w
 
         ci = max(0.0, (lambda_max - n) / (n - 1))
         ri_5 = 1.12  # Saaty Random Index for n=5
@@ -563,6 +566,14 @@ class PScoreAndRecommendationEngine:
             },
             "pairwiseJudgments": judgments_out,
             "pairwiseMatrix": matrix.tolist(),
+            "matrixMode": "explicit_saaty_pairwise" if has_explicit else "exact_rubric_ratio",
+            "eigenvectorWeights": {
+                "drift": round(float(eigenvector_w[0]), 4),
+                "fanout": round(float(eigenvector_w[1]), 4),
+                "throughput": round(float(eigenvector_w[2]), 4),
+                "resource": round(float(eigenvector_w[3]), 4),
+                "anomaly": round(float(eigenvector_w[4]), 4),
+            },
             "lambdaMax": round(lambda_max, 4),
             "consistencyIndexCI": round(ci, 4),
             "consistencyIndex": round(ci, 4),
@@ -632,10 +643,14 @@ class PScoreAndRecommendationEngine:
         observed_rps: float,
         cpu_limit_millicores: float = 1000.0,
         memory_limit_mb: float = 512.0,
+        cpu_budget_per_rps: float = DEFAULT_CPU_BUDGET_MILLICORES_PER_RPS,
+        memory_budget_per_rps: float = DEFAULT_MEMORY_BUDGET_MB_PER_RPS,
     ) -> Dict[str, Any]:
         safe_cpu = max(0.0, float(cpu_millicores))
         safe_mem = max(0.0, float(memory_mb))
         safe_rps = max(0.0, float(observed_rps))
+        safe_cpu_budget = max(0.1, float(cpu_budget_per_rps))
+        safe_mem_budget = max(0.1, float(memory_budget_per_rps))
 
         cpu_util = min(1.0, safe_cpu / max(1.0, float(cpu_limit_millicores)))
         mem_util = min(1.0, safe_mem / max(1.0, float(memory_limit_mb)))
@@ -644,9 +659,9 @@ class PScoreAndRecommendationEngine:
         if safe_rps > 0.0:
             cpu_per_req = safe_cpu / safe_rps  # millicores per RPS
             mem_per_req = safe_mem / safe_rps  # MB per RPS
-            # Budget reference: 10.0m CPU/RPS and 5.0MB RAM/RPS represent saturated per-request cost
-            cpu_cost_norm = min(1.0, cpu_per_req / 10.0)
-            mem_cost_norm = min(1.0, mem_per_req / 5.0)
+            # Budget reference sourced from normalization_schema.json (defaults: 10.0m CPU/RPS, 5.0MB RAM/RPS)
+            cpu_cost_norm = min(1.0, cpu_per_req / safe_cpu_budget)
+            mem_cost_norm = min(1.0, mem_per_req / safe_mem_budget)
             cost_penalty = 0.5 * cpu_cost_norm + 0.5 * mem_cost_norm
             penalty = min(1.0, max(0.0, 0.5 * util_penalty + 0.5 * cost_penalty))
         else:
@@ -672,6 +687,8 @@ class PScoreAndRecommendationEngine:
             "memoryUtilizationPct": round(mem_util * 100.0, 1),
             "cpuPerRequestMillicores": round(cpu_per_req, 3),
             "memoryPerRequestMB": round(mem_per_req, 3),
+            "cpuBudgetPerRpsMillicores": round(safe_cpu_budget, 2),
+            "memoryBudgetPerRpsMB": round(safe_mem_budget, 2),
             "utilizationPenalty": round(util_penalty, 3),
             "perRequestCostPenalty": round(cost_penalty, 3),
         }
@@ -711,21 +728,21 @@ class PScoreAndRecommendationEngine:
                 if override_val is not None:
                     val = float(np.clip(override_val, 1.0 / 9.0, 9.0))
                 else:
-                    val = _snap_to_saaty_scale(target_w[i] / max(1e-4, target_w[j]))
-                matrix[i, j] = round(val, 3)
-                matrix[j, i] = round(1.0 / val, 3)
-                judgments_out[f"a{i + 1}{j + 1}"] = round(val, 3)
+                    # Preserve exact continuous priority ratio (e.g. 7/6 = 1.1667) so the 3x3
+                    # eigenvector matches [35%, 30%, 35%] instead of collapsing to all-1s [33.3%, 33.3%, 33.3%].
+                    val = float(np.clip(target_w[i] / max(1e-4, target_w[j]), 1.0 / 9.0, 9.0))
+                matrix[i, j] = round(val, 4)
+                matrix[j, i] = round(1.0 / val, 4)
+                judgments_out[f"a{i + 1}{j + 1}"] = round(val, 4)
 
         eigvals, eigvecs = np.linalg.eig(matrix)
         max_idx = int(np.argmax(np.real(eigvals)))
         lambda_max = float(np.real(eigvals[max_idx]))
 
-        if has_explicit:
-            principal_vec = np.abs(np.real(eigvecs[:, max_idx]))
-            vec_sum = float(np.sum(principal_vec))
-            w = principal_vec / vec_sum if vec_sum > 0 else target_w
-        else:
-            w = target_w
+        principal_vec = np.abs(np.real(eigvecs[:, max_idx]))
+        vec_sum = float(np.sum(principal_vec))
+        eigenvector_w = principal_vec / vec_sum if vec_sum > 0 else target_w
+        w = eigenvector_w if has_explicit else target_w
 
         ci = max(0.0, (lambda_max - n) / (n - 1))
         ri_3 = 0.58  # Saaty Random Index for n=3
@@ -757,6 +774,12 @@ class PScoreAndRecommendationEngine:
             },
             "pairwiseJudgments": judgments_out,
             "pairwiseMatrix": matrix.tolist(),
+            "matrixMode": "explicit_saaty_pairwise" if has_explicit else "exact_rubric_ratio",
+            "eigenvectorWeights": {
+                "scalingResponsiveness": round(float(eigenvector_w[0]), 4),
+                "resourceElasticity": round(float(eigenvector_w[1]), 4),
+                "scalingStability": round(float(eigenvector_w[2]), 4),
+            },
             "lambdaMax": round(lambda_max, 4),
             "consistencyIndexCI": round(ci, 4),
             "consistencyIndex": round(ci, 4),
@@ -2013,6 +2036,14 @@ class PScoreAndRecommendationEngine:
                         "opRubricRollup": empty_op,
                         "apdexAndTail": empty_apdex,
                         "scalability": empty_scalability,
+                        "mlInferenceStatus": "NO_DATA",
+                        "mlInferenceMode": "canonical_4d",
+                        "normalizedFeatures": {
+                            "cpuNorm": 0.0,
+                            "memoryNorm": 0.0,
+                            "latencyNorm": 0.0,
+                            "errorRate": 0.0,
+                        },
                         "signals": {
                             "driftScore": 0.0,
                             "driftLevel": drift_info.get("driftLevel", "NO_DATA"),
@@ -2068,6 +2099,10 @@ class PScoreAndRecommendationEngine:
                             "p95LatencyMs": 0.0,
                             "p99LatencyMs": 0.0,
                             "rps": 0.0,
+                            "httpErrorRate": 0.0,
+                            "failedRequests": 0.0,
+                            "totalRequests": 0.0,
+                            "errorCount": 0,
                             "uptimeSeconds": 0.0,
                             "podReplicaCount": 0,
                             "hpaTriggerEvents": 0,
@@ -2394,6 +2429,12 @@ class PScoreAndRecommendationEngine:
                     "mlInferenceMode": anom_res.get("inference_mode", "canonical_4d"),
                     "normalizationProfile": svc_profile.to_dict(),
                     "diagnostics": svc_diagnostics.to_dict(),
+                    "normalizedFeatures": {
+                        "cpuNorm": round(float(vec[0]), 4),
+                        "memoryNorm": round(float(vec[1]), 4),
+                        "latencyNorm": round(float(vec[2]), 4),
+                        "errorRate": round(float(vec[3]), 4),
+                    },
                     "signals": {
                         "driftScore": drift_score,
                         "driftLevel": drift_info.get("driftLevel", "NO_DRIFT"),
@@ -2430,6 +2471,8 @@ class PScoreAndRecommendationEngine:
                         "cpuPerRequestMillicores": resource_info["cpuPerRequestMillicores"],
                         "memoryPerRequestMB": resource_info["memoryPerRequestMB"],
                         "anomalyScore": anomaly_score,
+                        "decisionFunctionScore": round(float(anom_res.get("decision_function_score") or 0.0), 4),
+                        "anomalyReason": str(anom_res.get("reason") or ""),
                         "isAnomaly": bool(anom_res.get("is_anomaly")),
                         "prefiltered": bool(anom_res.get("prefiltered")),
                         "featureAttributions": anom_res.get("feature_attributions"),
@@ -2459,6 +2502,10 @@ class PScoreAndRecommendationEngine:
                         "p95LatencyMs": p95_lat,
                         "p99LatencyMs": p99_lat,
                         "rps": obs_rps,
+                        "httpErrorRate": round(float(live_err_rate), 4),
+                        "failedRequests": round(float(norm_res.failed_requests), 2),
+                        "totalRequests": round(float(norm_res.total_requests), 2),
+                        "errorCount": int(round(float(norm_res.failed_requests))),
                         "uptimeSeconds": round(uptime_sec, 1),
                         "podReplicaCount": effective_replicas,
                         "hpaTriggerEvents": scalability_info["signals"]["hpaTriggerEvents"],

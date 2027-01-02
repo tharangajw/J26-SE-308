@@ -92,7 +92,7 @@ const SCALE_LEAVES: TreeLeaf[] = [
     weight: '7%',
     localWeight: '35.0% of S',
     accentText: 'text-sky-400',
-    formula: 'P_resp = max(LagPenalty(15s→90s), ReactionStallPenalty)',
+    formula: 'P_resp = max(LagPenalty(15s→90s), ReactionStall, NoHpaPenalty)',
     sectionAnchor: 'phase-scalability',
     icon: <Zap className="h-3.5 w-3.5" />
   },
@@ -103,7 +103,7 @@ const SCALE_LEAVES: TreeLeaf[] = [
     weight: '6%',
     localWeight: '30.0% of S',
     accentText: 'text-cyan-400',
-    formula: 'P_elast = 0.65·ProportionalityGap + 0.35·HeadroomPenalty',
+    formula: 'P_elast = max(0.65·PropGap + 0.35·Headroom, StaticPenalty)',
     sectionAnchor: 'phase-scalability',
     icon: <Maximize2 className="h-3.5 w-3.5" />
   },
@@ -114,7 +114,7 @@ const SCALE_LEAVES: TreeLeaf[] = [
     weight: '7%',
     localWeight: '35.0% of S',
     accentText: 'text-indigo-400',
-    formula: 'P_stab = max(FlappingPenalty, 0.65·Flapping + 0.35·Churn)',
+    formula: 'P_stab = max(Flapping, 0.65·Flap + 0.35·Churn, UnverifiedStatic)',
     sectionAnchor: 'phase-scalability',
     icon: <ShieldCheck className="h-3.5 w-3.5" />
   }

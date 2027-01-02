@@ -22,13 +22,14 @@ from feature_normalizer import (
     normalize_memory,
 )
 
+DATA_DIR = os.path.join(SCRIPT_DIR, "data")
 RAW_DATASET_DIR = os.environ.get(
     "RAW_DATASET_DIR",
-    r"D:\Programming\Data Set\archive\raw_dataset",
+    os.path.join(DATA_DIR, "raw_dataset"),
 )
 OUTPUT_CSV = os.environ.get(
     "PSCORE_DATASET_CSV",
-    r"D:\Programming\Data Set\archive\all_experiments_p_score_dataset.csv",
+    os.path.join(DATA_DIR, "all_experiments_p_score_dataset.csv"),
 )
 GRID_SEC = 5.0
 LATENCY_SLO_MS = float(os.environ.get("LATENCY_SLO_MS", str(DEFAULT_LATENCY_SLO_MS)))

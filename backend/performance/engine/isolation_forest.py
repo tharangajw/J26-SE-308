@@ -675,10 +675,15 @@ class AnomalyDetectionService:
         ground_truth_dataset: pd.DataFrame,
         progress_callback=None,
         batch_size: int = 5000,
+        feature_cols: Optional[Sequence[str]] = None,
+        canonical_guard_cols: Optional[Sequence[str]] = None,
     ) -> Dict[str, float]:
         """
         Evaluates Precision, Recall, and False-Positive Reduction against ground truth annotations.
         Uses vectorized batch inference for mathematically identical results at ~1000x speed.
+        When evaluating non-canonical feature sets (e.g., causal relative features where index 3 is
+        tail_amp_norm rather than error_rate), pass canonical_guard_cols explicitly so the one-sided
+        nominal_healthy_bounds ([0.35, 0.35, 0.35, 0.02]) are ONLY ever applied to canonical 4D features.
         """
         total_rows = len(ground_truth_dataset)
         if total_rows == 0:
@@ -688,8 +693,22 @@ class AnomalyDetectionService:
                 "false_positive_reduction_percent": 0.0,
             }
 
-        feature_cols = ["cpu_norm", "memory_norm", "latency_norm", "error_rate"]
-        X_all = ground_truth_dataset[feature_cols].to_numpy(dtype=float)
+        model_cols = list(feature_cols) if feature_cols is not None else [
+            "cpu_norm",
+            "memory_norm",
+            "latency_norm",
+            "error_rate",
+        ]
+        X_all = ground_truth_dataset[model_cols].to_numpy(dtype=float)
+
+        # Apply canonical nominal_healthy_bounds ONLY to canonical 4D features, never to causal tail_amp_norm
+        if canonical_guard_cols is not None and set(canonical_guard_cols).issubset(ground_truth_dataset.columns):
+            X_guard_all: Optional[np.ndarray] = ground_truth_dataset[list(canonical_guard_cols)].to_numpy(dtype=float)
+        elif feature_cols is None:
+            X_guard_all = X_all
+        else:
+            X_guard_all = None
+
         if "pod_uptime_sec" in ground_truth_dataset.columns:
             uptimes_all = (
                 ground_truth_dataset["pod_uptime_sec"]
@@ -711,7 +730,12 @@ class AnomalyDetectionService:
 
             raw_pred = self.model.predict(X_batch) == -1
             in_startup = uptimes_batch < self.prefilter.startup_window_sec
-            healthy_nominal = np.all(X_batch <= self.nominal_healthy_bounds, axis=1)
+            if X_guard_all is not None:
+                healthy_nominal = np.all(
+                    X_guard_all[start:end] <= self.nominal_healthy_bounds, axis=1
+                )
+            else:
+                healthy_nominal = np.zeros(len(X_batch), dtype=bool)
             pred = raw_pred & (~in_startup) & (~healthy_nominal)
 
             self.raw_outlier_count += int(np.sum(raw_pred))

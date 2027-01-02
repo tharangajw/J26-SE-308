@@ -95,103 +95,6 @@ interface TelemetryPhase3Response {
 
 const FANOUT_CACHE_KEY = 'pscore_fanout_cached_data';
 
-const DEFAULT_FANOUT_PRESET: FanOutAnalysisResult[] = [
-  {
-    serviceId: 'user-service-1',
-    hasTelemetry: true,
-    telemetrySource: 'DOCKER_LIVE_TOPOLOGY',
-    isApiGateway: false,
-    directFanOutCount: 1,
-    maxDependencyDepth: 2,
-    executionPattern: 'SINGLE',
-    sequentialRatio: 0,
-    attenuationFactor: 1.0,
-    rawFanOutPenalty: 0.25,
-    attenuatedFanOutScore: 0.25,
-    fanOutLevel: 'MODERATE',
-    downstreamServices: ['users-mongo-1'],
-    callTreeTopology: [
-      { id: 'docker-usr', serviceId: 'user-service-1', role: 'Orchestrator Microservice', parentServiceId: 'gateway-1', childrenServiceIds: ['users-mongo-1'], depth: 1, spanDurationMs: 14.5, isApiGateway: false },
-      { id: 'docker-usr-mongo', serviceId: 'users-mongo-1', role: 'Database / Persistence Layer', parentServiceId: 'user-service-1', childrenServiceIds: [], depth: 2, spanDurationMs: 5.6, isApiGateway: false }
-    ],
-    rootSpanLatencyMs: 14.5,
-    criticalPathLatencyMs: 20.1,
-    amplificationMultiplier: 1.38,
-    summary: '[Docker Engine live topology] Direct downstream calls: 1 (users-mongo-1), depth: 2.',
-  },
-  {
-    serviceId: 'order-service-1',
-    hasTelemetry: true,
-    telemetrySource: 'DOCKER_LIVE_TOPOLOGY',
-    isApiGateway: false,
-    directFanOutCount: 1,
-    maxDependencyDepth: 2,
-    executionPattern: 'SINGLE',
-    sequentialRatio: 0,
-    attenuationFactor: 1.0,
-    rawFanOutPenalty: 0.25,
-    attenuatedFanOutScore: 0.25,
-    fanOutLevel: 'MODERATE',
-    downstreamServices: ['orders-mongo-1'],
-    callTreeTopology: [
-      { id: 'docker-ord', serviceId: 'order-service-1', role: 'Orchestrator Microservice', parentServiceId: 'gateway-1', childrenServiceIds: ['orders-mongo-1'], depth: 1, spanDurationMs: 18.2, isApiGateway: false },
-      { id: 'docker-ord-mongo', serviceId: 'orders-mongo-1', role: 'Database / Persistence Layer', parentServiceId: 'order-service-1', childrenServiceIds: [], depth: 2, spanDurationMs: 6.8, isApiGateway: false }
-    ],
-    rootSpanLatencyMs: 18.2,
-    criticalPathLatencyMs: 25.0,
-    amplificationMultiplier: 1.37,
-    summary: '[Docker Engine live topology] Direct downstream calls: 1 (orders-mongo-1), depth: 2.',
-  },
-  {
-    serviceId: 'book-service-1',
-    hasTelemetry: true,
-    telemetrySource: 'DOCKER_LIVE_TOPOLOGY',
-    isApiGateway: false,
-    directFanOutCount: 1,
-    maxDependencyDepth: 2,
-    executionPattern: 'SINGLE',
-    sequentialRatio: 0,
-    attenuationFactor: 1.0,
-    rawFanOutPenalty: 0.25,
-    attenuatedFanOutScore: 0.25,
-    fanOutLevel: 'MODERATE',
-    downstreamServices: ['books-mongo-1'],
-    callTreeTopology: [
-      { id: 'docker-bk', serviceId: 'book-service-1', role: 'Orchestrator Microservice', parentServiceId: 'gateway-1', childrenServiceIds: ['books-mongo-1'], depth: 1, spanDurationMs: 12.0, isApiGateway: false },
-      { id: 'docker-bk-mongo', serviceId: 'books-mongo-1', role: 'Database / Persistence Layer', parentServiceId: 'book-service-1', childrenServiceIds: [], depth: 2, spanDurationMs: 4.5, isApiGateway: false }
-    ],
-    rootSpanLatencyMs: 12.0,
-    criticalPathLatencyMs: 16.5,
-    amplificationMultiplier: 1.37,
-    summary: '[Docker Engine live topology] Direct downstream calls: 1 (books-mongo-1), depth: 2.',
-  },
-  {
-    serviceId: 'gateway-1',
-    hasTelemetry: true,
-    telemetrySource: 'DOCKER_LIVE_TOPOLOGY',
-    isApiGateway: true,
-    directFanOutCount: 3,
-    maxDependencyDepth: 2,
-    executionPattern: 'PARALLEL_CONCURRENT',
-    sequentialRatio: 0.1,
-    attenuationFactor: 0.3,
-    rawFanOutPenalty: 0.40,
-    attenuatedFanOutScore: 0.12,
-    fanOutLevel: 'LOW',
-    downstreamServices: ['user-service-1', 'order-service-1', 'book-service-1'],
-    callTreeTopology: [
-      { id: 'docker-gw', serviceId: 'gateway-1', role: 'API Gateway / Edge Router', parentServiceId: null, childrenServiceIds: ['user-service-1', 'order-service-1', 'book-service-1'], depth: 1, spanDurationMs: 8.5, isApiGateway: true },
-      { id: 'docker-usr', serviceId: 'user-service-1', role: 'Downstream Microservice', parentServiceId: 'gateway-1', childrenServiceIds: [], depth: 2, spanDurationMs: 14.5, isApiGateway: false },
-      { id: 'docker-ord', serviceId: 'order-service-1', role: 'Downstream Microservice', parentServiceId: 'gateway-1', childrenServiceIds: [], depth: 2, spanDurationMs: 18.2, isApiGateway: false },
-      { id: 'docker-bk', serviceId: 'book-service-1', role: 'Downstream Microservice', parentServiceId: 'gateway-1', childrenServiceIds: [], depth: 2, spanDurationMs: 12.0, isApiGateway: false }
-    ],
-    rootSpanLatencyMs: 8.5,
-    criticalPathLatencyMs: 26.7,
-    amplificationMultiplier: 3.14,
-    summary: '[Docker Engine live topology] API Gateway 0.3x attenuation applied.',
-  }
-];
-
 function getInitialFanOutData(): FanOutAnalysisResult[] {
   try {
     const raw = sessionStorage.getItem(FANOUT_CACHE_KEY) || localStorage.getItem(FANOUT_CACHE_KEY);
@@ -200,20 +103,18 @@ function getInitialFanOutData(): FanOutAnalysisResult[] {
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     }
   } catch {}
-  return DEFAULT_FANOUT_PRESET;
+  return [];
 }
 
 export const FanOutAnalysisPage: React.FC = () => {
   const [discovered, setDiscovered] = useState<DiscoveredServicesState | null>(null);
   const [phase3Data, setPhase3Data] = useState<FanOutAnalysisResult[]>(getInitialFanOutData);
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(() =>
-    TelemetryService.getActiveService() || 'user-service-1'
+    TelemetryService.getActiveService()
   );
-  const [customServices, setCustomServices] = useState<string[]>(() => {
-    const stored = TelemetryService.getCollectedServices();
-    if (stored.length > 0) return stored;
-    return ['user-service-1', 'order-service-1', 'book-service-1', 'gateway-1'];
-  });
+  const [customServices, setCustomServices] = useState<string[]>(() =>
+    TelemetryService.getCollectedServices()
+  );
 
   const [simOverride, setSimOverride] = useState<{
     fanOutCount: number;
@@ -224,10 +125,10 @@ export const FanOutAnalysisPage: React.FC = () => {
   const [rippleTargetNode, setRippleTargetNode] = useState<string | null>(null);
   const [rippleScenario, setRippleScenario] = useState<RippleScenario>('slow_100');
 
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(phase3Data.length === 0);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(new Date());
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
 
   const fetchLiveTopology = useCallback(
     async (serviceToSelect?: string) => {
@@ -246,13 +147,16 @@ export const FanOutAnalysisPage: React.FC = () => {
           ...(discovered?.applicationServices || []),
         ])).filter(Boolean);
 
-        const queryParam = encodeURIComponent(candidateServices.join(','));
+        const querySuffix =
+          candidateServices.length > 0
+            ? `?services=${encodeURIComponent(candidateServices.join(','))}`
+            : '';
         let response: Response;
         try {
-          response = await fetch(`/api/telemetry/phase3?services=${queryParam}`);
+          response = await fetch(`/api/telemetry/phase3${querySuffix}`);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
         } catch {
-          response = await fetch(`http://localhost:8787/api/telemetry/phase3?services=${queryParam}`);
+          response = await fetch(`http://localhost:8787/api/telemetry/phase3${querySuffix}`);
         }
 
         if (!response.ok) {
@@ -280,12 +184,16 @@ export const FanOutAnalysisPage: React.FC = () => {
               );
               if (anomRes.ok) {
                 const latest = await anomRes.json();
-                if (
+                const rawP95 = Number(latest?.prediction?.raw_metrics?.p95LatencyMs || 0);
+                if (rawP95 > 0) {
+                  rootLatency = parseFloat(rawP95.toFixed(2));
+                } else if (
                   Array.isArray(latest?.feature_vector) &&
                   latest.feature_vector.length === 4 &&
                   latest.feature_vector[2] > 0
                 ) {
-                  rootLatency = parseFloat((latest.feature_vector[2] * 200).toFixed(2));
+                  const sloMs = Number(latest?.prediction?.normalizationProfile?.latencySloMs || 200);
+                  rootLatency = parseFloat((latest.feature_vector[2] * sloMs).toFixed(2));
                 }
               }
             } catch {
@@ -621,7 +529,7 @@ export const FanOutAnalysisPage: React.FC = () => {
 
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <span className="perf-eyebrow">Service Dependencies &amp; Bottlenecks · 40% Weight</span>
+            <span className="perf-eyebrow">Service Dependencies &amp; Fan-Out · 3% OP (20% of P-Score)</span>
             <EditorialNodesDoodle />
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />

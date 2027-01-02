@@ -839,16 +839,23 @@ def health_check():
     summary = None
     if bench:
         primary = bench.get("deployedModelEvaluation") or bench.get("causalRollingEvaluation") or {}
+        canonical_eval = bench.get("canonicalRollingEvaluation") or {}
+        causal_eval = bench.get("causalRollingEvaluation") or {}
         summary = {
             "dataset": bench.get("dataset"),
+            "promotedModel": bench.get("promotedModel"),
             "trainExperiments": bench.get("trainExperiments"),
             "testExperiments": bench.get("testExperiments"),
             "precision": primary.get("precision"),
             "recall": primary.get("recall"),
             "f1Score": primary.get("f1Score"),
             "rocAuc": primary.get("rocAuc"),
+            "falsePositiveReductionPercent": primary.get("falsePositiveReductionPercent"),
+            "causalFalsePositiveReductionPercent": causal_eval.get("falsePositiveReductionPercent"),
+            "canonicalFalsePositiveReductionPercent": canonical_eval.get("falsePositiveReductionPercent"),
             "coldStartFilterAccuracyPercent": primary.get("coldStartFilterAccuracyPercent"),
-            "causalRollingF1": (bench.get("causalRollingEvaluation") or {}).get("f1Score"),
+            "causalRollingF1": causal_eval.get("f1Score"),
+            "canonicalRollingF1": canonical_eval.get("f1Score"),
         }
     return {
         "status": "ONLINE",
@@ -963,6 +970,90 @@ def handle_jmeter_service_traffic(
     service_id = resolve_service_id(resource)
     forward_path = f"/api/v1/{resource}/{item_id}" if item_id else f"/api/v1/{resource}"
     return record_live_traffic(service_id, uptime, forward_path=forward_path)
+
+
+@app.get("/anomaly/evaluate/{service_id}")
+def evaluate_service_anomaly(
+    service_id: str,
+    pod_uptime_sec: Optional[float] = Query(
+        None, description="Optional uptime override (seconds) to preview 90s cold-start pre-filter without mutating state"
+    ),
+):
+    """
+    Single-Source-of-Truth anomaly evaluation for a microservice using the exact same
+    FeatureNormalizer (per-service limits/SLO + HTTP request error rate, Loki logs separated)
+    and Isolation Forest pipeline as /pscore/evaluate, without mutating latest_telemetry.
+    """
+    cluster_eval = pscore_engine.evaluate_cluster_pscore([service_id], latest_telemetry)
+    svc_evals = cluster_eval.get("serviceEvaluations") or []
+    svc_eval = next((e for e in svc_evals if e.get("serviceId") == service_id), svc_evals[0] if svc_evals else {})
+
+    raw = svc_eval.get("rawMetrics") or {}
+    sigs = svc_eval.get("signals") or {}
+    norm_feats = svc_eval.get("normalizedFeatures") or {}
+    profile = svc_eval.get("normalizationProfile") or normalizer.resolve_profile(service_id).to_dict()
+    diagnostics = svc_eval.get("diagnostics") or {}
+
+    vec = [
+        float(norm_feats.get("cpuNorm", 0.0)),
+        float(norm_feats.get("memoryNorm", 0.0)),
+        float(norm_feats.get("latencyNorm", 0.0)),
+        float(norm_feats.get("errorRate", 0.0)),
+    ]
+    effective_uptime = float(pod_uptime_sec) if pod_uptime_sec is not None else float(raw.get("uptimeSeconds") or 0.0)
+
+    if pod_uptime_sec is not None:
+        pred = detector.predict(
+            vec,
+            effective_uptime,
+            record_for_training=False,
+            feature_names=normalizer.feature_order,
+            schema_version=normalizer.schema_version,
+        )
+        pred["service_id"] = service_id
+    else:
+        pred = {
+            "service_id": service_id,
+            "is_anomaly": bool(sigs.get("isAnomaly")),
+            "anomaly_score": float(sigs.get("anomalyScore") or 0.0),
+            "decision_function_score": float(sigs.get("decisionFunctionScore") or 0.0),
+            "prefiltered": bool(sigs.get("prefiltered")),
+            "reason": str(sigs.get("anomalyReason") or (
+                "Startup noise suppressed by 90s Cao & Long pre-filter"
+                if sigs.get("prefiltered")
+                else "Anomaly detected by Isolation Forest"
+                if sigs.get("isAnomaly")
+                else "Within normal operational bounds"
+            )),
+            "status": svc_eval.get("mlInferenceStatus", "NORMAL"),
+            "inference_mode": svc_eval.get("mlInferenceMode", "canonical_4d"),
+            "feature_attributions": sigs.get("featureAttributions"),
+        }
+
+    return {
+        "serviceId": service_id,
+        "hasTelemetry": bool(svc_eval.get("hasTelemetry")),
+        "schemaVersion": normalizer.schema_version,
+        "prediction": pred,
+        "rawMetrics": {
+            "cpuMillicores": round(float(raw.get("cpuUsageMillicores") or 0.0), 2),
+            "memoryMB": round(float(raw.get("memoryUsageMB") or 0.0), 2),
+            "p95LatencyMs": round(float(raw.get("p95LatencyMs") or 0.0), 2),
+            "errorCount": int(round(float(raw.get("failedRequests") or raw.get("errorCount") or 0))),
+            "totalRequests": int(round(float(raw.get("totalRequests") or 0))),
+            "httpErrorRate": round(float(raw.get("httpErrorRate") or vec[3]), 4),
+            "lokiErrorLogs": int(diagnostics.get("lokiErrorLogs") or 0),
+            "uptimeSeconds": round(effective_uptime, 1),
+        },
+        "normalizedFeatures": {
+            "cpuNorm": round(vec[0], 4),
+            "memoryNorm": round(vec[1], 4),
+            "latencyNorm": round(vec[2], 4),
+            "errorRate": round(vec[3], 4),
+        },
+        "normalizationProfile": profile,
+        "diagnostics": diagnostics,
+    }
 
 
 # Returns the most recent cached telemetry features and inference results for a given service.
@@ -1577,28 +1668,32 @@ def export_research_benchmarks(
     )
     eval_result = pscore_engine.evaluate_cluster_pscore(req_list, latest_telemetry)
 
-    # Prefer persisted real DeathStarBench leak-free benchmark metrics when available
+    # Prefer persisted real DeathStarBench leak-free benchmark metrics when available;
+    # NEVER fabricate hardcoded or synthetic 3-row fallback precision/recall/FPR numbers.
     saved_report = detector.load_benchmark_report()
     if saved_report and isinstance(saved_report.get("deployedModelEvaluation"), dict):
         dep = saved_report["deployedModelEvaluation"]
         bench_metrics = {
-            "precision": dep.get("precision", 0.0),
-            "recall": dep.get("recall", 0.0),
-            "f1_score": dep.get("f1Score", 0.0),
-            "roc_auc": dep.get("rocAuc", 0.0),
-            "pr_auc": dep.get("prAuc", 0.0),
-            "false_positive_reduction_percent": dep.get("falsePositiveReductionPercent", 0.0),
-            "cold_start_filter_accuracy_percent": dep.get("coldStartFilterAccuracyPercent", 100.0),
+            "precision": dep.get("precision"),
+            "recall": dep.get("recall"),
+            "f1_score": dep.get("f1Score"),
+            "roc_auc": dep.get("rocAuc"),
+            "pr_auc": dep.get("prAuc"),
+            "false_positive_reduction_percent": dep.get("falsePositiveReductionPercent"),
+            "cold_start_filter_accuracy_percent": dep.get("coldStartFilterAccuracyPercent"),
             "source": saved_report.get("dataset", "DeathStarBench"),
         }
     else:
-        eval_samples = [
-            {"cpu_norm": 0.2, "memory_norm": 0.3, "latency_norm": 0.1, "error_rate": 0.0, "pod_uptime_sec": 300.0, "is_anomaly": False},
-            {"cpu_norm": 0.95, "memory_norm": 0.90, "latency_norm": 0.85, "error_rate": 0.15, "pod_uptime_sec": 300.0, "is_anomaly": True},
-            {"cpu_norm": 0.92, "memory_norm": 0.85, "latency_norm": 0.55, "error_rate": 0.0, "pod_uptime_sec": 40.0, "is_anomaly": False},
-        ]
-        import pandas as pd
-        bench_metrics = detector.benchmark_performance(pd.DataFrame(eval_samples))
+        bench_metrics = {
+            "precision": None,
+            "recall": None,
+            "f1_score": None,
+            "roc_auc": None,
+            "pr_auc": None,
+            "false_positive_reduction_percent": None,
+            "cold_start_filter_accuracy_percent": None,
+            "source": "unavailable (run train_and_evaluate.py)",
+        }
 
     if format.lower() == "csv":
         output = io.StringIO()
@@ -1687,9 +1782,9 @@ def export_research_benchmarks(
                 apdex.get("apdexScore", 1.0),
                 cr,
                 is_consistent,
-                bench_metrics.get("precision", 0.92),
-                bench_metrics.get("recall", 0.88),
-                bench_metrics.get("false_positive_reduction_percent", 68.4),
+                bench_metrics.get("precision") if bench_metrics.get("precision") is not None else "",
+                bench_metrics.get("recall") if bench_metrics.get("recall") is not None else "",
+                bench_metrics.get("false_positive_reduction_percent") if bench_metrics.get("false_positive_reduction_percent") is not None else "",
             ])
 
         csv_content = output.getvalue()
@@ -1707,13 +1802,14 @@ def export_research_benchmarks(
         "modelEvaluation": {
             "modelAlgorithm": "Isolation Forest (Unsupervised) + Cao & Long 90s Startup Filter",
             "modelSource": detector.model_source,
-            "precision": bench_metrics.get("precision", 0.0),
-            "recall": bench_metrics.get("recall", 0.0),
+            "precision": bench_metrics.get("precision"),
+            "recall": bench_metrics.get("recall"),
             "f1Score": bench_metrics.get("f1_score"),
             "rocAuc": bench_metrics.get("roc_auc"),
             "prAuc": bench_metrics.get("pr_auc"),
-            "falsePositiveReductionPercent": bench_metrics.get("false_positive_reduction_percent", 0.0),
+            "falsePositiveReductionPercent": bench_metrics.get("false_positive_reduction_percent"),
             "coldStartFilterAccuracyPercent": bench_metrics.get("cold_start_filter_accuracy_percent"),
+            "benchmarkSource": bench_metrics.get("source"),
             "startupExclusionWindowSec": 90.0,
             "trainedSamplesCount": max(detector.trained_samples_count, len(detector.real_training_samples)),
             "empiricalBenchmarkReport": saved_report,

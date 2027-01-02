@@ -19,23 +19,32 @@ interface ErrorBudgetBurnWidgetProps {
   avgLatencyMs?: number;
   latencyThresholdMs?: number;
   driftPenalty?: number;
+  httpErrorRatePct?: number;
   activeServicesCount?: number;
 }
 
 export const ErrorBudgetBurnWidget: React.FC<ErrorBudgetBurnWidgetProps> = ({
   sloTargetPct = 99.9,
-  avgLatencyMs = 33.2,
-  latencyThresholdMs = 150.0,
-  driftPenalty = 0.05,
+  avgLatencyMs = 0,
+  latencyThresholdMs = 200.0,
+  driftPenalty = 0,
+  httpErrorRatePct = 0,
 }) => {
   const [showExplain, setShowExplain] = useState(false);
   const [analogyTab, setAnalogyTab] = useState<'real_life' | 'sre_engineering'>('real_life');
 
-  // Combine latency SLO pressure (20%) and historical drift penalty (80%) to estimate
-  // remaining monthly error budget and projected days until exhaustion (30-day = 43,200 min).
-  const latencyConsumptionRatio = Math.min(1.0, avgLatencyMs / latencyThresholdMs);
-  const remainingBudgetPct = Math.max(0, Math.min(100, (1.0 - (latencyConsumptionRatio * 0.2 + driftPenalty * 0.8)) * 100));
-  const burnRate = Number(Math.max(0.6, 1.0 + (driftPenalty * 6.0) + (latencyConsumptionRatio > 0.6 ? 2.5 : 0)).toFixed(2));
+  // Estimated SRE Error Budget Proxy: combines live HTTP error-rate budget consumption
+  // (against 100 - sloTargetPct, e.g. 0.1% for 99.9% SLO) with P95 latency SLO & drift burn pressure.
+  const allowedErrorPct = Math.max(0.01, 100 - sloTargetPct);
+  const httpConsumptionRatio = Math.min(1.0, Math.max(0, httpErrorRatePct) / allowedErrorPct);
+  const latencyConsumptionRatio = Math.min(1.0, Math.max(0, avgLatencyMs) / Math.max(1, latencyThresholdMs));
+  const driftLatencyProxyRatio = Math.min(1.0, latencyConsumptionRatio * 0.2 + Math.max(0, driftPenalty) * 0.8);
+  const effectiveConsumptionRatio = Math.max(httpConsumptionRatio, driftLatencyProxyRatio);
+
+  const remainingBudgetPct = Math.max(0, Math.min(100, (1.0 - effectiveConsumptionRatio) * 100));
+  const httpBurnRate = httpErrorRatePct > 0 ? httpErrorRatePct / (allowedErrorPct * 0.25) : 0;
+  const proxyBurnRate = 1.0 + Math.max(0, driftPenalty) * 6.0 + (latencyConsumptionRatio > 0.6 ? 2.5 : 0);
+  const burnRate = Number(Math.max(0.6, httpBurnRate, proxyBurnRate).toFixed(2));
   const estimatedDaysRemaining = burnRate > 0 ? Math.max(1, Math.round(30.0 / burnRate)) : 30;
 
   const isSevereBurn = burnRate >= 4.0 || remainingBudgetPct < 40;
@@ -76,8 +85,8 @@ export const ErrorBudgetBurnWidget: React.FC<ErrorBudgetBurnWidgetProps> = ({
       {/* Top Header Row */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1.5">
-          <div className="flex items-center gap-2">
-            <span className="perf-eyebrow">SRE Governance</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="perf-eyebrow">SRE Governance · Estimated Proxy</span>
             <EditorialSparkle className="h-3.5 w-3.5" />
           </div>
           <h3 className="text-xl font-medium tracking-tight text-zinc-100 flex items-center gap-2.5">
@@ -87,6 +96,9 @@ export const ErrorBudgetBurnWidget: React.FC<ErrorBudgetBurnWidgetProps> = ({
               <span className="font-serif-editorial font-semibold text-emerald-400">Burn Rate</span> Forecaster
             </span>
           </h3>
+          <p className="text-xs text-zinc-400">
+            Estimated budget proxy derived from live HTTP error rate ({httpErrorRatePct.toFixed(2)}%), P95 latency vs. {Math.round(latencyThresholdMs)}ms SLO, and historical drift pressure.
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -275,6 +287,10 @@ export const ErrorBudgetBurnWidget: React.FC<ErrorBudgetBurnWidgetProps> = ({
                     <Zap className="h-3.5 w-3.5 text-[#F5C451]" /> Quantitative Breakdown (99.9% SLO)
                   </div>
                   <div className="space-y-2 font-mono text-xs text-zinc-400">
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span>Estimation Model</span>
+                      <strong className="text-sky-300">HTTP SLI + Latency/Drift Proxy</strong>
+                    </div>
                     <div className="flex justify-between border-b border-white/[0.06] pb-2">
                       <span>Month Window</span>
                       <strong className="text-zinc-100">43,200 Mins</strong>

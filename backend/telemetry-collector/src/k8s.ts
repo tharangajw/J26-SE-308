@@ -125,9 +125,61 @@ export class K8sCollector {
     return { configured: false };
   }
 
+  private async fetchDeploymentRestartCount(
+    namespace: string,
+    serviceId: string,
+    matchLabels?: Record<string, string>
+  ): Promise<number> {
+    const headers = this.getAuthHeaders();
+    const selectorPairs =
+      matchLabels && typeof matchLabels === 'object'
+        ? Object.entries(matchLabels)
+            .filter(([k, v]) => Boolean(k) && typeof v === 'string' && v.length > 0)
+            .map(([k, v]) => `${k}=${v}`)
+        : [];
+    const selectorQuery =
+      selectorPairs.length > 0
+        ? `?labelSelector=${encodeURIComponent(selectorPairs.join(','))}`
+        : '';
+    const podsUrl = `${this.endpoint}/api/v1/namespaces/${namespace}/pods${selectorQuery}`;
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 500);
+      const res = await fetch(podsUrl, { signal: controller.signal, headers });
+      clearTimeout(timeoutId);
+      if (!res.ok) return 0;
+
+      const body: any = await res.json();
+      const items: any[] = Array.isArray(body?.items) ? body.items : [];
+      const svcLower = serviceId.toLowerCase();
+      let totalRestarts = 0;
+      for (const pod of items) {
+        if (selectorPairs.length === 0) {
+          const podName = String(pod?.metadata?.name ?? '').toLowerCase();
+          if (podName !== svcLower && !podName.startsWith(`${svcLower}-`)) {
+            continue;
+          }
+        }
+        const statuses: any[] = [
+          ...(Array.isArray(pod?.status?.containerStatuses) ? pod.status.containerStatuses : []),
+          ...(Array.isArray(pod?.status?.initContainerStatuses) ? pod.status.initContainerStatuses : []),
+        ];
+        for (const st of statuses) {
+          const rc = Number(st?.restartCount ?? 0);
+          if (Number.isFinite(rc) && rc > 0) {
+            totalRestarts += rc;
+          }
+        }
+      }
+      return totalRestarts;
+    } catch {
+      return 0;
+    }
+  }
+
   /**
    * Queries real Kubernetes API for deployment replica status, HPA configuration/events, pod uptime,
-   * and per-service container resource limits (CPU millicores & Memory MB).
+   * actual pod restart counts, and per-service container resource limits (CPU millicores & Memory MB).
    * If Kubernetes API is unreachable, falls back to live Docker Engine container inspection.
    */
   public async fetchClusterState(serviceId: string): Promise<K8sClusterState> {
@@ -142,7 +194,10 @@ export class K8sCollector {
 
       if (response.ok) {
         const data = await response.json();
-        const hpaInfo = await this.fetchDeploymentHpaStatus(namespace, serviceId);
+        const [hpaInfo, restartCount] = await Promise.all([
+          this.fetchDeploymentHpaStatus(namespace, serviceId),
+          this.fetchDeploymentRestartCount(namespace, serviceId, data.spec?.selector?.matchLabels),
+        ]);
         const replicas = Number(
           hpaInfo.desiredReplicas !== undefined ? hpaInfo.desiredReplicas : (data.status?.replicas ?? 1)
         );
@@ -211,7 +266,7 @@ export class K8sCollector {
         return {
           podReplicaCount: readyReplicas > 0 ? readyReplicas : replicas,
           hpaTriggerEvents: hpaInfo.configured ? hpaTriggerEvents : 0,
-          restartCount: 0,
+          restartCount,
           orchestrator: 'kubernetes',
           hpaConfigured: hpaInfo.configured,
           ...(hpaInfo.minReplicas !== undefined ? { hpaMinReplicas: hpaInfo.minReplicas } : {}),

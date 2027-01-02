@@ -5,24 +5,35 @@ import {
   ArrowLeft,
   FileText,
   CheckCircle2,
-  Zap,
+  Maximize2,
   Activity,
   Database,
   GitBranch,
   ShieldCheck,
   Server,
-  Code2
+  AlertTriangle
 } from 'lucide-react';
 import { ReportService } from '../services/reportService';
-import type { PScoreExecutiveReport } from '../services/reportService';
+import type { PScoreExecutiveReport, MetricThreshold } from '../services/reportService';
 
 /**
  * Standalone printable Engineering Technical Report (/reports/technical)
- * detailing SLI/SLO/SLA compliance, RED metrics, DORA delivery metrics, and fan-out tracing.
+ * detailing 5-Component P-Score (15%), 3-Component S-Score (20%), SLI/SLO/SLA compliance,
+ * Apdex v1.1, Scalability telemetry, and live recommendations.
  */
+function complianceBadge(status: MetricThreshold['status']) {
+  if (status === 'COMPLIANT') {
+    return { cls: 'bg-emerald-100 text-emerald-800', label: 'COMPLIANT' };
+  }
+  if (status === 'AT_RISK') {
+    return { cls: 'bg-amber-100 text-amber-800', label: 'AT RISK' };
+  }
+  return { cls: 'bg-rose-100 text-rose-800', label: 'BREACHED' };
+}
+
 export const PScoreTechnicalReportPage: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const serviceId = searchParams.get('service') || 'order-service-1';
+  const serviceId = searchParams.get('service') || '';
   const autoPrint = searchParams.get('autoPrint') === 'true';
 
   const [report, setReport] = useState<PScoreExecutiveReport | null>(null);
@@ -34,15 +45,18 @@ export const PScoreTechnicalReportPage: React.FC = () => {
       setLoading(true);
       try {
         let evalData: any = null;
+        const qs = serviceId ? `?services=${encodeURIComponent(serviceId)}` : '';
         try {
-          const res = await fetch(`/api/anomaly/pscore/evaluate?services=${encodeURIComponent(serviceId)}`);
+          const res = await fetch(`/api/anomaly/pscore/evaluate${qs}`);
           if (res.ok) evalData = await res.json();
         } catch {}
 
-        const built = ReportService.buildExecutiveReport(evalData || {}, serviceId);
+        const resolvedTarget =
+          serviceId || evalData?.serviceEvaluations?.[0]?.serviceId || 'cluster-wide';
+        const built = ReportService.buildExecutiveReport(evalData || {}, resolvedTarget);
         setReport(built);
 
-        const hist = await ReportService.getHistory(serviceId);
+        const hist = await ReportService.getHistory(resolvedTarget);
         setHistory(hist);
       } catch (err) {
         console.error('Failed to load technical report:', err);
@@ -74,9 +88,81 @@ export const PScoreTechnicalReportPage: React.FC = () => {
     );
   }
 
+  const availBadge = complianceBadge(report.sliSloSla.availability.status);
+  const p95Badge = complianceBadge(report.sliSloSla.p95Latency.status);
+  const p99Badge = complianceBadge(report.sliSloSla.p99Latency.status);
+  const errBadge = complianceBadge(report.sliSloSla.errorRate.status);
+  const apdexStatus: MetricThreshold['status'] =
+    report.redMetrics.apdexScore >= 0.85
+      ? 'COMPLIANT'
+      : report.redMetrics.apdexScore >= 0.7
+      ? 'AT_RISK'
+      : 'BREACHED';
+  const apdexBadge = complianceBadge(apdexStatus);
+
+  const releaseRec = report.sliSloSla.errorBudget.releaseRecommendation;
+  const isApproved = releaseRec === 'SAFE_TO_DEPLOY';
+  const isCanary = releaseRec === 'PROCEED_WITH_CANARY';
+
+  const perfRows = [
+    {
+      label: 'P1. Historical Latency Drift (4% OP)',
+      weightPct: (report.weights.drift * 100).toFixed(1),
+      penalty: report.signals.driftScore,
+      deducted: report.penalties.driftPenaltyPts,
+    },
+    {
+      label: 'P2. Call-Tree Fan-Out (3% OP)',
+      weightPct: (report.weights.fanout * 100).toFixed(1),
+      penalty: report.signals.fanOutScore,
+      deducted: report.penalties.fanOutPenaltyPts,
+    },
+    {
+      label: 'P3. Throughput Efficiency (3% OP)',
+      weightPct: (report.weights.throughput * 100).toFixed(1),
+      penalty: report.signals.throughputScore,
+      deducted: report.penalties.throughputPenaltyPts,
+    },
+    {
+      label: 'P4. Resource Efficiency (2% OP)',
+      weightPct: (report.weights.resource * 100).toFixed(1),
+      penalty: report.signals.resourceScore,
+      deducted: report.penalties.resourcePenaltyPts,
+    },
+    {
+      label: 'P5. Isolation Forest ML Anomaly (3% OP)',
+      weightPct: (report.weights.anomaly * 100).toFixed(1),
+      penalty: report.signals.anomalyScore,
+      deducted: report.penalties.anomalyPenaltyPts,
+    },
+  ];
+
+  const scaleRows = [
+    {
+      label: 'S1. Scaling Responsiveness (7% OP)',
+      weightPct: (report.scalability.weights.scalingResponsiveness * 100).toFixed(1),
+      penalty: report.scalability.signals.responsivenessScore,
+      level: report.scalability.signals.responsivenessLevel,
+      deducted: report.scalability.penalties.responsivenessPenaltyPts,
+    },
+    {
+      label: 'S2. Resource Elasticity (6% OP)',
+      weightPct: (report.scalability.weights.resourceElasticity * 100).toFixed(1),
+      penalty: report.scalability.signals.elasticityScore,
+      level: report.scalability.signals.elasticityLevel,
+      deducted: report.scalability.penalties.elasticityPenaltyPts,
+    },
+    {
+      label: 'S3. Scaling Stability (7% OP)',
+      weightPct: (report.scalability.weights.scalingStability * 100).toFixed(1),
+      penalty: report.scalability.signals.stabilityScore,
+      level: report.scalability.signals.stabilityLevel,
+      deducted: report.scalability.penalties.stabilityPenaltyPts,
+    },
+  ];
+
   return (
     <div className="min-h-screen bg-slate-200/70 p-4 sm:p-8 font-sans antialiased text-slate-900 flex flex-col items-center">
-      {/* Print Specific CSS for Multi-Page A4 Technical Audit */}
       <style>{`
         @page {
           size: A4 portrait;
@@ -105,7 +191,7 @@ export const PScoreTechnicalReportPage: React.FC = () => {
         }
       `}</style>
 
-      {/* Floating Control Bar for Web (Hidden in Print) */}
+      {/* Floating Control Bar */}
       <div className="no-print mb-4 flex w-full max-w-[794px] items-center justify-between rounded-lg bg-slate-900 px-4 py-2.5 text-white shadow-md">
         <Link
           to="/dimensions/performance"
@@ -115,7 +201,7 @@ export const PScoreTechnicalReportPage: React.FC = () => {
         </Link>
         <div className="flex items-center gap-3">
           <Link
-            to={`/reports/summary?service=${encodeURIComponent(serviceId)}`}
+            to={`/reports/summary?service=${encodeURIComponent(report.serviceId)}`}
             className="inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 font-medium underline"
           >
             <FileText className="h-3.5 w-3.5" /> View 1-Page Summary Report
@@ -131,19 +217,16 @@ export const PScoreTechnicalReportPage: React.FC = () => {
       </div>
 
       <div className="flex flex-col gap-8 w-full max-w-[794px]">
-        {/* ═════════════════════════════════════════════════════════════
-            PAGE 1: COVER + TECHNICAL SUMMARY + FORMULA BREAKDOWN
-            ═════════════════════════════════════════════════════════════ */}
+        {/* PAGE 1: 5-COMPONENT P-SCORE & COMBINED 35% OP SYNTHESIS */}
         <div className="a4-page w-full bg-white p-8 rounded-lg shadow-xl border border-slate-300 flex flex-col justify-between min-h-[1050px]">
           <div className="space-y-6">
-            {/* Header */}
             <div className="border-b-2 border-slate-900 pb-4 flex items-start justify-between">
               <div>
                 <span className="text-[11px] font-mono font-bold tracking-widest text-slate-500 uppercase">
-                  SLIIT RESEARCH PROJECT J26-SE-308 · PERFORMANCE AUDIT
+                  SLIIT RESEARCH PROJECT J26-SE-308 · OPERATIONAL PERFORMANCE AUDIT (35% OP)
                 </span>
                 <h1 className="text-2xl font-black tracking-tight text-slate-950 mt-1">
-                  Technical Architecture &amp; Performance Efficiency Report
+                  Technical Performance &amp; Scalability Audit Report
                 </h1>
                 <p className="text-xs text-slate-600 font-mono mt-0.5">
                   Target Service: <strong>{report.serviceId}</strong> · Report ID: {report.id}-T
@@ -157,97 +240,67 @@ export const PScoreTechnicalReportPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Technical Abstract */}
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-1.5 text-xs">
               <span className="font-bold text-slate-900 uppercase tracking-wider text-[11px]">
                 Technical Abstract
               </span>
               <p className="text-slate-600 leading-relaxed">
-                This document delivers an in-depth audit of the microservice runtime profile across three core signals:
-                Historical Latency Drift (40%), Call-Tree Fan-Out Topological Coupling (40%), and Isolation Forest ML Runtime
-                Anomalies (20%). The Composite P-Score evaluates multi-dimensional efficiency according to the Analytical Hierarchy Process (AHP).
+                This report audits the 35% Operational Performance (OP) maturity dimension across two decoupled pillars:
+                <strong> 5-Component Performance P-Score (15% OP)</strong> — Latency Drift (4%), Call-Tree Fan-Out (3%),
+                Throughput Efficiency (3%), Resource Efficiency (2%), and Isolation Forest ML Anomaly Detection (3%) —
+                and <strong>3-Component Scalability S-Score (20% OP)</strong> — Scaling Responsiveness (7%), Resource Elasticity (6%),
+                and Scaling Stability (7%), governed by the critical-component gate rule (&ge; 0.80 &rarr; cap 50.0).
               </p>
             </div>
 
-            {/* Mathematical Formula & Score Calculation */}
+            {/* 5-Component P-Score Table */}
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm">
               <h2 className="text-sm font-bold text-slate-900 uppercase tracking-wider flex items-center gap-2">
                 <Activity className="h-4 w-4 text-emerald-600" />
-                1. Composite P-Score Mathematical Synthesis
+                1. 5-Component Performance P-Score (15% OP Rubric)
               </h2>
 
               <div className="rounded-lg bg-slate-900 p-3.5 text-slate-100 font-mono text-xs overflow-x-auto space-y-1">
                 <div className="text-emerald-400 font-bold">
-                  P-Score = 100 × (1 − [w_drift · S_drift + w_fanout · S_fanout + w_anomaly · S_anomaly])
+                  P-Score = 100 × (1 − [w_drift·P_drift + w_fanout·P_fanout + w_thru·P_thru + w_res·P_res + w_anom·P_anom])
                 </div>
                 <div className="text-slate-400 text-[11px]">
-                  Where: w_drift = 0.40, w_fanout = 0.40, w_anomaly = 0.20 (AHP Consistency Ratio CR = 0.04 &lt; 0.10)
+                  AHP 5×5 Validation: RI = {report.ahpSummary.pRandomIndex}, CR = {report.ahpSummary.pConsistencyRatio.toFixed(4)} ({report.ahpSummary.pIsConsistent ? 'Consistent < 0.10' : 'Revise ≥ 0.10'})
                 </div>
               </div>
 
-              {/* Penalty Points Breakdown Table */}
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs font-mono">
                   <thead className="bg-slate-100 text-slate-600 border-b border-slate-200 uppercase">
                     <tr>
-                      <th className="px-3 py-2 font-semibold">Sub-Module Signal</th>
-                      <th className="px-3 py-2 font-semibold">AHP Weight</th>
-                      <th className="px-3 py-2 font-semibold">Normalized Penalty</th>
-                      <th className="px-3 py-2 font-semibold">Deducted Points</th>
-                      <th className="px-3 py-2 font-semibold">Sub-Score Health</th>
+                      <th className="px-3 py-2 font-semibold">Sub-Component</th>
+                      <th className="px-3 py-2 font-semibold">Weight</th>
+                      <th className="px-3 py-2 font-semibold">Penalty (0–1)</th>
+                      <th className="px-3 py-2 font-semibold">Deducted</th>
+                      <th className="px-3 py-2 font-semibold">Health</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-slate-700">
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Historical Latency Drift (OLS)</td>
-                      <td className="px-3 py-2.5">40.0%</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">
-                        {(report.penalties.driftPenaltyPts / 40.0).toFixed(3)}
-                      </td>
-                      <td className="px-3 py-2.5 text-rose-600 font-bold">
-                        -{report.penalties.driftPenaltyPts.toFixed(1)} pts
-                      </td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-semibold">
-                        {(100.0 - (report.penalties.driftPenaltyPts / 40.0) * 100).toFixed(1)}% Stable
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Call-Tree Fan-Out (DAG)</td>
-                      <td className="px-3 py-2.5">40.0%</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">
-                        {(report.penalties.fanOutPenaltyPts / 40.0).toFixed(3)}
-                      </td>
-                      <td className="px-3 py-2.5 text-rose-600 font-bold">
-                        -{report.penalties.fanOutPenaltyPts.toFixed(1)} pts
-                      </td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-semibold">
-                        {(100.0 - (report.penalties.fanOutPenaltyPts / 40.0) * 100).toFixed(1)}% Attenuated
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Isolation Forest ML Outlier</td>
-                      <td className="px-3 py-2.5">20.0%</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">
-                        {(report.penalties.anomalyPenaltyPts / 20.0).toFixed(3)}
-                      </td>
-                      <td className="px-3 py-2.5 text-rose-600 font-bold">
-                        -{report.penalties.anomalyPenaltyPts.toFixed(1)} pts
-                      </td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-semibold">
-                        {(100.0 - (report.penalties.anomalyPenaltyPts / 20.0) * 100).toFixed(1)}% Normal
-                      </td>
-                    </tr>
+                    {perfRows.map((row) => (
+                      <tr key={row.label}>
+                        <td className="px-3 py-2 font-medium">{row.label}</td>
+                        <td className="px-3 py-2">{row.weightPct}%</td>
+                        <td className="px-3 py-2 font-bold text-slate-900">{row.penalty.toFixed(3)}</td>
+                        <td className="px-3 py-2 text-rose-600 font-bold">-{row.deducted.toFixed(2)} pts</td>
+                        <td className="px-3 py-2 text-emerald-700 font-semibold">
+                          {((1 - row.penalty) * 100).toFixed(1)}%
+                        </td>
+                      </tr>
+                    ))}
                     <tr className="bg-slate-50 font-bold border-t-2 border-slate-300">
-                      <td className="px-3 py-2.5 text-slate-900">Final Composite P-Score</td>
+                      <td className="px-3 py-2.5 text-slate-900">Composite P-Score (15% OP)</td>
                       <td className="px-3 py-2.5">100.0%</td>
-                      <td className="px-3 py-2.5 text-slate-900">
-                        Total Penalty: -{report.penalties.totalPenaltyPts.toFixed(1)} pts
-                      </td>
-                      <td className="px-3 py-2.5 text-emerald-700 text-sm font-black font-mono">
+                      <td className="px-3 py-2.5 text-slate-900">-{report.penalties.totalPenaltyPts.toFixed(2)} pts</td>
+                      <td className="px-3 py-2.5 text-emerald-700 text-sm font-black">
                         {report.overallPScore.toFixed(1)} / 100
                       </td>
                       <td className="px-3 py-2.5 text-slate-900">
-                        {report.maturityTier.shortLabel}
+                        {report.opRubricRollup.performancePts} / 15.0%
                       </td>
                     </tr>
                   </tbody>
@@ -255,55 +308,54 @@ export const PScoreTechnicalReportPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Multi-Source Scrape Verification */}
+            {/* Live Telemetry Provenance */}
             <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-2 text-xs">
               <h3 className="font-bold text-slate-900 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
                 <Server className="h-3.5 w-3.5 text-slate-700" />
-                Live Telemetry Provenance &amp; Verification
+                Live Telemetry Provenance &amp; Rollup Summary
               </h3>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
                 <div className="p-2 rounded bg-slate-50 border border-slate-200">
-                  <span className="text-slate-400 block text-[9px]">Prometheus Endpoint</span>
-                  <span className="text-slate-900 font-semibold">http://prometheus:9090</span>
+                  <span className="text-slate-400 block text-[9px]">Combined OP Score</span>
+                  <span className="text-slate-900 font-bold">{report.overallOpScore.toFixed(1)} / 100</span>
                 </div>
                 <div className="p-2 rounded bg-slate-50 border border-slate-200">
-                  <span className="text-slate-400 block text-[9px]">Jaeger Tracing API</span>
-                  <span className="text-slate-900 font-semibold">http://jaeger:16686</span>
+                  <span className="text-slate-400 block text-[9px]">OP Rubric Points</span>
+                  <span className="text-slate-900 font-bold">{report.opRubricRollup.totalOpPts} / 35.0%</span>
                 </div>
                 <div className="p-2 rounded bg-slate-50 border border-slate-200">
-                  <span className="text-slate-400 block text-[9px]">Docker Engine API</span>
-                  <span className="text-slate-900 font-semibold">/var/run/docker.sock</span>
+                  <span className="text-slate-400 block text-[9px]">Orchestrator</span>
+                  <span className="text-slate-900 font-bold uppercase">{report.scalability.orchestrator}</span>
                 </div>
                 <div className="p-2 rounded bg-slate-50 border border-slate-200">
-                  <span className="text-slate-400 block text-[9px]">Database Storage</span>
-                  <span className="text-slate-900 font-semibold">MongoDB (:27017)</span>
+                  <span className="text-slate-400 block text-[9px]">Critical Gate</span>
+                  <span className={`font-bold ${report.gateApplied ? 'text-rose-600' : 'text-emerald-700'}`}>
+                    {report.gateApplied ? 'TRIGGERED (≤50)' : 'NOT TRIGGERED'}
+                  </span>
                 </div>
               </div>
             </div>
           </div>
 
           <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-            <span>Official P-Score Technical Audit · J26-SE-308</span>
-            <span>Page 1 of 4 · Confidential</span>
+            <span>Official OP-Score Technical Audit · J26-SE-308</span>
+            <span>Page 1 of 4</span>
           </div>
         </div>
 
-        {/* ═════════════════════════════════════════════════════════════
-            PAGE 2: SERVICE LEVEL TARGETS (SLI / SLO / SLA & ERROR BUDGET)
-            ═════════════════════════════════════════════════════════════ */}
+        {/* PAGE 2: SLI / SLO / SLA & ERROR BUDGET */}
         <div className="a4-page w-full bg-white p-8 rounded-lg shadow-xl border border-slate-300 flex flex-col justify-between min-h-[1050px]">
           <div className="space-y-6">
-            {/* Header */}
             <div className="border-b-2 border-slate-900 pb-4 flex items-start justify-between">
               <div>
                 <span className="text-[11px] font-mono font-bold tracking-widest text-slate-500 uppercase">
                   SECTION 2: RELIABILITY CONTRACTS
                 </span>
                 <h2 className="text-xl font-black tracking-tight text-slate-950 mt-1">
-                  Service Level Objectives (SLO) &amp; Error Budget Enforcement
+                  Service Level Objectives (SLO) &amp; Error Budget Governance
                 </h2>
                 <p className="text-xs text-slate-600 font-mono mt-0.5">
-                  Microservice: <strong>{report.serviceId}</strong> · Rolling Window: 30-Day Evaluation
+                  Microservice: <strong>{report.serviceId}</strong> · Per-Service Latency SLO: {report.sliSloSla.p95Latency.slo}ms
                 </p>
               </div>
               <div className="text-right">
@@ -313,11 +365,11 @@ export const PScoreTechnicalReportPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Complete SLI / SLO / SLA Contract Table */}
+            {/* SLI / SLO / SLA Table */}
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3 shadow-sm">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                 <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                Comprehensive SLI / SLO / SLA Contract Matrix
+                Live SLI / SLO / SLA Compliance Matrix
               </h3>
 
               <div className="overflow-x-auto">
@@ -326,64 +378,66 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                     <tr>
                       <th className="px-3 py-2 font-semibold">Reliability Indicator</th>
                       <th className="px-3 py-2 font-semibold">SLI (Measured)</th>
-                      <th className="px-3 py-2 font-semibold">SLO (Internal Target)</th>
-                      <th className="px-3 py-2 font-semibold">SLA (Client Penalty)</th>
-                      <th className="px-3 py-2 font-semibold">Compliance Status</th>
+                      <th className="px-3 py-2 font-semibold">SLO (Target)</th>
+                      <th className="px-3 py-2 font-semibold">SLA (Limit)</th>
+                      <th className="px-3 py-2 font-semibold">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-slate-700">
                     <tr>
-                      <td className="px-3 py-2.5 font-medium">Service Availability (Uptime)</td>
-                      <td className="px-3 py-2.5 font-bold text-emerald-700">{report.sliSloSla.availability.sli}%</td>
-                      <td className="px-3 py-2.5">≥ {report.sliSloSla.availability.slo}%</td>
-                      <td className="px-3 py-2.5">≥ {report.sliSloSla.availability.sla}%</td>
+                      <td className="px-3 py-2.5 font-medium">Service Availability</td>
+                      <td className="px-3 py-2.5 font-bold">{report.sliSloSla.availability.sli}%</td>
+                      <td className="px-3 py-2.5">&ge; {report.sliSloSla.availability.slo}%</td>
+                      <td className="px-3 py-2.5">&ge; {report.sliSloSla.availability.sla}%</td>
                       <td className="px-3 py-2.5">
-                        <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                          ✓ COMPLIANT
+                        <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${availBadge.cls}`}>
+                          {availBadge.label}
                         </span>
                       </td>
                     </tr>
                     <tr>
                       <td className="px-3 py-2.5 font-medium">P95 Response Latency</td>
-                      <td className="px-3 py-2.5 font-bold text-emerald-700">{report.sliSloSla.p95Latency.sli} ms</td>
-                      <td className="px-3 py-2.5">&lt; {report.sliSloSla.p95Latency.slo} ms</td>
-                      <td className="px-3 py-2.5">&lt; {report.sliSloSla.p95Latency.sla} ms</td>
+                      <td className="px-3 py-2.5 font-bold">{report.sliSloSla.p95Latency.sli} ms</td>
+                      <td className="px-3 py-2.5">&le; {report.sliSloSla.p95Latency.slo} ms</td>
+                      <td className="px-3 py-2.5">&le; {report.sliSloSla.p95Latency.sla} ms</td>
                       <td className="px-3 py-2.5">
-                        <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                          ✓ COMPLIANT
+                        <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${p95Badge.cls}`}>
+                          {p95Badge.label}
                         </span>
                       </td>
                     </tr>
                     <tr>
-                      <td className="px-3 py-2.5 font-medium">P99 Tail Response Latency</td>
-                      <td className="px-3 py-2.5 font-bold text-emerald-700">{report.sliSloSla.p99Latency.sli} ms</td>
-                      <td className="px-3 py-2.5">&lt; {report.sliSloSla.p99Latency.slo} ms</td>
-                      <td className="px-3 py-2.5">&lt; {report.sliSloSla.p99Latency.sla} ms</td>
+                      <td className="px-3 py-2.5 font-medium">P99 Tail Latency</td>
+                      <td className="px-3 py-2.5 font-bold">{report.sliSloSla.p99Latency.sli} ms</td>
+                      <td className="px-3 py-2.5">&le; {report.sliSloSla.p99Latency.slo} ms</td>
+                      <td className="px-3 py-2.5">&le; {report.sliSloSla.p99Latency.sla} ms</td>
                       <td className="px-3 py-2.5">
-                        <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                          ✓ COMPLIANT
+                        <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${p99Badge.cls}`}>
+                          {p99Badge.label}
                         </span>
                       </td>
                     </tr>
                     <tr>
-                      <td className="px-3 py-2.5 font-medium">Unhandled Error Rate</td>
-                      <td className="px-3 py-2.5 font-bold text-emerald-700">{report.sliSloSla.errorRate.sli}%</td>
-                      <td className="px-3 py-2.5">&lt; {report.sliSloSla.errorRate.slo}%</td>
-                      <td className="px-3 py-2.5">&lt; {report.sliSloSla.errorRate.sla}%</td>
+                      <td className="px-3 py-2.5 font-medium">HTTP Request Error Rate</td>
+                      <td className="px-3 py-2.5 font-bold">{report.sliSloSla.errorRate.sli}%</td>
+                      <td className="px-3 py-2.5">&le; {report.sliSloSla.errorRate.slo}%</td>
+                      <td className="px-3 py-2.5">&le; {report.sliSloSla.errorRate.sla}%</td>
                       <td className="px-3 py-2.5">
-                        <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                          ✓ COMPLIANT
+                        <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${errBadge.cls}`}>
+                          {errBadge.label}
                         </span>
                       </td>
                     </tr>
                     <tr>
-                      <td className="px-3 py-2.5 font-medium">User Apdex Score (T=150ms)</td>
-                      <td className="px-3 py-2.5 font-bold text-emerald-700">{report.redMetrics.apdexScore.toFixed(2)}</td>
-                      <td className="px-3 py-2.5">≥ 0.85 (Good)</td>
-                      <td className="px-3 py-2.5">≥ 0.70 (Fair)</td>
+                      <td className="px-3 py-2.5 font-medium">
+                        Apdex v1.1 (T={report.redMetrics.apdexThresholdMs}ms · {report.redMetrics.apdexMethod})
+                      </td>
+                      <td className="px-3 py-2.5 font-bold">{report.redMetrics.apdexScore.toFixed(3)}</td>
+                      <td className="px-3 py-2.5">&ge; 0.85 (Good)</td>
+                      <td className="px-3 py-2.5">&ge; 0.70 (Fair)</td>
                       <td className="px-3 py-2.5">
-                        <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                          ✓ EXCELLENT
+                        <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${apdexBadge.cls}`}>
+                          {report.redMetrics.apdexRating}
                         </span>
                       </td>
                     </tr>
@@ -392,18 +446,17 @@ export const PScoreTechnicalReportPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Error Budget & Burn Rate Deep Dive */}
+            {/* Error Budget & Release Gate */}
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">
                   Error Budget Policy &amp; Release Velocity Gate
                 </h3>
-                <span className="font-mono text-xs font-bold text-emerald-700">
+                <span className="font-mono text-xs font-bold text-slate-800">
                   Remaining: {report.sliSloSla.errorBudget.remainingBudgetPercent}%
                 </span>
               </div>
 
-              {/* Progress bar */}
               <div className="h-3 w-full rounded-full bg-slate-200 overflow-hidden flex">
                 <div
                   className="bg-emerald-600 transition-all"
@@ -421,48 +474,60 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                   <span className="text-sm font-bold text-slate-900">0.100% (99.9% SLO)</span>
                 </div>
                 <div className="p-3 bg-white rounded border border-slate-200">
-                  <span className="text-slate-400 block text-[10px]">Current Burn Rate</span>
-                  <span className="text-sm font-bold text-emerald-700">{report.sliSloSla.errorBudget.burnRate}x (Safe)</span>
+                  <span className="text-slate-400 block text-[10px]">Estimated Burn Rate</span>
+                  <span className="text-sm font-bold text-slate-900">
+                    {report.sliSloSla.errorBudget.burnRate}x ({report.sliSloSla.errorBudget.budgetStatus})
+                  </span>
                 </div>
                 <div className="p-3 bg-white rounded border border-slate-200">
                   <span className="text-slate-400 block text-[10px]">Release Policy</span>
-                  <span className="text-sm font-bold text-emerald-700">Velocity Approved</span>
+                  <span
+                    className={`text-sm font-bold ${
+                      isApproved ? 'text-emerald-700' : isCanary ? 'text-amber-700' : 'text-rose-700'
+                    }`}
+                  >
+                    {releaseRec.replace(/_/g, ' ')}
+                  </span>
                 </div>
               </div>
 
-              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-900 space-y-1">
-                <span className="font-bold flex items-center gap-1.5 text-emerald-800">
-                  <CheckCircle2 className="h-4 w-4" /> Continuous Delivery Release Gate: APPROVED
+              <div
+                className={`p-3 rounded-lg border text-xs space-y-1 ${
+                  isApproved
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : isCanary
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
+                <span className="font-bold flex items-center gap-1.5">
+                  {isApproved ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
+                  Continuous Delivery Release Gate: {releaseRec.replace(/_/g, ' ')}
                 </span>
-                <p className="text-[11px] text-emerald-700">
-                  The error budget has over 70% surplus with sub-1.0x burn rate. Production releases are unblocked and standard automated canary deployments are recommended.
-                </p>
+                <p className="text-[11px]">{report.sliSloSla.errorBudget.explanation}</p>
               </div>
             </div>
           </div>
 
           <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-            <span>Official P-Score Technical Audit · J26-SE-308</span>
-            <span>Page 2 of 4 · Confidential</span>
+            <span>Official OP-Score Technical Audit · J26-SE-308</span>
+            <span>Page 2 of 4</span>
           </div>
         </div>
 
-        {/* ═════════════════════════════════════════════════════════════
-            PAGE 3: ENGINEERING ANALYSIS (DORA & DISTRIBUTED TRACING)
-            ═════════════════════════════════════════════════════════════ */}
+        {/* PAGE 3: 3-COMPONENT SCALABILITY (S-SCORE · 20% OP) & CALL-TREE TOPOLOGY */}
         <div className="a4-page w-full bg-white p-8 rounded-lg shadow-xl border border-slate-300 flex flex-col justify-between min-h-[1050px]">
           <div className="space-y-6">
-            {/* Header */}
             <div className="border-b-2 border-slate-900 pb-4 flex items-start justify-between">
               <div>
                 <span className="text-[11px] font-mono font-bold tracking-widest text-slate-500 uppercase">
-                  SECTION 3: ARCHITECTURE &amp; DEVOPS AUDIT
+                  SECTION 3: SCALABILITY &amp; TOPOLOGY AUDIT
                 </span>
                 <h2 className="text-xl font-black tracking-tight text-slate-950 mt-1">
-                  DORA Delivery Metrics &amp; Distributed Tracing Topology
+                  3-Component Scalability (S-Score · 20% OP) &amp; Call-Tree Coupling
                 </h2>
                 <p className="text-xs text-slate-600 font-mono mt-0.5">
-                  Microservice: <strong>{report.serviceId}</strong> · Distributed Trace DAG Engine
+                  Microservice: <strong>{report.serviceId}</strong> · Capability: {report.scalability.autoscalingCapability}
                 </p>
               </div>
               <div className="text-right">
@@ -472,15 +537,15 @@ export const PScoreTechnicalReportPage: React.FC = () => {
               </div>
             </div>
 
-            {/* DORA 4 Metrics Table */}
+            {/* 3-Component Scalability S-Score Table */}
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3 shadow-sm">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
-                  <Zap className="h-4 w-4 text-purple-600" />
-                  DevOps Research and Assessment (DORA) Performance
+                  <Maximize2 className="h-4 w-4 text-sky-600" />
+                  Scalability Dimension (S-Score · 20% OP · AHP RI = {report.ahpSummary.sRandomIndex}, CR = {report.ahpSummary.sConsistencyRatio.toFixed(4)})
                 </h3>
-                <span className="rounded bg-purple-100 text-purple-800 border border-purple-300 px-2 py-0.5 text-[10px] font-mono font-bold uppercase">
-                  ★ ELITE PERFORMER
+                <span className="rounded bg-sky-100 text-sky-800 border border-sky-300 px-2 py-0.5 text-[10px] font-mono font-bold uppercase">
+                  S-SCORE: {report.scalability.sScore.toFixed(1)}/100
                 </span>
               </div>
 
@@ -488,43 +553,65 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                 <table className="w-full text-left text-xs font-mono">
                   <thead className="bg-slate-100 text-slate-600 border-b border-slate-200 uppercase">
                     <tr>
-                      <th className="px-3 py-2 font-semibold">DORA Metric</th>
-                      <th className="px-3 py-2 font-semibold">Measured Value</th>
-                      <th className="px-3 py-2 font-semibold">Industry Benchmark</th>
-                      <th className="px-3 py-2 font-semibold">Evaluation Tier</th>
+                      <th className="px-3 py-2 font-semibold">Scalability Signal</th>
+                      <th className="px-3 py-2 font-semibold">Weight</th>
+                      <th className="px-3 py-2 font-semibold">Penalty</th>
+                      <th className="px-3 py-2 font-semibold">Deducted</th>
+                      <th className="px-3 py-2 font-semibold">State</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-slate-700">
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Deployment Frequency</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">{report.dora.deploymentFrequency.value}</td>
-                      <td className="px-3 py-2.5 text-slate-500">Multiple deploys per day</td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-bold">ELITE</td>
-                    </tr>
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Lead Time for Changes</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">{report.dora.leadTimeForChanges.value}</td>
-                      <td className="px-3 py-2.5 text-slate-500">&lt; 1 day commit to production</td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-bold">ELITE</td>
-                    </tr>
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Change Failure Rate (CFR)</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">{report.dora.changeFailureRate.value}</td>
-                      <td className="px-3 py-2.5 text-slate-500">0% - 15% degraded deploys</td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-bold">ELITE</td>
-                    </tr>
-                    <tr>
-                      <td className="px-3 py-2.5 font-medium">Mean Time to Recovery (MTTR)</td>
-                      <td className="px-3 py-2.5 font-bold text-slate-900">{report.dora.mttr.value}</td>
-                      <td className="px-3 py-2.5 text-slate-500">&lt; 1 hour autonomous self-healing</td>
-                      <td className="px-3 py-2.5 text-emerald-700 font-bold">ELITE</td>
+                    {scaleRows.map((row) => (
+                      <tr key={row.label}>
+                        <td className="px-3 py-2.5 font-medium">{row.label}</td>
+                        <td className="px-3 py-2.5">{row.weightPct}%</td>
+                        <td className="px-3 py-2.5 font-bold text-slate-900">{row.penalty.toFixed(3)}</td>
+                        <td className="px-3 py-2.5 text-rose-600 font-bold">-{row.deducted.toFixed(2)} pts</td>
+                        <td className="px-3 py-2.5 font-semibold text-slate-800">{row.level}</td>
+                      </tr>
+                    ))}
+                    <tr className="bg-slate-50 font-bold border-t-2 border-slate-300">
+                      <td className="px-3 py-2.5 text-slate-900">Composite S-Score (20% OP)</td>
+                      <td className="px-3 py-2.5">100.0%</td>
+                      <td className="px-3 py-2.5">-{report.scalability.penalties.totalPenaltyPts.toFixed(2)} pts</td>
+                      <td className="px-3 py-2.5 text-sky-700 text-sm font-black">
+                        {report.scalability.sScore.toFixed(1)} / 100
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-900">
+                        {report.opRubricRollup.scalabilityPts} / 20.0%
+                      </td>
                     </tr>
                   </tbody>
                 </table>
               </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono pt-1">
+                <div className="p-2.5 bg-slate-50 rounded border border-slate-200">
+                  <span className="text-slate-400 block text-[10px]">Active Replicas</span>
+                  <span className="font-bold text-slate-900">{report.scalability.podReplicaCount}</span>
+                </div>
+                <div className="p-2.5 bg-slate-50 rounded border border-slate-200">
+                  <span className="text-slate-400 block text-[10px]">Pod Spin-Up Lag</span>
+                  <span className="font-bold text-slate-900">{report.scalability.podSpinUpLagSec}s</span>
+                </div>
+                <div className="p-2.5 bg-slate-50 rounded border border-slate-200">
+                  <span className="text-slate-400 block text-[10px]">HPA Status</span>
+                  <span className="font-bold text-slate-900">
+                    {report.scalability.hpaConfigured === true
+                      ? 'Configured'
+                      : report.scalability.hpaConfigured === false
+                      ? 'Not Configured'
+                      : 'Unspecified'}
+                  </span>
+                </div>
+                <div className="p-2.5 bg-slate-50 rounded border border-slate-200">
+                  <span className="text-slate-400 block text-[10px]">HPA Trigger Events</span>
+                  <span className="font-bold text-slate-900">{report.scalability.hpaTriggerEvents}</span>
+                </div>
+              </div>
             </div>
 
-            {/* Distributed Tracing & Bottleneck Profile */}
+            {/* Distributed Tracing & Coupling Profile */}
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 shadow-sm">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
                 <GitBranch className="h-4 w-4 text-emerald-600" />
@@ -541,7 +628,7 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                 <div className="p-3 bg-slate-50 rounded border border-slate-200">
                   <span className="text-slate-400 block text-[10px]">Direct Fan-Out</span>
                   <span className="text-base font-bold text-slate-900">
-                    {report.tracing.directFanOutCount} Container(s)
+                    {report.tracing.directFanOutCount} Target(s)
                   </span>
                 </div>
                 <div className="p-3 bg-slate-50 rounded border border-slate-200">
@@ -551,44 +638,43 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                   </span>
                 </div>
                 <div className="p-3 bg-slate-50 rounded border border-slate-200">
-                  <span className="text-slate-400 block text-[10px]">Amplification Multiplier</span>
-                  <span className="text-base font-bold text-slate-900">
-                    {report.tracing.amplificationMultiplier}x
+                  <span className="text-slate-400 block text-[10px]">Execution Pattern</span>
+                  <span className="text-xs font-bold text-slate-900">
+                    {report.tracing.executionPattern}
                   </span>
                 </div>
               </div>
 
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-slate-900">Primary Topological Bottleneck:</span>
-                  <span className="font-mono font-bold text-rose-600">{report.tracing.primaryBottleneck}</span>
+                  <span className="font-bold text-slate-900">Observed Coupling Profile:</span>
+                  <span className="font-mono font-bold text-slate-800">{report.tracing.primaryBottleneck}</span>
                 </div>
                 <p className="text-[11px] text-slate-600 leading-relaxed">
-                  Call-tree latency traces captured via Jaeger endpoint (:16686) reveal that downstream persistence operations contribute over 65% of the total span duration. Applying a Redis cache layer attenuates the fan-out multiplier from 1.8x to 1.1x.
+                  Root P95 latency measured at {report.tracing.rootSpanLatencyMs}ms with tail-latency ratio{' '}
+                  {report.redMetrics.tailLatencyRatio}x (P99/P95) and sequential overlap ratio{' '}
+                  {(report.tracing.sequentialRatio * 100).toFixed(0)}%.
                 </p>
               </div>
             </div>
           </div>
 
           <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-            <span>Official P-Score Technical Audit · J26-SE-308</span>
-            <span>Page 3 of 4 · Confidential</span>
+            <span>Official OP-Score Technical Audit · J26-SE-308</span>
+            <span>Page 3 of 4</span>
           </div>
         </div>
 
-        {/* ═════════════════════════════════════════════════════════════
-            PAGE 4: HISTORICAL AUDIT & TECHNICAL REMEDIATION PLAN
-            ═════════════════════════════════════════════════════════════ */}
+        {/* PAGE 4: HISTORICAL CHECKPOINTS & LIVE REMEDIATION ROADMAP */}
         <div className="a4-page w-full bg-white p-8 rounded-lg shadow-xl border border-slate-300 flex flex-col justify-between min-h-[1050px]">
           <div className="space-y-6">
-            {/* Header */}
             <div className="border-b-2 border-slate-900 pb-4 flex items-start justify-between">
               <div>
                 <span className="text-[11px] font-mono font-bold tracking-widest text-slate-500 uppercase">
-                  SECTION 4: DATABASE HISTORY &amp; ROADMAP
+                  SECTION 4: AUDIT HISTORY &amp; REMEDIATION ROADMAP
                 </span>
                 <h2 className="text-xl font-black tracking-tight text-slate-950 mt-1">
-                  MongoDB Track Record &amp; Technical Remediation
+                  MongoDB Track Record &amp; Triggered Optimization Actions
                 </h2>
                 <p className="text-xs text-slate-600 font-mono mt-0.5">
                   Collection: <code>pscore_reports</code> · Microservice: <strong>{report.serviceId}</strong>
@@ -619,8 +705,8 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                     <tr>
                       <th className="px-3 py-2 font-semibold">Audit Checkpoint</th>
                       <th className="px-3 py-2 font-semibold">P-Score</th>
+                      <th className="px-3 py-2 font-semibold">S-Score</th>
                       <th className="px-3 py-2 font-semibold">P95 Latency</th>
-                      <th className="px-3 py-2 font-semibold">Availability</th>
                       <th className="px-3 py-2 font-semibold">Release Gate</th>
                     </tr>
                   </thead>
@@ -628,74 +714,78 @@ export const PScoreTechnicalReportPage: React.FC = () => {
                     {history.length === 0 ? (
                       <tr>
                         <td colSpan={5} className="px-3 py-3 text-center text-slate-400">
-                          Initial evaluation checkpoint recorded.
+                          No prior checkpoints saved in MongoDB yet.
                         </td>
                       </tr>
                     ) : (
-                      history.slice(0, 5).map((item, idx) => (
-                        <tr key={idx}>
-                          <td className="px-3 py-2 text-slate-500">
-                            {item.evaluatedAt || new Date(item.timestampMs || Date.now()).toLocaleTimeString()}
-                          </td>
-                          <td className="px-3 py-2 font-bold text-emerald-700">
-                            {item.overallPScore ? `${item.overallPScore.toFixed(0)}/100` : `${item.pScore || 0}%`}
-                          </td>
-                          <td className="px-3 py-2">{item.sliSloSla?.p95Latency?.sli || item.cards?.speed?.value || '28.5 ms'}</td>
-                          <td className="px-3 py-2 text-emerald-700">{item.sliSloSla?.availability?.sli || '99.98%'}</td>
-                          <td className="px-3 py-2">
-                            <span className="text-emerald-700 font-bold">✓ SAFE</span>
-                          </td>
-                        </tr>
-                      ))
+                      history.slice(0, 5).map((item, idx) => {
+                        const itemGate = item.sliSloSla?.errorBudget?.releaseRecommendation || 'RECORDED';
+                        return (
+                          <tr key={idx}>
+                            <td className="px-3 py-2 text-slate-500">
+                              {item.evaluatedAt || new Date(item.timestampMs || Date.now()).toLocaleTimeString()}
+                            </td>
+                            <td className="px-3 py-2 font-bold text-slate-900">
+                              {typeof item.overallPScore === 'number'
+                                ? `${item.overallPScore.toFixed(1)}/100`
+                                : `${item.pScore ?? '--'}`}
+                            </td>
+                            <td className="px-3 py-2 font-bold text-sky-700">
+                              {typeof item.overallSScore === 'number' ? `${item.overallSScore.toFixed(1)}/100` : '--'}
+                            </td>
+                            <td className="px-3 py-2">
+                              {item.sliSloSla?.p95Latency?.sli != null
+                                ? `${item.sliSloSla.p95Latency.sli} ms`
+                                : item.cards?.speed?.value || '--'}
+                            </td>
+                            <td className="px-3 py-2 font-bold text-slate-700">
+                              {String(itemGate).replace(/_/g, ' ')}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
             </div>
 
-            {/* Technical Remediation Plan with Code Snippets */}
+            {/* Live Triggered Remediation Plan */}
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3 shadow-sm">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
-                <Code2 className="h-4 w-4 text-emerald-600" />
-                Technical Implementation Instructions
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900">
+                Live Triggered Remediation Actions ({report.topActions.length})
               </h3>
-
-              <div className="space-y-2.5 text-xs font-mono">
-                <div className="p-3 bg-slate-50 rounded border border-slate-200 space-y-1">
-                  <span className="font-bold text-slate-900 block text-[11px]">
-                    1. MongoDB Compound Indexing (High Priority)
-                  </span>
-                  <div className="p-2 bg-slate-900 text-emerald-400 rounded text-[10px] overflow-x-auto">
-                    {'db.orders.createIndex({ "customerId": 1, "createdAt": -1 }, { "background": true });'}
+              <div className="space-y-2.5 text-xs">
+                {report.topActions.map((action, idx) => (
+                  <div key={`${action.ruleId || idx}-${idx}`} className="p-3 bg-slate-50 rounded border border-slate-200 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">
+                        {idx + 1}. {action.title}
+                      </span>
+                      <span className="font-mono text-[10px] font-bold text-emerald-700">
+                        {action.expectedImpact} ({action.priority})
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 leading-relaxed">{action.description}</p>
                   </div>
-                  <p className="text-[10px] text-slate-500">Eliminates collection scans; brings p95 query latency under 15ms.</p>
-                </div>
-
-                <div className="p-3 bg-slate-50 rounded border border-slate-200 space-y-1">
-                  <span className="font-bold text-slate-900 block text-[11px]">
-                    2. Redis TTL Caching Config (Medium Priority)
-                  </span>
-                  <div className="p-2 bg-slate-900 text-emerald-400 rounded text-[10px] overflow-x-auto">
-                    {'redisClient.setEx("cache:orders:" + orderId, 60, JSON.stringify(orderData));'}
-                  </div>
-                  <p className="text-[10px] text-slate-500">Absorbs read-heavy repetitive queries, reducing database fan-out load by 45%.</p>
-                </div>
+                ))}
               </div>
             </div>
 
-            {/* Academic & Industry References */}
+            {/* Academic References */}
             <div className="border-t border-slate-200 pt-3 space-y-1 text-[10px] text-slate-500">
               <span className="font-bold text-slate-700 block uppercase">Research Methodology References:</span>
               <ul className="list-disc list-inside space-y-0.5">
-                <li>Saaty, T. L. (1980). <em>The Analytic Hierarchy Process</em>. McGraw-Hill. (Consistency Ratio CR &lt; 0.10 validation).</li>
+                <li>Saaty, T. L. (1980). <em>The Analytic Hierarchy Process</em>. McGraw-Hill. (CR &lt; 0.10 validation).</li>
                 <li>Cao, J., &amp; Long, X. (2022). Pod startup noise suppression in microservice anomaly detection (90s pre-filter rule).</li>
-                <li>Beyer, B., et al. (2016). <em>Site Reliability Engineering: How Google Runs Production Systems</em>. O&apos;Reilly.</li>
+                <li>Liu, F. T., Ting, K. M., &amp; Zhou, Z. H. (2008). <em>Isolation Forest</em>. IEEE ICDM.</li>
+                <li>Beyer, B., et al. (2016). <em>Site Reliability Engineering</em>. O&apos;Reilly.</li>
               </ul>
             </div>
           </div>
 
           <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-            <span>Official P-Score Technical Audit · J26-SE-308</span>
+            <span>Official OP-Score Technical Audit · J26-SE-308</span>
             <span>Page 4 of 4 · Final Signoff</span>
           </div>
         </div>

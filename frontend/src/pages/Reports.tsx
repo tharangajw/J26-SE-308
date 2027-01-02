@@ -34,11 +34,28 @@ interface PScoreResponse {
   evaluatedAt: number;
   evaluationLatencyMs: number;
   overallPScore: number;
+  overallSScore?: number;
+  overallOpScore?: number;
   maturityTier: { tier: string };
+  scalabilityMaturityTier?: { tier: string };
+  opRubricRollup?: {
+    performancePts: number;
+    scalabilityPts: number;
+    totalOpPts: number;
+    maxOpPts: number;
+    overallOpScore: number;
+  };
   clusterSubScores: {
     driftHealthScore: number;
     fanOutHealthScore: number;
+    throughputHealthScore?: number;
+    resourceHealthScore?: number;
     anomalyHealthScore: number;
+  };
+  clusterScalabilitySubScores?: {
+    scalingResponsivenessHealthScore: number;
+    resourceElasticityHealthScore: number;
+    scalingStabilityHealthScore: number;
   };
   serviceEvaluations: PScoreServiceEvaluation[];
   recommendations: Array<{
@@ -57,21 +74,38 @@ const downloadPScoreDetails = (pScore: PScoreResponse | null) => {
     0,
   );
   const report = [
-    'PERFORMANCE SCORE DETAILS',
+    'PERFORMANCE & SCALABILITY SCORE DETAILS',
     'Project: Adaptive Microservice Quality & Maturity Evaluation Engine',
-    'Assessment: Live P-Score evaluation',
+    'Assessment: Live 5-Component P-Score (15%) + 3-Component S-Score (20%) = 35% OP Rubric',
     `Generated: ${new Date().toISOString()}`,
     `Evaluated at: ${new Date(pScore.evaluatedAt).toISOString()}`,
     '',
-    `P-Score: ${pScore.overallPScore.toFixed(1)}/100`,
+    `P-Score (Performance · 15%): ${pScore.overallPScore.toFixed(1)}/100`,
+    ...(pScore.overallSScore !== undefined ? [`S-Score (Scalability · 20%): ${pScore.overallSScore.toFixed(1)}/100`] : []),
+    ...(pScore.overallOpScore !== undefined ? [`OP-Score (Combined · 35%): ${pScore.overallOpScore.toFixed(1)}/100`] : []),
     `Maturity tier: ${pScore.maturityTier.tier}`,
-    `Points deducted: ${(100 - pScore.overallPScore).toFixed(1)}`,
+    `Points deducted (P-Score): ${(100 - pScore.overallPScore).toFixed(1)}`,
     `Evaluation latency: ${pScore.evaluationLatencyMs.toFixed(2)} ms`,
     '',
-    'CLUSTER SUB-SCORES',
-    `- Drift health: ${pScore.clusterSubScores.driftHealthScore.toFixed(1)}/100`,
-    `- Fan-out health: ${pScore.clusterSubScores.fanOutHealthScore.toFixed(1)}/100`,
-    `- Anomaly health: ${pScore.clusterSubScores.anomalyHealthScore.toFixed(1)}/100`,
+    'CLUSTER PERFORMANCE SUB-SCORES (5 COMPONENTS)',
+    `- Latency Drift health (26.7%): ${pScore.clusterSubScores.driftHealthScore.toFixed(1)}/100`,
+    `- Call-Tree Fan-Out health (20.0%): ${pScore.clusterSubScores.fanOutHealthScore.toFixed(1)}/100`,
+    ...(pScore.clusterSubScores.throughputHealthScore !== undefined
+      ? [`- Throughput Efficiency health (20.0%): ${pScore.clusterSubScores.throughputHealthScore.toFixed(1)}/100`]
+      : []),
+    ...(pScore.clusterSubScores.resourceHealthScore !== undefined
+      ? [`- Resource Efficiency health (13.3%): ${pScore.clusterSubScores.resourceHealthScore.toFixed(1)}/100`]
+      : []),
+    `- ML Anomaly health (20.0%): ${pScore.clusterSubScores.anomalyHealthScore.toFixed(1)}/100`,
+    ...(pScore.clusterScalabilitySubScores
+      ? [
+          '',
+          'CLUSTER SCALABILITY SUB-SCORES (3 COMPONENTS)',
+          `- Scaling Responsiveness health (35.0%): ${pScore.clusterScalabilitySubScores.scalingResponsivenessHealthScore.toFixed(1)}/100`,
+          `- Resource Elasticity health (30.0%): ${pScore.clusterScalabilitySubScores.resourceElasticityHealthScore.toFixed(1)}/100`,
+          `- Scaling Stability health (35.0%): ${pScore.clusterScalabilitySubScores.scalingStabilityHealthScore.toFixed(1)}/100`,
+        ]
+      : []),
     '',
     'LIVE SIGNALS',
     `- Active anomalies: ${anomalies}`,
@@ -310,9 +344,9 @@ export const Reports: React.FC = () => {
               <p className="mt-2 text-sm text-text-secondary">{pScore?.maturityTier.tier ?? 'Waiting for live telemetry'}</p>
             </div>
             <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
-              <div><p className="text-xs text-text-muted">Points deducted</p><p className="mt-1 font-mono text-xl text-rose-400">{pScore ? (100 - pScore.overallPScore).toFixed(1) : '—'}</p></div>
+              <div><p className="text-xs text-text-muted">S-Score (Scalability)</p><p className="mt-1 font-mono text-xl text-sky-400">{pScore?.overallSScore !== undefined ? `${pScore.overallSScore.toFixed(1)}/100` : '—'}</p></div>
+              <div><p className="text-xs text-text-muted">OP Rollup (35%)</p><p className="mt-1 font-mono text-xl text-emerald-400">{pScore?.overallOpScore !== undefined ? `${pScore.overallOpScore.toFixed(1)}%` : '—'}</p></div>
               <div><p className="text-xs text-text-muted">Active anomalies</p><p className="mt-1 font-mono text-xl text-rose-400">{pScore ? pScore.serviceEvaluations.filter((s) => s.hasTelemetry && s.signals.isAnomaly).length : '—'}</p></div>
-              <div><p className="text-xs text-text-muted">Avg fan-out health</p><p className="mt-1 font-mono text-xl text-brand-perf">{pScore ? `${pScore.clusterSubScores.fanOutHealthScore.toFixed(1)}%` : '—'}</p></div>
               <div><p className="text-xs text-text-muted">Peak P99 latency</p><p className="mt-1 font-mono text-xl text-amber-400">{pScore ? `${pScore.serviceEvaluations.reduce((peak, s) => Math.max(peak, s.rawMetrics.p99LatencyMs ?? 0), 0).toFixed(2)} ms` : '—'}</p></div>
             </div>
           </div>

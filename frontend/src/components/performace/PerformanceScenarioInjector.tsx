@@ -91,17 +91,17 @@ export const PerformanceScenarioInjector: React.FC<PerformanceScenarioInjectorPr
     try {
       const res = await fetch(`/api/anomaly/loadtest/trigger?mode=${mode}`, { method: 'POST' });
       if (res.ok) {
-        setTriggerStatus(`${mode.toUpperCase()} profile active on :8000 — telemetry updated.`);
-        onSelectScenario(nextScenario);
+        setTriggerStatus(`${mode.toUpperCase()} profile injected on :8000 — refreshing live evaluation.`);
+        onSelectScenario('LIVE');
         if (onRefreshLive) {
           setTimeout(onRefreshLive, 300);
         }
       } else {
-        setTriggerStatus(`Local simulation active (${mode})`);
+        setTriggerStatus(`Backend unavailable — local simulation active (${mode})`);
         onSelectScenario(nextScenario);
       }
     } catch {
-      setTriggerStatus(`Simulated locally: ${mode}`);
+      setTriggerStatus(`Backend unavailable — simulated locally: ${mode}`);
       onSelectScenario(nextScenario);
     } finally {
       setIsTriggering(false);
